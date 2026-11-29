@@ -20,6 +20,7 @@ const DAY_MS: u64 = 86_400_000;
 pub struct History {
     dir: PathBuf,
     days: Mutex<u32>,
+    last_undo: Mutex<Option<Vec<Entry>>>,
     changed: Notify,
 }
 
@@ -29,6 +30,7 @@ impl History {
         let history = Arc::new(Self {
             dir: dir.to_owned(),
             days: Mutex::new(days),
+            last_undo: Mutex::new(None),
             changed: Notify::new(),
         });
         history.prune()?;
@@ -46,9 +48,63 @@ impl History {
 
     pub fn clear(&self) -> Result<()> {
         let _guard = self.days.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = read(&self.dir);
+        if !previous.is_empty() {
+            *self
+                .last_undo
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(previous);
+        }
         write(&self.dir, Vec::new())?;
         self.changed.notify_one();
         Ok(())
+    }
+
+    pub fn remove_key(&self, key: &str) -> Result<bool> {
+        let _guard = self.days.lock().unwrap_or_else(|error| error.into_inner());
+        let key = one_line(key, 512);
+        if key.is_empty() {
+            anyhow::bail!("notification key is empty");
+        }
+        let mut entries = read(&self.dir);
+        let mut removed = Vec::new();
+        entries.retain(|entry| {
+            if entry.key == key {
+                removed.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        *self
+            .last_undo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(removed);
+        write(&self.dir, entries)?;
+        self.changed.notify_one();
+        Ok(true)
+    }
+
+    pub fn undo(&self) -> Result<usize> {
+        let days = self.days.lock().unwrap_or_else(|error| error.into_inner());
+        let restored = self
+            .last_undo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .filter(|items| !items.is_empty())
+            .context("nothing to undo")?;
+        let count = restored.len();
+        let mut entries = read(&self.dir);
+        entries.extend(restored);
+        entries.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+        write(&self.dir, entries)?;
+        prune_at(&self.dir, *days, now_ms())?;
+        self.changed.notify_one();
+        Ok(count)
     }
 
     pub fn prune(&self) -> Result<usize> {
@@ -77,6 +133,29 @@ impl History {
             timestamp_ms.min(now)
         };
         record_new(&self.dir, key, package, app, title, body, timestamp)?;
+        prune_at(&self.dir, *days, now)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_new_in_place(
+        &self,
+        key: &str,
+        package: &str,
+        app: &str,
+        title: &str,
+        body: &str,
+        timestamp_ms: u64,
+    ) -> Result<()> {
+        let days = self.days.lock().unwrap_or_else(|error| error.into_inner());
+        let now = now_ms();
+        let timestamp = if timestamp_ms == 0 {
+            now
+        } else {
+            timestamp_ms.min(now)
+        };
+        record_new_in_place(&self.dir, key, package, app, title, body, timestamp)?;
         prune_at(&self.dir, *days, now)?;
         self.changed.notify_one();
         Ok(())
@@ -200,6 +279,54 @@ pub fn record_new(
     let mut entries = read(dir);
     // A single Android notification key can represent multiple real arrivals (chat apps commonly
     // reuse one conversation key). History is an event log, so every NOTIF_NEW keeps its own row.
+    entries.insert(0, entry);
+    write(dir, entries)
+}
+
+pub fn record_new_in_place(
+    dir: &Path,
+    key: &str,
+    package: &str,
+    app: &str,
+    title: &str,
+    body: &str,
+    timestamp_ms: u64,
+) -> Result<()> {
+    let key = one_line(key, 512);
+    if key.is_empty() {
+        anyhow::bail!("notification has no key");
+    }
+    let mut entries = read(dir);
+    let existing = entries.iter().position(|entry| entry.key == key);
+    let previous = existing.map(|index| entries.remove(index));
+    let pkg = one_line(package, 256);
+    let app_name = one_line(app, 128);
+    let entry = Entry {
+        timestamp_ms: if timestamp_ms == 0 {
+            now_ms()
+        } else {
+            timestamp_ms
+        },
+        key,
+        package: if pkg.is_empty() {
+            previous
+                .as_ref()
+                .map(|e| e.package.clone())
+                .unwrap_or_default()
+        } else {
+            pkg
+        },
+        app: if app_name.is_empty() {
+            previous
+                .as_ref()
+                .map(|e| e.app.clone())
+                .unwrap_or_else(|| String::from("Phone"))
+        } else {
+            app_name
+        },
+        title: one_line(title, 512),
+        body: one_line(body, 1024),
+    };
     entries.insert(0, entry);
     write(dir, entries)
 }
@@ -381,6 +508,47 @@ mod tests {
         let entries = read(&dir);
         assert_eq!(entries.len(), MAX_ENTRIES);
         assert_eq!(entries[0].key, format!("key-{}", MAX_ENTRIES + 19));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn in_place_progress_replaces_existing_row_and_dismiss_or_clear_can_undo() {
+        let dir = scratch("in-place-undo");
+        let history = History::new(&dir, 30).unwrap();
+        let now = now_ms();
+        history
+            .record_new_in_place(
+                "dl-1",
+                "dev.imranr.obtainium",
+                "Obtainium",
+                "Updating app",
+                "10%",
+                now,
+            )
+            .unwrap();
+        history
+            .record_new_in_place(
+                "dl-1",
+                "dev.imranr.obtainium",
+                "Obtainium",
+                "Updating app",
+                "80%",
+                now,
+            )
+            .unwrap();
+        let entries = read(&dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].body, "80%");
+
+        assert!(history.remove_key("dl-1").unwrap());
+        assert!(read(&dir).is_empty());
+        assert_eq!(history.undo().unwrap(), 1);
+        assert_eq!(read(&dir).len(), 1);
+
+        history.clear().unwrap();
+        assert!(read(&dir).is_empty());
+        assert_eq!(history.undo().unwrap(), 1);
+        assert_eq!(read(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

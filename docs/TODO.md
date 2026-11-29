@@ -179,4 +179,40 @@
 ## Deliberately out of scope
 
 - General remote filesystem browsing/mounting unless product scope is explicitly changed.
-- Telephony, SMS, screen mirroring, remote control/input, and media control.
+- Telephony, SMS, screen mirroring, remote control/input, and media control. (Tracked as optional out-of-process plugins in Phase 5 rather than core resident daemon code.)
+
+## NectarLink-inspired optimization roadmap (Phases 1–5)
+
+Tracked here so nothing approved in the product roadmap is dropped. Every item must preserve Conduit's primary invariant: low Android idle CPU/radio wakeups, event-driven callbacks over polling, bounded memory/queues, and heavy work shifted to the plugged-in Windows side.
+
+### Phase 1 — Notification overhaul & PC -> Phone agent alerts (in progress)
+
+- [ ] **In-place progress notifications & Obtainium spam fix:** Detect progress / `FLAG_ONLY_ALERT_ONCE` updates on Android, route via `NOTIF_UPDATE` with event-driven timestamp throttling (no timers), render native Windows WinRT `<progress>` bar in-place with `SuppressPopup=true`, and update `notification_history.rs` in-place instead of appending duplicate rows.
+- [ ] **Android 16 Live Updates (`ProgressStyle`):** Allow promoted ongoing / `ProgressStyle` live updates through `worthMirroring` while keeping standard foreground-service/media ongoing notifications filtered, updating in-place on Windows.
+- [ ] **PC -> Phone reverse task notifications (`TASK_NOTIFY`):** Add `Kind.TASK_NOTIFY` and `conduit-daemon notify [--to <id>] [--source <name>] [--tag <tag>] [--url <url>] [--urgent] <title> [body]` over the existing Named Pipe for multi-agent workflows (Codex, Claude Code, Pi, OMP, Droid, OpenCode, Grok, Hermes, AgentDock).
+- [ ] **Per-PC feature toggles & notification management:** Independent Notifications/Clipboard/Captures toggles per paired desktop on Android; bidirectional dismissal (`NOTIF_REMOVE` Windows -> Android); per-app mute/hide sync (`NOTIF_MUTE_APP`) with Android unmute management; app grouping/collapse and finite Undo notice in `conduit-rune`.
+
+### Phase 2 — File transfer reliability & usability
+
+- [ ] **Persistent offline `Waiting to send` queue:** Queue files, links, and latest clipboard when offline and flush automatically on reconnect (event-driven, zero polling).
+- [ ] **Resumable & verified transfers:** Pause/resume, offset-based reconnect resume, and end-to-end SHA-256 / BLAKE3 verification.
+- [ ] **Recursive folder transfer & richer Windows file entrypoints:** Folder send/receive, drag-and-drop onto `conduit-rune`, Windows `Ctrl+C` (`CF_HDROP`) file bridge, and Win11 top-level Explorer context menu.
+- [ ] **Optional LocalSend v2.1 LAN interop toggle:** Opt-in UDP `53317` + HTTP `/api/localsend/v2/*` interop for sharing with non-Conduit LAN devices.
+
+### Phase 3 — Connection diagnostics, fallback links & self-update
+
+- [ ] **On-demand Connection Doctor:** One-shot diagnostic check for Windows Firewall, public/private network profile, VPN routing, mDNS/AP isolation, and Android battery optimization/OEM freezer state.
+- [ ] **USB ADB tunnel direct transport:** Zero-radio high-bandwidth USB fallback (plus evaluate offline Bluetooth fallback).
+- [ ] **In-app GitHub Releases update check:** SHA-256 verified update check with bidirectional `update.hint`.
+
+### Phase 4 — Zero-idle-cost utilities
+
+- [ ] **Passive battery reporting & low/full alerts:** Event-driven Android battery/charging state reporting (threshold-based, zero polling).
+- [ ] **Find My Device (`device.ring`):** Ring phone/desktop even in silent mode.
+- [ ] **Richer Handoff:** Maps (`geo:`) and video URLs with playback timestamp.
+- [ ] **On-demand desktop surfaces in `conduit-rune`:** Command Palette (`Ctrl+Alt+Space`), slide-out Shelf (`Ctrl+Alt+S`), and unified searchable Timeline.
+
+### Phase 5 — Non-root Elevated mode & out-of-process plugin architecture
+
+- [ ] **Non-root Elevated mode (Wireless Debugging / Shizuku / USB ADB):** Optional elevated helper for background clipboard read and Android 15+ sensitive OTP notifications without root.
+- [ ] **Out-of-process plugin/add-on boundary & Capability Matrix:** Windows sidecar subprocesses over Named Pipe + `iroh` QUIC streams; Android same-signature add-on APKs via AIDL + `signature` permission, so optional heavy capabilities (mirroring, webcam, telephony/SMS, remote input, Cloud Files storage mount) incur zero idle overhead when inactive or uninstalled.

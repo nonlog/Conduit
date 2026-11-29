@@ -274,6 +274,45 @@ async fn run() -> Result<()> {
             println!("Shared {url}");
             return Ok(());
         }
+        if command == "notify" {
+            let usage = "usage: conduit-daemon notify [--to <id>] [--source <name>] [--tag <tag>] [--url <url>] [--urgent] <title> [body]";
+            let mut req = control::TaskNotifyRequest {
+                to: None,
+                source: String::new(),
+                title: String::new(),
+                body: String::new(),
+                tag: String::new(),
+                url: String::new(),
+                urgent: false,
+            };
+            let mut body_parts: Vec<String> = Vec::new();
+            while let Some(arg) = args.next() {
+                let text = arg.to_string_lossy();
+                if text == "--to" {
+                    let id = args.next().context(usage)?;
+                    req.to = Some(id.to_string_lossy().into_owned());
+                } else if text == "--source" || text == "-s" {
+                    req.source = args.next().context(usage)?.to_string_lossy().into_owned();
+                } else if text == "--tag" || text == "-t" {
+                    req.tag = args.next().context(usage)?.to_string_lossy().into_owned();
+                } else if text == "--url" {
+                    req.url = args.next().context(usage)?.to_string_lossy().into_owned();
+                } else if text == "--urgent" || text == "-u" {
+                    req.urgent = true;
+                } else if req.title.is_empty() {
+                    req.title = text.into_owned();
+                } else {
+                    body_parts.push(text.into_owned());
+                }
+            }
+            req.body = body_parts.join(" ");
+            if req.title.is_empty() && req.body.is_empty() {
+                bail!("{usage}");
+            }
+            control::task_notify(&req).await?;
+            println!("Notified phone");
+            return Ok(());
+        }
         if command == "peer" {
             let action = args
                 .next()
@@ -498,14 +537,38 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         if command == "notifications" {
-            let action = args
-                .next()
-                .context("usage: conduit-daemon notifications <clear|prune>")?;
+            let usage = "usage: conduit-daemon notifications <clear|prune|undo|dismiss <key>|mute <package>|unmute <package>>";
+            let action = args.next().context(usage)?;
             let action = action.to_string_lossy();
-            if args.next().is_some() || !matches!(action.as_ref(), "clear" | "prune") {
-                bail!("usage: conduit-daemon notifications <clear|prune>");
+            match action.as_ref() {
+                "clear" | "prune" => {
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    control::notifications(action == "clear").await?;
+                }
+                "undo" => {
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    control::undo_notifications().await?;
+                }
+                "dismiss" => {
+                    let key = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    control::dismiss_notification(&key).await?;
+                }
+                "mute" | "unmute" => {
+                    let pkg = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    control::mute_notification_app(&pkg, action == "mute").await?;
+                }
+                _ => bail!("{usage}"),
             }
-            control::notifications(action == "clear").await?;
             return Ok(());
         }
         if command == "transfers" {
@@ -671,6 +734,10 @@ async fn run() -> Result<()> {
     // it, so a share never lands on whichever peer happened to connect first.
     let (share_tx, _) = broadcast::channel::<control::SharedUrlRequest>(16);
     let control_share_tx = share_tx.clone();
+    let (task_notify_tx, _) = broadcast::channel::<control::TaskNotifyRequest>(32);
+    let control_task_notify_tx = task_notify_tx.clone();
+    let (notif_control_tx, _) = broadcast::channel::<control::NotifControlRequest>(32);
+    let control_notif_control_tx = notif_control_tx.clone();
     // Likewise one toast thread. A failure here is not fatal: clipboard sync is still
     // worth having on a machine where the notification platform will not cooperate.
     let toasts = match toast::Notifier::start(
@@ -702,12 +769,16 @@ async fn run() -> Result<()> {
     let control_transfers = desktop_status.transfers.clone();
     let control_history = history.clone();
     let control_dir = dir.clone();
+    let control_toasts = toasts.clone();
     let control_task = tokio::spawn(async move {
         if let Err(e) = control::serve(
             outbound_tx,
             reload_tx,
             pair_tx,
             control_share_tx,
+            control_task_notify_tx,
+            control_notif_control_tx,
+            control_toasts,
             control_transfers,
             control_history,
             control_dir,
@@ -1350,6 +1421,8 @@ async fn run() -> Result<()> {
         let toast_action_tx = toast_action_tx.clone();
         let pair_session_tx = pair_session_tx.clone();
         let share_tx = share_tx.clone();
+        let task_notify_tx = task_notify_tx.clone();
+        let notif_control_tx = notif_control_tx.clone();
         let data_dir = dir.clone();
         let history = history.clone();
         let end_tx = event_tx.clone();
@@ -1376,6 +1449,8 @@ async fn run() -> Result<()> {
                 &toast_action_tx,
                 &pair_session_tx,
                 &share_tx,
+                &task_notify_tx,
+                &notif_control_tx,
                 &end_tx,
                 &data_dir,
                 &history,
@@ -1667,6 +1742,8 @@ async fn serve(
     toast_action_tx: &broadcast::Sender<pb::NotifAction>,
     pair_session_tx: &broadcast::Sender<control::PairAction>,
     share_tx: &broadcast::Sender<control::SharedUrlRequest>,
+    task_notify_tx: &broadcast::Sender<control::TaskNotifyRequest>,
+    notif_control_tx: &broadcast::Sender<control::NotifControlRequest>,
     end_tx: &mpsc::UnboundedSender<DaemonEvent>,
     data_dir: &std::path::Path,
     history: &notification_history::History,
@@ -1711,6 +1788,8 @@ async fn serve(
     let mut pair_actions = pair_session_tx.subscribe();
     // A shared page is addressed to one peer; every other live session ignores it.
     let mut shared_urls = share_tx.subscribe();
+    let mut task_notifies = task_notify_tx.subscribe();
+    let mut notif_controls = notif_control_tx.subscribe();
     // At most one image in flight, and it dies with the session: a peer that vanishes
     // mid-transfer cannot leave a partial buffer behind for the next one to inherit.
     let mut incoming: Option<image::Assembly> = None;
@@ -1986,6 +2065,65 @@ async fn serve(
             }
             // Only the phone has notification replies to receive; a desktop peer must never be
             // sent a toast action this computer's user clicked.
+            request = task_notifies.recv(), if phone && !heartbeat.awaiting_pong() && control_ready => {
+                match request {
+                    Ok(request) if request.to.as_deref().is_none_or(|id| id == remote_id) => {
+                        let source = if request.source.trim().is_empty() {
+                            advert::hostname()
+                        } else {
+                            request.source
+                        };
+                        let ts = now_ms();
+                        let task = pb::TaskNotify {
+                            id: format!("{local_id}-{ts}"),
+                            source,
+                            title: request.title,
+                            body: request.body,
+                            tag: request.tag,
+                            url: request.url,
+                            urgent: request.urgent,
+                            timestamp_ms: ts,
+                        };
+                        session
+                            .send(&mut stream, pb::Kind::TaskNotify, &task.encode_to_vec())
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(skipped = n, "task notify ring lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+                continue;
+            }
+            control_req = notif_controls.recv(), if phone && !heartbeat.awaiting_pong() && control_ready => {
+                match control_req {
+                    Ok(control::NotifControlRequest::Dismiss { key }) => {
+                        let remove = pb::NotifRemove {
+                            key,
+                            tag: String::new(),
+                            package: String::new(),
+                        };
+                        session
+                            .send(&mut stream, pb::Kind::NotifRemove, &remove.encode_to_vec())
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(control::NotifControlRequest::MuteApp { package, muted }) => {
+                        let mute = pb::NotifMuteApp { package, muted };
+                        session
+                            .send(&mut stream, pb::Kind::NotifMuteApp, &mute.encode_to_vec())
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(skipped = n, "notification control ring lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+                continue;
+            }
             action = toast_actions.recv(), if phone && !heartbeat.awaiting_pong() && control_ready => {
                 match action {
                     Ok(action) => {
@@ -2201,14 +2339,36 @@ async fn serve(
                 {
                     warn!(%error, "could not cache notification app icon");
                 }
-                if let Err(e) = history.record_new(
-                    &notif.key,
-                    &notif.package,
-                    &app,
-                    &notif.title,
-                    &notif.text,
-                    notif.timestamp_ms,
-                ) {
+                let progress = notif_progress(
+                    notif.progress,
+                    notif.progress_max,
+                    notif.progress_indeterminate,
+                    notif.is_live_update,
+                    &notif.progress_status,
+                );
+                let history_body = format_notif_body(&notif.text, progress.as_ref());
+                let in_place = notif.suppress_popup
+                    || progress.as_ref().is_some_and(toast::Progress::is_in_place);
+                let hist_res = if in_place {
+                    history.record_new_in_place(
+                        &notif.key,
+                        &notif.package,
+                        &app,
+                        &notif.title,
+                        &history_body,
+                        notif.timestamp_ms,
+                    )
+                } else {
+                    history.record_new(
+                        &notif.key,
+                        &notif.package,
+                        &app,
+                        &notif.title,
+                        &history_body,
+                        notif.timestamp_ms,
+                    )
+                };
+                if let Err(e) = hist_res {
                     warn!(error = %e, "could not record notification history");
                 }
                 if let Some(toasts) = toasts {
@@ -2223,6 +2383,7 @@ async fn serve(
                         avatar: notif.large_icon_png,
                         actions: notif.actions,
                         suppress_popup: notif.suppress_popup,
+                        progress,
                     });
                 }
             }
@@ -2234,7 +2395,15 @@ async fn serve(
                     warn!("malformed notification update dropped");
                     continue;
                 };
-                if let Err(e) = history.record_update(&notif.key, &notif.title, &notif.text) {
+                let progress = notif_progress(
+                    notif.progress,
+                    notif.progress_max,
+                    notif.progress_indeterminate,
+                    notif.is_live_update,
+                    &notif.progress_status,
+                );
+                let history_body = format_notif_body(&notif.text, progress.as_ref());
+                if let Err(e) = history.record_update(&notif.key, &notif.title, &history_body) {
                     warn!(error = %e, "could not update notification history");
                 }
                 if let Some(toasts) = toasts {
@@ -2243,6 +2412,7 @@ async fn serve(
                         title: notif.title,
                         body: notif.text,
                         messages: notif.messages,
+                        progress,
                     });
                 }
             }
@@ -2493,6 +2663,53 @@ async fn serve(
             }
             other => warn!(?other, "unhandled kind"),
         }
+    }
+}
+
+fn notif_progress(
+    value: i32,
+    max: i32,
+    indeterminate: bool,
+    is_live_update: bool,
+    status: &str,
+) -> Option<toast::Progress> {
+    if max <= 0 && !indeterminate && !is_live_update {
+        return None;
+    }
+    Some(toast::Progress {
+        value,
+        max: max.max(0),
+        indeterminate,
+        is_live_update,
+        status: status.trim().to_owned(),
+    })
+}
+
+fn format_notif_body(text: &str, progress: Option<&toast::Progress>) -> String {
+    let base = text.trim();
+    let Some(p) = progress else {
+        return base.to_owned();
+    };
+    let suffix = if p.max > 0 {
+        let pct = (i64::from(p.value.clamp(0, p.max)) * 100) / i64::from(p.max);
+        if base.contains(&format!("{pct}%")) {
+            String::new()
+        } else if !p.status.is_empty() {
+            format!("{} ({pct}%)", p.status)
+        } else {
+            format!("{pct}%")
+        }
+    } else if !p.status.is_empty() && !base.contains(&p.status) {
+        p.status.clone()
+    } else {
+        String::new()
+    };
+    if suffix.is_empty() {
+        base.to_owned()
+    } else if base.is_empty() {
+        suffix
+    } else {
+        format!("{base} · {suffix}")
     }
 }
 

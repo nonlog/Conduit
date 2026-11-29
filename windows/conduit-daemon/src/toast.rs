@@ -144,6 +144,26 @@ fn file_url(path: &Path) -> String {
     )
 }
 
+/// Progress / Android 16 Live Update metadata carried on mirrored notifications.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub value: i32,
+    pub max: i32,
+    pub indeterminate: bool,
+    pub is_live_update: bool,
+    pub status: String,
+}
+
+impl Progress {
+    pub fn has_bar(&self) -> bool {
+        self.max > 0 || self.indeterminate
+    }
+
+    pub fn is_in_place(&self) -> bool {
+        self.has_bar() || self.is_live_update
+    }
+}
+
 pub enum Cmd {
     Show {
         key: String,
@@ -164,6 +184,7 @@ pub enum Cmd {
         /// An already-visible Android notification changed structural action metadata. Rebuild the
         /// same Windows tag silently rather than generating a second popup merely to refresh buttons.
         suppress_popup: bool,
+        progress: Option<Progress>,
     },
     /// Same key, new text. Silent — Windows does not re-alert on an update, which is the
     /// point: a chat thread gaining a message should not pop a second time.
@@ -172,6 +193,7 @@ pub enum Cmd {
         title: String,
         body: String,
         messages: Vec<pb::TextMessage>,
+        progress: Option<Progress>,
     },
     Hide {
         key: String,
@@ -463,6 +485,7 @@ struct ToastShape {
     logo: Option<PathBuf>,
     actions: Vec<pb::NotifActionDesc>,
     code: Option<String>,
+    has_progress_bar: bool,
 }
 
 fn pump(
@@ -500,9 +523,19 @@ fn pump(
                 avatar,
                 actions,
                 suppress_popup,
+                progress,
             } => {
-                next_instance = next_instance.wrapping_add(1);
-                let toast_key = format!("{key}@conduit-event-{next_instance}");
+                let in_place =
+                    suppress_popup || progress.as_ref().is_some_and(Progress::is_in_place);
+                let has_progress_bar = progress.as_ref().is_some_and(Progress::has_bar);
+                let toast_key = if in_place {
+                    // Progress/Live Update notifications keep one stable Windows toast tag so
+                    // downloaders like Obtainium refresh in place instead of stacking 10+ toasts.
+                    key.clone()
+                } else {
+                    next_instance = next_instance.wrapping_add(1);
+                    format!("{key}@conduit-event-{next_instance}")
+                };
                 // A cache write that fails costs the toast its picture, nothing more, so
                 // the logo is resolved leniently and the toast still shows.
                 let logo = cache
@@ -531,6 +564,7 @@ fn pump(
                     &actions,
                     code.as_deref(),
                     suppress_popup,
+                    progress.as_ref(),
                     &action_tx,
                     &clipboard,
                 ) {
@@ -551,10 +585,10 @@ fn pump(
                                 let _ = hide(&evict);
                             }
                         }
-                        instances
-                            .entry(key.clone())
-                            .or_default()
-                            .push(toast_key.clone());
+                        let bucket = instances.entry(key.clone()).or_default();
+                        if !bucket.contains(&toast_key) {
+                            bucket.push(toast_key.clone());
+                        }
                         shapes.insert(
                             toast_key.clone(),
                             ToastShape {
@@ -563,6 +597,7 @@ fn pump(
                                 logo,
                                 actions,
                                 code,
+                                has_progress_bar,
                             },
                         );
                         if let Some(toast) = toast {
@@ -580,6 +615,7 @@ fn pump(
                 title,
                 body,
                 messages,
+                progress,
             } => {
                 let toast_key = instances
                     .get(&key)
@@ -587,10 +623,11 @@ fn pump(
                     .cloned()
                     .unwrap_or_else(|| key.clone());
                 let code = verification_code::extract(&title, &body, &messages);
+                let next_has_bar = progress.as_ref().is_some_and(Progress::has_bar);
                 let shape = shapes.get(&toast_key).cloned();
                 if let Some(shape) = shape {
-                    if shape.code != code {
-                        if auto_copy_otp.load(Ordering::Relaxed) {
+                    if shape.code != code || shape.has_progress_bar != next_has_bar {
+                        if shape.code != code && auto_copy_otp.load(Ordering::Relaxed) {
                             if let Some(ref value) = code {
                                 if let Err(e) = clipboard.apply_private(value) {
                                     warn!(error = %e, "could not auto-copy updated verification code");
@@ -609,12 +646,14 @@ fn pump(
                             &shape.actions,
                             code.as_deref(),
                             true,
+                            progress.as_ref(),
                             &action_tx,
                             &clipboard,
                         ) {
                             Ok(toast) => {
                                 if let Some(shape) = shapes.get_mut(&toast_key) {
                                     shape.code = code;
+                                    shape.has_progress_bar = next_has_bar;
                                 }
                                 if let Some(toast) = toast {
                                     actionable.insert(toast_key, toast);
@@ -626,10 +665,24 @@ fn pump(
                             Err(e) => Err(e),
                         }
                     } else {
-                        update(notifier, &toast_key, &title, &body, &messages)
+                        update(
+                            notifier,
+                            &toast_key,
+                            &title,
+                            &body,
+                            &messages,
+                            progress.as_ref(),
+                        )
                     }
                 } else {
-                    update(notifier, &toast_key, &title, &body, &messages)
+                    update(
+                        notifier,
+                        &toast_key,
+                        &title,
+                        &body,
+                        &messages,
+                        progress.as_ref(),
+                    )
                 }
             }
             Cmd::Hide { key } => {
@@ -692,17 +745,21 @@ fn show(
     actions: &[pb::NotifActionDesc],
     copy_code: Option<&str>,
     suppress_popup: bool,
+    progress: Option<&Progress>,
     action_tx: &broadcast::Sender<pb::NotifAction>,
     clipboard: &Arc<clip::Bridge>,
 ) -> Result<Option<ToastNotification>> {
+    let has_bar = progress.is_some_and(Progress::has_bar);
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from(show_xml(app, logo, actions, copy_code)))?;
+    xml.LoadXml(&HSTRING::from(show_xml(
+        app, logo, actions, copy_code, has_bar,
+    )))?;
 
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     let tag = tag_for(toast_key);
     toast.SetTag(&HSTRING::from(&tag))?;
     toast.SetGroup(&HSTRING::from(GROUP))?;
-    toast.SetData(&data(title, body, messages)?)?;
+    toast.SetData(&data(title, body, messages, progress)?)?;
     toast.SetSuppressPopup(suppress_popup)?;
     let has_copy_code = copy_code.is_some();
     if !actions.is_empty() || has_copy_code {
@@ -778,6 +835,7 @@ fn show_xml(
     logo: Option<&Path>,
     actions: &[pb::NotifActionDesc],
     copy_code: Option<&str>,
+    has_progress_bar: bool,
 ) -> String {
     let image = match logo {
         // Circle-cropped because that is what the slot is for, and because an Android
@@ -788,6 +846,11 @@ fn show_xml(
         ),
         None => String::new(),
     };
+    let progress_bar = if has_progress_bar {
+        r#"<progress title="{progressTitle}" value="{progressValue}" valueStringOverride="{progressPercent}" status="{progressStatus}"/>"#
+    } else {
+        ""
+    };
     let actions = action_xml(actions, copy_code);
     format!(
         r#"<toast>
@@ -797,6 +860,7 @@ fn show_xml(
                  <text hint-style="captionSubtle">{}</text>
                  <text hint-style="title">{{title}}</text>
                  <text>{{body}}</text>
+                 {progress_bar}
                </binding>
              </visual>
              {actions}
@@ -1209,12 +1273,13 @@ fn update(
     title: &str,
     body: &str,
     messages: &[pb::TextMessage],
+    progress: Option<&Progress>,
 ) -> Result<()> {
     let tag = tag_for(key);
     // NotificationUpdateResult::Failed comes back when the toast has already aged out of
     // Action Center. Nothing to do about it and nothing wrong, so it is not an error.
     let outcome = notifier.UpdateWithTagAndGroup(
-        &data(title, body, messages)?,
+        &data(title, body, messages, progress)?,
         &HSTRING::from(&tag),
         &HSTRING::from(GROUP),
     )?;
@@ -1236,7 +1301,12 @@ fn hide(key: &str) -> Result<()> {
 /// Sequence number 0 means "apply unconditionally". A non-zero sequence would make
 /// Windows reject data older than what it has, which needs a counter per toast; the
 /// single sender thread already guarantees order, so the counter would be dead weight.
-fn data(title: &str, body: &str, messages: &[pb::TextMessage]) -> Result<NotificationData> {
+fn data(
+    title: &str,
+    body: &str,
+    messages: &[pb::TextMessage],
+    progress: Option<&Progress>,
+) -> Result<NotificationData> {
     let data = NotificationData::new()?;
     let values = data.Values()?;
     values.Insert(&HSTRING::from("title"), &HSTRING::from(title))?;
@@ -1244,6 +1314,35 @@ fn data(title: &str, body: &str, messages: &[pb::TextMessage]) -> Result<Notific
         &HSTRING::from("body"),
         &HSTRING::from(conversation_body(body, messages)),
     )?;
+    if let Some(p) = progress.filter(|p| p.has_bar()) {
+        let (value_str, percent_str) = if p.indeterminate {
+            (String::from("indeterminate"), String::new())
+        } else {
+            let max = p.max.max(1);
+            let clamped = p.value.clamp(0, max);
+            let pct = (i64::from(clamped) * 100) / i64::from(max);
+            (
+                format!("{:.4}", f64::from(clamped) / f64::from(max)),
+                format!("{pct}%"),
+            )
+        };
+        let status = if !p.status.trim().is_empty() {
+            p.status.trim()
+        } else if p.is_live_update {
+            "Live update"
+        } else if !p.indeterminate && p.max > 0 && p.value >= p.max {
+            "Complete"
+        } else {
+            "In progress"
+        };
+        values.Insert(&HSTRING::from("progressTitle"), &HSTRING::from(""))?;
+        values.Insert(&HSTRING::from("progressValue"), &HSTRING::from(&value_str))?;
+        values.Insert(
+            &HSTRING::from("progressPercent"),
+            &HSTRING::from(&percent_str),
+        )?;
+        values.Insert(&HSTRING::from("progressStatus"), &HSTRING::from(status))?;
+    }
     data.SetSequenceNumber(0)?;
     Ok(data)
 }
@@ -1479,7 +1578,13 @@ mod tests {
         let logo = Path::new(r"C:\Users\a b\Conduit\icons\deadbeef.png");
 
         let xml = XmlDocument::new()?;
-        xml.LoadXml(&HSTRING::from(show_xml("WeChat", Some(logo), &[], None)))?;
+        xml.LoadXml(&HSTRING::from(show_xml(
+            "WeChat",
+            Some(logo),
+            &[],
+            None,
+            false,
+        )))?;
         let images = xml.GetElementsByTagName(&HSTRING::from("image"))?;
         assert_eq!(images.Length()?, 1, "the toast has no logo element");
         let image = images.GetAt(0)?;
@@ -1503,7 +1608,7 @@ mod tests {
 
         // No icon yet: still a valid toast, just a bare one.
         let plain = XmlDocument::new()?;
-        plain.LoadXml(&HSTRING::from(show_xml("WeChat", None, &[], None)))?;
+        plain.LoadXml(&HSTRING::from(show_xml("WeChat", None, &[], None, false)))?;
         assert_eq!(
             plain
                 .GetElementsByTagName(&HSTRING::from("image"))?
@@ -1517,7 +1622,7 @@ mod tests {
     fn source_app_name_is_the_first_readable_line_above_the_notification_title() -> Result<()> {
         crate::image::ensure_mta();
         let xml = XmlDocument::new()?;
-        xml.LoadXml(&HSTRING::from(show_xml("ChatGPT", None, &[], None)))?;
+        xml.LoadXml(&HSTRING::from(show_xml("ChatGPT", None, &[], None, false)))?;
         let texts = xml.GetElementsByTagName(&HSTRING::from("text"))?;
         assert_eq!(texts.Length()?, 3);
         let source = texts.GetAt(0)?;
@@ -1564,7 +1669,9 @@ mod tests {
             },
         ];
         let xml = XmlDocument::new()?;
-        xml.LoadXml(&HSTRING::from(show_xml("Chat", None, &actions, None)))?;
+        xml.LoadXml(&HSTRING::from(show_xml(
+            "Chat", None, &actions, None, false,
+        )))?;
         assert_eq!(
             xml.GetElementsByTagName(&HSTRING::from("input"))?
                 .Length()?,
@@ -1576,8 +1683,8 @@ mod tests {
             2,
             "later RemoteInput action must be omitted"
         );
-        assert!(show_xml("Chat", None, &actions, None).contains("Reply &amp; send"));
-        assert!(show_xml("Chat", None, &actions, None).contains("Mark &lt;read&gt;"));
+        assert!(show_xml("Chat", None, &actions, None, false).contains("Reply &amp; send"));
+        assert!(show_xml("Chat", None, &actions, None, false).contains("Mark &lt;read&gt;"));
         assert_eq!(parse_action_index("action=7"), Some(7));
         assert_eq!(parse_action_index("action=nope"), None);
         assert_eq!(parse_action_index("launch=7"), None);
@@ -1593,7 +1700,7 @@ mod tests {
             has_remote_input: true,
             result_key: "message".into(),
         }];
-        let markup = show_xml("Messages", None, &actions, Some("482731"));
+        let markup = show_xml("Messages", None, &actions, Some("482731"), false);
         let xml = XmlDocument::new()?;
         xml.LoadXml(&HSTRING::from(&markup))?;
         assert_eq!(
@@ -1626,6 +1733,7 @@ mod tests {
             None,
             &actions,
             Some("123456"),
+            false,
         )))?;
         assert_eq!(
             xml.GetElementsByTagName(&HSTRING::from("action"))?
@@ -1945,6 +2053,59 @@ mod tests {
         assert!(!safe_web_url("file:///C:/secret.txt"));
         assert!(!safe_web_url("javascript:alert(1)"));
         assert!(safe_web_url("HTTPS://example.com/Path"));
+        Ok(())
+    }
+
+    #[test]
+    fn progress_notification_markup_and_data_bind_determinate_and_indeterminate() -> Result<()> {
+        crate::image::ensure_mta();
+        let markup = show_xml("Obtainium", None, &[], None, true);
+        let xml = XmlDocument::new()?;
+        xml.LoadXml(&HSTRING::from(&markup))?;
+        assert_eq!(
+            xml.GetElementsByTagName(&HSTRING::from("progress"))?
+                .Length()?,
+            1
+        );
+        let det = Progress {
+            value: 45,
+            max: 100,
+            indeterminate: false,
+            is_live_update: false,
+            status: "Downloading".into(),
+        };
+        let det_data = data("Updating app", "4.5 MB", &[], Some(&det))?;
+        let vals = det_data.Values()?;
+        assert_eq!(
+            vals.Lookup(&HSTRING::from("progressValue"))?.to_string(),
+            "0.4500"
+        );
+        assert_eq!(
+            vals.Lookup(&HSTRING::from("progressPercent"))?.to_string(),
+            "45%"
+        );
+        assert_eq!(
+            vals.Lookup(&HSTRING::from("progressStatus"))?.to_string(),
+            "Downloading"
+        );
+
+        let indet = Progress {
+            value: 0,
+            max: 0,
+            indeterminate: true,
+            is_live_update: true,
+            status: String::new(),
+        };
+        let indet_data = data("Ride arriving", "2 min", &[], Some(&indet))?;
+        let ivals = indet_data.Values()?;
+        assert_eq!(
+            ivals.Lookup(&HSTRING::from("progressValue"))?.to_string(),
+            "indeterminate"
+        );
+        assert_eq!(
+            ivals.Lookup(&HSTRING::from("progressStatus"))?.to_string(),
+            "Live update"
+        );
         Ok(())
     }
 }

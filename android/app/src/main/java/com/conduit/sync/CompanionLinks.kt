@@ -6,6 +6,9 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.conduit.sync.proto.NotifAction
+import com.conduit.sync.proto.NotifMuteApp
+import com.conduit.sync.proto.NotifRemove
+import com.conduit.sync.proto.TaskNotify
 import java.net.InetSocketAddress
 
 private const val EXTRA_TAG = "conduit.peers"
@@ -34,6 +37,9 @@ internal class CompanionLinks(
     private val onAction: (NotifAction) -> Unit,
     private val onForgotten: (String) -> Unit,
     private val onWallpaper: (Link, ByteArray) -> Unit,
+    private val onRemoveNotification: (NotifRemove) -> Unit = {},
+    private val onMuteNotificationApp: (NotifMuteApp) -> Unit = {},
+    private val onTaskNotify: (String, TaskNotify) -> Unit = { _, _ -> },
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val peers = LinkedHashMap<String, Peer>()
@@ -219,6 +225,9 @@ internal class CompanionLinks(
                     }
                 }
                 override fun onNotificationAction(action: NotifAction) = onAction(action)
+                override fun onNotificationRemove(remove: NotifRemove) = onRemoveNotification(remove)
+                override fun onNotificationMuteApp(mute: NotifMuteApp) = onMuteNotificationApp(mute)
+                override fun onTaskNotify(task: TaskNotify) = onTaskNotify(id, task)
                 override fun onWallpaperHash(hash: ByteArray) = onWallpaper(link, hash)
                 override fun onSessionLost() = Unit
             },

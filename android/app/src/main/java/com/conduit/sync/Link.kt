@@ -16,6 +16,9 @@ import com.conduit.sync.proto.FileOffer
 import com.conduit.sync.proto.FileResult
 import com.conduit.sync.proto.Kind
 import com.conduit.sync.proto.NotifAction
+import com.conduit.sync.proto.NotifMuteApp
+import com.conduit.sync.proto.NotifRemove
+import com.conduit.sync.proto.TaskNotify
 import com.conduit.sync.proto.PairRequest
 import com.conduit.sync.proto.PairResponse
 import com.conduit.sync.proto.PeerRoster
@@ -166,6 +169,15 @@ class Link(
 
         /** A Windows toast action, already authenticated by the live Noise peer. */
         fun onNotificationAction(action: NotifAction) {}
+
+        /** A Windows dismissal for a previously mirrored notification key. */
+        fun onNotificationRemove(remove: NotifRemove) {}
+
+        /** A Windows request to mute or unmute mirrored notifications for one app package. */
+        fun onNotificationMuteApp(mute: NotifMuteApp) {}
+
+        /** A desktop -> phone task or coding-agent alert. */
+        fun onTaskNotify(task: TaskNotify) {}
 
         /**
          * Called after Noise XX exposes the peer static key but before any application data is
@@ -987,6 +999,18 @@ class Link(
 
             Kind.NOTIF_ACTION -> {
                 events.onNotificationAction(NotifAction.parseFrom(envelope.payload))
+            }
+
+            Kind.NOTIF_REMOVE -> {
+                events.onNotificationRemove(NotifRemove.parseFrom(envelope.payload))
+            }
+
+            Kind.NOTIF_MUTE_APP -> {
+                events.onNotificationMuteApp(NotifMuteApp.parseFrom(envelope.payload))
+            }
+
+            Kind.TASK_NOTIFY -> {
+                events.onTaskNotify(TaskNotify.parseFrom(envelope.payload))
             }
 
             Kind.CLIP_IMAGE_HEADER -> {

@@ -10,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -18,6 +19,7 @@ import com.conduit.sync.proto.NotifAction
 import com.conduit.sync.proto.NotifActionDesc
 import com.conduit.sync.proto.NotifNew
 import com.conduit.sync.proto.NotifRemove
+import com.conduit.sync.proto.NotifUpdate
 import com.conduit.sync.proto.TextMessage
 import com.google.protobuf.ByteString
 import java.io.ByteArrayOutputStream
@@ -33,6 +35,11 @@ internal const val NOTIF_MAX_MESSAGE_TEXT = 320
 private const val NOTIF_MAX_ACTIONS = 5
 private const val NOTIF_MAX_ACTION_LABEL = 80
 private const val NOTIF_MAX_REPLY = 2_000
+private const val NOTIF_MAX_PROGRESS_STATUS = 80
+/** Minimum interval between intermediate progress updates for one notification key (event-driven, zero timers). */
+internal const val PROGRESS_THROTTLE_MS = 1_500L
+/** Android 16 (API 36) Notification.FLAG_PROMOTED_ONGOING bit. */
+private const val FLAG_PROMOTED_ONGOING = 1 shl 18
 
 /**
  * Keys we have already posted, so a repost becomes an update rather than a second toast.
@@ -84,16 +91,97 @@ internal data class NotificationSnapshot(
     val body: String,
     val messages: List<TextMessage>,
     val actions: List<NotifActionDesc>,
+    val progress: Int = 0,
+    val progressMax: Int = 0,
+    val progressIndeterminate: Boolean = false,
+    val isLiveUpdate: Boolean = false,
+    val progressStatus: String = "",
+    val isProgressCategory: Boolean = false,
+    val lastSentElapsedMs: Long = 0L,
 ) {
+    val isProgress: Boolean
+        get() = progressMax > 0 || progressIndeterminate || isLiveUpdate || isProgressCategory
+
     override fun equals(other: Any?): Boolean =
         other is NotificationSnapshot &&
             title == other.title &&
             body == other.body &&
             messages == other.messages &&
-            actions == other.actions
+            actions == other.actions &&
+            progress == other.progress &&
+            progressMax == other.progressMax &&
+            progressIndeterminate == other.progressIndeterminate &&
+            isLiveUpdate == other.isLiveUpdate &&
+            progressStatus == other.progressStatus &&
+            isProgressCategory == other.isProgressCategory
 
-    override fun hashCode(): Int =
-        (((title.hashCode() * 31 + body.hashCode()) * 31 + messages.hashCode()) * 31 + actions.hashCode())
+    override fun hashCode(): Int {
+        var result = title.hashCode()
+        result = 31 * result + body.hashCode()
+        result = 31 * result + messages.hashCode()
+        result = 31 * result + actions.hashCode()
+        result = 31 * result + progress
+        result = 31 * result + progressMax
+        result = 31 * result + progressIndeterminate.hashCode()
+        result = 31 * result + isLiveUpdate.hashCode()
+        result = 31 * result + progressStatus.hashCode()
+        result = 31 * result + isProgressCategory.hashCode()
+        return result
+    }
+}
+
+internal enum class DeliveryPlan {
+    DROP_DUPLICATE,
+    THROTTLED_PROGRESS,
+    SEND_NEW,
+    SEND_NEW_SILENT,
+    SEND_UPDATE,
+}
+
+/**
+ * Pure delivery policy for incoming Android notification callbacks.
+ *
+ * - Identical rendered snapshots are dropped.
+ * - Download / progress / Live Update / FLAG_ONLY_ALERT_ONCE reposts coalesce onto a single
+ *   Windows notification via NOTIF_UPDATE with event-driven timestamp throttling (zero timers).
+ * - Ordinary messaging reposts keep emitting NOTIF_NEW so each chat message remains visible.
+ */
+internal fun decideNotificationDelivery(
+    previous: NotificationSnapshot?,
+    next: NotificationSnapshot,
+    onlyAlertOnce: Boolean,
+    nowElapsedMs: Long,
+    throttleMs: Long = PROGRESS_THROTTLE_MS,
+): DeliveryPlan {
+    if (previous == next) return DeliveryPlan.DROP_DUPLICATE
+    if (previous == null) {
+        return if (next.isProgress && !next.isLiveUpdate) {
+            DeliveryPlan.SEND_NEW_SILENT
+        } else {
+            DeliveryPlan.SEND_NEW
+        }
+    }
+    val inPlace = next.isProgress || previous.isProgress || onlyAlertOnce
+    if (!inPlace) return DeliveryPlan.SEND_NEW
+    if (next.isProgress) {
+        val finished = next.progressMax > 0 && next.progress >= next.progressMax
+        val elapsed = nowElapsedMs - previous.lastSentElapsedMs
+        if (!finished && previous.isProgress &&
+            next.title == previous.title &&
+            next.actions == previous.actions &&
+            elapsed in 0L until throttleMs
+        ) {
+            return DeliveryPlan.THROTTLED_PROGRESS
+        }
+    }
+    if (next.actions != previous.actions) {
+        return if (previous.isProgress && !next.isProgress) {
+            DeliveryPlan.SEND_NEW
+        } else {
+            DeliveryPlan.SEND_NEW_SILENT
+        }
+    }
+    return DeliveryPlan.SEND_UPDATE
 }
 
 /**
@@ -125,6 +213,12 @@ class NotificationRelay : NotificationListenerService() {
                 return
             }
             listener.performNow(action)
+        }
+
+        /** Dismisses a notification on Android when the user dismisses it on Windows. */
+        fun dismiss(key: String) {
+            val listener = live ?: return
+            listener.dismissNow(key)
         }
     }
 
@@ -170,12 +264,13 @@ class NotificationRelay : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        val targets = SyncService.connectedLinks()
+        val targets = SyncService.notificationLinks()
         if (targets.isEmpty()) return
-        val ranking = ranking(sbn)
-        if (!worthMirroring(sbn, ranking)) return
-
         val notification = sbn.notification
+        val isLiveUpdate = isLiveUpdateNotification(notification)
+        val ranking = ranking(sbn)
+        if (!worthMirroring(sbn, ranking, isLiveUpdate)) return
+
         val hide = Settings.hideNotificationContent
         val title = notification.extras.text(Notification.EXTRA_TITLE).take(NOTIF_MAX_TITLE)
         val body = notification.extras.text(Notification.EXTRA_TEXT)
@@ -183,40 +278,85 @@ class NotificationRelay : NotificationListenerService() {
             .take(NOTIF_MAX_TEXT)
         val messageRecords = if (hide) emptyList() else messagingMessages(notification)
         val messageDescs = textMessages(messageRecords)
-        // Nothing to render. A media-session or progress-only notification lands here.
+        val progressMax = notification.extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0).coerceAtLeast(0)
+        val progress = if (progressMax > 0) {
+            notification.extras.getInt(Notification.EXTRA_PROGRESS, 0).coerceIn(0, progressMax)
+        } else {
+            0
+        }
+        val progressIndeterminate = notification.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        val isProgressCategory = notification.category == Notification.CATEGORY_PROGRESS
+        val progressStatus = if (hide) {
+            ""
+        } else {
+            notification.extras.text(Notification.EXTRA_SUB_TEXT)
+                .ifEmpty { notification.extras.text(Notification.EXTRA_INFO_TEXT) }
+                .take(NOTIF_MAX_PROGRESS_STATUS)
+        }
+        // Nothing to render. A media-session or completely empty notification lands here.
         if (title.isEmpty() && body.isEmpty() && messageDescs.isEmpty()) return
 
-        // Redaction is applied here rather than by dropping the notification, so the desktop
-        // still says *that* something arrived and from which app — the app name travels
-        // separately and becomes the toast's source-app line. Applied after the emptiness
-        // check above, so hiding cannot turn a notification worth nothing into one worth a
-        // toast.
         val outTitle = if (hide) HIDDEN_TITLE else title
         val outBody = if (hide) "" else body
         val actionDescs = if (hide) emptyList() else actions(notification)
-
-        // A repeated Android key is not necessarily the same event. Messaging apps keep one
-        // notification key for a conversation and repost it for each new message. Mirror each real
-        // repost as a new Windows event; only an identical framework callback is suppressed.
+        val nowElapsed = SystemClock.elapsedRealtime()
         val snapshot = NotificationSnapshot(
             postTime = sbn.postTime,
             title = outTitle,
             body = outBody,
             messages = messageDescs,
             actions = actionDescs,
+            progress = if (hide) 0 else progress,
+            progressMax = if (hide) 0 else progressMax,
+            progressIndeterminate = if (hide) false else progressIndeterminate,
+            isLiveUpdate = isLiveUpdate,
+            progressStatus = progressStatus,
+            isProgressCategory = isProgressCategory,
+            lastSentElapsedMs = nowElapsed,
         )
-        val previous = posted.put(sbn.key, snapshot)
-        if (previous == snapshot) {
-            Log.d(TAG, "duplicate notification callback dropped for ${sbn.packageName}")
-            return
+        val previous = posted[sbn.key]
+        val onlyAlertOnce = (notification.flags and Notification.FLAG_ONLY_ALERT_ONCE) != 0
+        val plan = decideNotificationDelivery(previous, snapshot, onlyAlertOnce, nowElapsed)
+        when (plan) {
+            DeliveryPlan.DROP_DUPLICATE -> {
+                Log.d(TAG, "duplicate notification callback dropped for ${sbn.packageName}")
+                return
+            }
+            DeliveryPlan.THROTTLED_PROGRESS -> {
+                Log.d(TAG, "throttled intermediate progress update for ${sbn.packageName}")
+                return
+            }
+            DeliveryPlan.SEND_UPDATE -> {
+                posted[sbn.key] = snapshot
+                val key = sbn.key
+                Log.i(TAG, "notif update ${sbn.packageName} ${outTitle.take(40)} progress=$progress/$progressMax live=$isLiveUpdate")
+                val updatePayload = NotifUpdate.newBuilder()
+                    .setKey(key)
+                    .setTitle(outTitle)
+                    .setText(outBody)
+                    .addAllMessages(messageDescs)
+                    .setProgress(snapshot.progress)
+                    .setProgressMax(snapshot.progressMax)
+                    .setProgressIndeterminate(snapshot.progressIndeterminate)
+                    .setIsLiveUpdate(snapshot.isLiveUpdate)
+                    .setProgressStatus(snapshot.progressStatus)
+                    .build()
+                    .toByteArray()
+                targets.forEach { (_, link) -> link.send(Kind.NOTIF_UPDATE, updatePayload, "notif update") }
+                return
+            }
+            DeliveryPlan.SEND_NEW, DeliveryPlan.SEND_NEW_SILENT -> {
+                posted[sbn.key] = snapshot
+            }
         }
 
+        val suppressPopup = plan == DeliveryPlan.SEND_NEW_SILENT
         val key = sbn.key
         val packageName = sbn.packageName
         val tag = sbn.tag.orEmpty()
         val groupKey = notification.group.orEmpty()
         val timestampMs = sbn.postTime
-        Log.i(TAG, "notif out $packageName ${outTitle.take(40)} messages=${messageDescs.size} repost=${previous != null}")
+        Log.i(TAG, "notif out $packageName ${outTitle.take(40)} messages=${messageDescs.size} progress=$progress/$progressMax live=$isLiveUpdate silent=$suppressPopup")
         // Keep the platform callback short. PackageManager/Icon loading and PNG encoding can
         // block while the phone is dozing, and NotificationListenerService callbacks run on the
         // main thread. Link builds this payload on its existing serialized sender thread.
@@ -231,7 +371,12 @@ class NotificationRelay : NotificationListenerService() {
                 .setText(outBody)
                 .setTimestampMs(timestampMs)
                 .addAllMessages(messageDescs)
-                .setSuppressPopup(false)
+                .setSuppressPopup(suppressPopup)
+                .setProgress(snapshot.progress)
+                .setProgressMax(snapshot.progressMax)
+                .setProgressIndeterminate(snapshot.progressIndeterminate)
+                .setIsLiveUpdate(snapshot.isLiveUpdate)
+                .setProgressStatus(snapshot.progressStatus)
             // A contact photo is content too, so hiding covers it. The app icon is not — it
             // says no more than the source-app line already does.
             if (!hide) face(notification, messageRecords)?.let {
@@ -338,14 +483,35 @@ class NotificationRelay : NotificationListenerService() {
      * foreground services, download progress bars. They are not events, so mirroring
      * them would leave permanent toasts. Group summaries duplicate their children.
      */
+    private fun dismissNow(key: String) {
+        if (key.isEmpty()) return
+        posted.remove(key)
+        runCatching { cancelNotification(key) }
+            .onSuccess { Log.i(TAG, "dismissed notification on phone: ${key.take(48)}") }
+            .onFailure { Log.w(TAG, "could not dismiss notification on phone", it) }
+    }
+
+    private fun isLiveUpdateNotification(notification: Notification): Boolean {
+        if ((notification.flags and FLAG_PROMOTED_ONGOING) != 0) return true
+        val template = notification.extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+        if (template.contains("ProgressStyle", ignoreCase = true)) return true
+        if (Build.VERSION.SDK_INT >= 36) {
+            val promotable = runCatching { notification.hasPromotableCharacteristics() }.getOrDefault(false)
+            if (promotable) return true
+        }
+        return false
+    }
+
     private fun worthMirroring(
         sbn: StatusBarNotification,
         ranking: NotificationListenerService.Ranking?,
+        isLiveUpdate: Boolean,
     ): Boolean {
         if (sbn.packageName == packageName) return false // our own ongoing link notice
+        if (Settings.isNotificationAppMuted(sbn.packageName)) return false
         val notification = sbn.notification
         val flags = notification.flags
-        if (flags and Notification.FLAG_ONGOING_EVENT != 0) return false
+        if (flags and Notification.FLAG_ONGOING_EVENT != 0 && !isLiveUpdate) return false
         if (flags and Notification.FLAG_GROUP_SUMMARY != 0) return false
         if (isMedia(notification)) return false
         if (isSilent(ranking)) return false

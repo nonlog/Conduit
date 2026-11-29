@@ -41,6 +41,10 @@ const TRANSFER_CANCEL_COMMAND: &str = "\0transfer-cancel\0";
 const TRANSFERS_CLEAR_COMMAND: &str = "\0transfers-clear\0";
 const NOTIFICATIONS_CLEAR_COMMAND: &str = "\0notifications-clear\0";
 const NOTIFICATIONS_PRUNE_COMMAND: &str = "\0notifications-prune\0";
+const NOTIFICATIONS_UNDO_COMMAND: &str = "\0notifications-undo\0";
+const NOTIF_DISMISS_COMMAND: &str = "\0notif-dismiss\0";
+const NOTIF_MUTE_APP_COMMAND: &str = "\0notif-mute-app\0";
+const TASK_NOTIFY_COMMAND: &str = "\0task-notify\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferProgress {
@@ -100,13 +104,36 @@ pub struct SharedUrlRequest {
     pub title: String,
 }
 
+/// A PC -> phone task or coding-agent alert pushed over the live Noise session.
+#[derive(Clone, Debug)]
+pub struct TaskNotifyRequest {
+    pub to: Option<String>,
+    pub source: String,
+    pub title: String,
+    pub body: String,
+    pub tag: String,
+    pub url: String,
+    pub urgent: bool,
+}
+
+/// Desktop -> phone notification management commands.
+#[derive(Clone, Debug)]
+pub enum NotifControlRequest {
+    Dismiss { key: String },
+    MuteApp { package: String, muted: bool },
+}
+
 /// Serves local requests forever. The pipe remains backward compatible with the original
 /// path-only sender: only a NUL-prefixed payload is interpreted as a daemon command.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     send_tx: mpsc::Sender<SendRequest>,
     reload_tx: mpsc::Sender<ReloadRequest>,
     pair_tx: mpsc::Sender<PairRequest>,
     share_tx: broadcast::Sender<SharedUrlRequest>,
+    task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
+    notif_control_tx: broadcast::Sender<NotifControlRequest>,
+    toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
     history: std::sync::Arc<crate::notification_history::History>,
     dir: PathBuf,
@@ -129,13 +156,26 @@ pub async fn serve(
         let reload_tx = reload_tx.clone();
         let pair_tx = pair_tx.clone();
         let share_tx = share_tx.clone();
+        let task_notify_tx = task_notify_tx.clone();
+        let notif_control_tx = notif_control_tx.clone();
+        let toasts = toasts.clone();
         let transfers = transfers.clone();
         let history = history.clone();
         let dir = dir.clone();
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(e) = handle(
-                pipe, send_tx, reload_tx, pair_tx, share_tx, transfers, history, dir,
+                pipe,
+                send_tx,
+                reload_tx,
+                pair_tx,
+                share_tx,
+                task_notify_tx,
+                notif_control_tx,
+                toasts,
+                transfers,
+                history,
+                dir,
             )
             .await
             {
@@ -145,12 +185,16 @@ pub async fn serve(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     mut pipe: NamedPipeServer,
     send_tx: mpsc::Sender<SendRequest>,
     reload_tx: mpsc::Sender<ReloadRequest>,
     pair_tx: mpsc::Sender<PairRequest>,
     share_tx: broadcast::Sender<SharedUrlRequest>,
+    task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
+    notif_control_tx: broadcast::Sender<NotifControlRequest>,
+    toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
     history: std::sync::Arc<crate::notification_history::History>,
     dir: PathBuf,
@@ -158,9 +202,14 @@ async fn handle(
     let request = tokio::time::timeout(LOCAL_RESULT_TIMEOUT, read_request(&mut pipe))
         .await
         .context("local client did not complete its bounded request")??;
-    if request == NOTIFICATIONS_CLEAR_COMMAND || request == NOTIFICATIONS_PRUNE_COMMAND {
+    if request == NOTIFICATIONS_CLEAR_COMMAND
+        || request == NOTIFICATIONS_PRUNE_COMMAND
+        || request == NOTIFICATIONS_UNDO_COMMAND
+    {
         let result = if request == NOTIFICATIONS_CLEAR_COMMAND {
             history.clear()
+        } else if request == NOTIFICATIONS_UNDO_COMMAND {
+            history.undo().map(|_| ())
         } else {
             history.prune().map(|_| ())
         };
@@ -170,6 +219,87 @@ async fn handle(
         };
         tokio::time::timeout(LOCAL_RESULT_TIMEOUT, pipe.write_all(response.as_bytes())).await??;
         let _ = pipe.shutdown().await;
+        return Ok(());
+    }
+    if let Some(key) = request.strip_prefix(NOTIF_DISMISS_COMMAND) {
+        let key = key.trim();
+        let outcome: Result<()> = if key.is_empty() {
+            Err(anyhow::anyhow!("notification key is missing"))
+        } else {
+            let _ = history.remove_key(key)?;
+            if let Some(ref toasts) = toasts {
+                toasts.post(crate::toast::Cmd::Hide {
+                    key: key.to_owned(),
+                });
+            }
+            // Best-effort sync to phone if currently connected; local dismiss still succeeds offline.
+            let _ = notif_control_tx.send(NotifControlRequest::Dismiss {
+                key: key.to_owned(),
+            });
+            Ok(())
+        };
+        reply(&mut pipe, outcome).await;
+        return Ok(());
+    }
+    if let Some(rest) = request.strip_prefix(NOTIF_MUTE_APP_COMMAND) {
+        let outcome: Result<()> = (|| {
+            let mut fields = rest.splitn(2, '\t');
+            let muted = fields.next().unwrap_or("1") != "0";
+            let package = fields.next().unwrap_or_default().trim();
+            if package.is_empty()
+                || package.len() > 256
+                || !package
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+            {
+                bail!("invalid Android package name");
+            }
+            notif_control_tx
+                .send(NotifControlRequest::MuteApp {
+                    package: package.to_owned(),
+                    muted,
+                })
+                .map_err(|_| anyhow::anyhow!("no live phone session is available"))?;
+            Ok(())
+        })();
+        reply(&mut pipe, outcome).await;
+        return Ok(());
+    }
+    if let Some(rest) = request.strip_prefix(TASK_NOTIFY_COMMAND) {
+        let outcome: Result<()> = (|| {
+            let mut fields = rest.splitn(7, '\t');
+            let to = fields.next().unwrap_or_default().trim();
+            let source = fields.next().unwrap_or_default().trim();
+            let tag = fields.next().unwrap_or_default().trim();
+            let url = fields.next().unwrap_or_default().trim();
+            let urgent = fields.next().unwrap_or("0") == "1";
+            let title = fields.next().unwrap_or_default().trim();
+            let body = fields.next().unwrap_or_default().trim();
+            if title.is_empty() && body.is_empty() {
+                bail!("notification title or body is required");
+            }
+            if !url.is_empty() {
+                let lower = url.to_ascii_lowercase();
+                if (!lower.starts_with("http://") && !lower.starts_with("https://"))
+                    || url.len() > 4096
+                {
+                    bail!("notification URL must be a bounded http or https URL");
+                }
+            }
+            task_notify_tx
+                .send(TaskNotifyRequest {
+                    to: (!to.is_empty()).then(|| to.to_owned()),
+                    source: source.to_owned(),
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    tag: tag.to_owned(),
+                    url: url.to_owned(),
+                    urgent,
+                })
+                .map_err(|_| anyhow::anyhow!("no live Conduit phone session is available"))?;
+            Ok(())
+        })();
+        reply(&mut pipe, outcome).await;
         return Ok(());
     }
     if request == TRANSFERS_CLEAR_COMMAND {
@@ -549,6 +679,46 @@ pub async fn share_url(to: Option<&str>, url: &str, title: &str) -> Result<()> {
         title.replace(['\t', '\n', '\r'], " "),
     );
     simple_command(&command, "shared URL delivery").await
+}
+
+pub async fn undo_notifications() -> Result<()> {
+    simple_command(NOTIFICATIONS_UNDO_COMMAND, "notification history undo").await
+}
+
+pub async fn dismiss_notification(key: &str) -> Result<()> {
+    let cleaned = key.replace(['\t', '\n', '\r'], " ");
+    simple_command(
+        &format!("{NOTIF_DISMISS_COMMAND}{cleaned}"),
+        "notification dismissal",
+    )
+    .await
+}
+
+pub async fn mute_notification_app(package: &str, muted: bool) -> Result<()> {
+    let cleaned = package.trim();
+    simple_command(
+        &format!(
+            "{NOTIF_MUTE_APP_COMMAND}{}\t{cleaned}",
+            if muted { "1" } else { "0" }
+        ),
+        "notification app mute update",
+    )
+    .await
+}
+
+pub async fn task_notify(request: &TaskNotifyRequest) -> Result<()> {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let command = format!(
+        "{TASK_NOTIFY_COMMAND}{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        clean(request.to.as_deref().unwrap_or_default()),
+        clean(&request.source),
+        clean(&request.tag),
+        clean(&request.url),
+        if request.urgent { "1" } else { "0" },
+        clean(&request.title),
+        clean(&request.body),
+    );
+    simple_command(&command, "phone task notification delivery").await
 }
 
 async fn simple_command(command: &str, what: &str) -> Result<()> {

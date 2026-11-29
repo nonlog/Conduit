@@ -7,7 +7,14 @@ import java.nio.file.StandardCopyOption
 import java.util.Base64
 
 /** One trusted Windows identity. The id is the Noise static-public-key hash, never a hostname. */
-data class PairedDesktop(val id: String, val name: String = "", val enabled: Boolean = true)
+data class PairedDesktop(
+    val id: String,
+    val name: String = "",
+    val enabled: Boolean = true,
+    val notificationsEnabled: Boolean = true,
+    val clipboardEnabled: Boolean = true,
+    val capturesEnabled: Boolean = true,
+)
 
 /**
  * Bounded, durable trust registry for multiple independent computers.
@@ -57,7 +64,20 @@ object PairedDesktops {
                 String(Base64.getUrlDecoder().decode(cols[1]), Charsets.UTF_8)
             }.getOrNull() ?: continue
             val enabled = cols.size < 3 || cols[2].trim() != "0"
-            peers.putIfAbsent(cols[0], PairedDesktop(cols[0], safeName(name), enabled))
+            val notificationsEnabled = cols.size < 4 || cols[3].trim() != "0"
+            val clipboardEnabled = cols.size < 5 || cols[4].trim() != "0"
+            val capturesEnabled = cols.size < 6 || cols[5].trim() != "0"
+            peers.putIfAbsent(
+                cols[0],
+                PairedDesktop(
+                    id = cols[0],
+                    name = safeName(name),
+                    enabled = enabled,
+                    notificationsEnabled = notificationsEnabled,
+                    clipboardEnabled = clipboardEnabled,
+                    capturesEnabled = capturesEnabled,
+                ),
+            )
             if (peers.size == MAX_PEERS) break
         }
         // A pre-registry phone (or a separate old component) may have saved the
@@ -120,6 +140,29 @@ object PairedDesktops {
         val i = peers.indexOfFirst { it.id == id }
         if (i < 0 || peers[i].enabled == enabled) return
         peers[i] = peers[i].copy(enabled = enabled)
+        save(dir, peers)
+    }
+
+    /** Independent per-computer feature toggles (notifications, clipboard, captures). */
+    @Synchronized
+    fun setFeatures(
+        dir: File,
+        id: String,
+        notifications: Boolean? = null,
+        clipboard: Boolean? = null,
+        captures: Boolean? = null,
+    ) {
+        val peers = list(dir).toMutableList()
+        val i = peers.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val current = peers[i]
+        val updated = current.copy(
+            notificationsEnabled = notifications ?: current.notificationsEnabled,
+            clipboardEnabled = clipboard ?: current.clipboardEnabled,
+            capturesEnabled = captures ?: current.capturesEnabled,
+        )
+        if (updated == current) return
+        peers[i] = updated
         save(dir, peers)
     }
 
@@ -215,7 +258,10 @@ object PairedDesktops {
         val text = peers.joinToString("\n", postfix = if (peers.isEmpty()) "" else "\n") {
             it.id + "\t" + Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(it.name.toByteArray(Charsets.UTF_8)) +
-                "\t" + if (it.enabled) "1" else "0"
+                "\t" + (if (it.enabled) "1" else "0") +
+                "\t" + (if (it.notificationsEnabled) "1" else "0") +
+                "\t" + (if (it.clipboardEnabled) "1" else "0") +
+                "\t" + (if (it.capturesEnabled) "1" else "0")
         }
         writeAtomic(File(dir, REGISTRY), text)
     }

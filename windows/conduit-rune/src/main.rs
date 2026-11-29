@@ -204,6 +204,9 @@ struct Ui {
     wallpaper: Option<Image>,
     notification_icons: BTreeMap<String, (bridge::IconStamp, Image)>,
     expanded_notification: Option<String>,
+    group_notifications_by_app: bool,
+    collapsed_notification_apps: BTreeSet<String>,
+    can_undo_notifications: bool,
     pairing_qr: Option<Image>,
     pairing_qr_code: String,
     search: TextEdit,
@@ -255,6 +258,9 @@ impl Ui {
             wallpaper: None,
             notification_icons: BTreeMap::new(),
             expanded_notification: None,
+            group_notifications_by_app: false,
+            collapsed_notification_apps: BTreeSet::new(),
+            can_undo_notifications: false,
             pairing_qr: None,
             pairing_qr_code: String::new(),
             relays: TextEdit::new(snap.settings.relays.join("\n")),
@@ -372,12 +378,14 @@ impl Ui {
     fn show_notice(&mut self, message: impl Into<String>, kind: NoticeKind) -> u64 {
         self.notice_generation = self.notice_generation.wrapping_add(1);
         self.notice = Some(Notice::new(message, kind));
+        self.can_undo_notifications = false;
         self.notice_generation
     }
 
     fn dismiss_notice(&mut self) {
         self.notice_generation = self.notice_generation.wrapping_add(1);
         self.notice = None;
+        self.can_undo_notifications = false;
     }
 
     fn complete_notice(&mut self, ticket: u64, result: Result<(), String>, success: &str) {
@@ -439,7 +447,16 @@ impl Ui {
                     {
                         ui.dismiss_notice();
                     } else {
+                        let succeeded = result.is_ok();
                         ui.complete_notice(ticket, result, success);
+                        if succeeded
+                            && matches!(
+                                message,
+                                "Clearing notifications" | "Dismissing notification"
+                            )
+                        {
+                            ui.can_undo_notifications = true;
+                        }
                         if message == "Starting pairing"
                             && let Some(notice) = &mut ui.notice
                         {
@@ -1786,6 +1803,19 @@ fn notification_toolbar(ui: &Ui, paint: Paint) -> El {
         )
         .child(el().grow(1.0))
         .child(button(
+            "notification-group-toggle",
+            if ui.group_notifications_by_app {
+                "Timeline"
+            } else {
+                "Group by app"
+            },
+            paint,
+            ui.group_notifications_by_app,
+            |ui| {
+                ui.group_notifications_by_app = !ui.group_notifications_by_app;
+            },
+        ))
+        .child(button(
             "notification-retention",
             retention,
             paint,
@@ -1871,6 +1901,71 @@ fn notifications(ui: &Ui, paint: Paint) -> El {
             paint,
         ));
     }
+    if ui.group_notifications_by_app {
+        let mut groups: Vec<(String, Vec<&bridge::Notification>)> = Vec::new();
+        for notification in records {
+            let group_id = if notification.package.is_empty() {
+                notification.app.clone()
+            } else {
+                notification.package.clone()
+            };
+            if let Some((_, items)) = groups.iter_mut().find(|(id, _)| *id == group_id) {
+                items.push(notification);
+            } else {
+                groups.push((group_id, vec![notification]));
+            }
+        }
+        for (group_id, items) in groups {
+            let first = items[0];
+            let collapsed = ui.collapsed_notification_apps.contains(&group_id);
+            let toggle_id = group_id.clone();
+            list = list.child(
+                row()
+                    .key(format!("notification-group-{group_id}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(11.0)
+                    .continuous_corners()
+                    .fill(paint.inset)
+                    .hover(paint.hover_wash)
+                    .focusable(true)
+                    .role("button")
+                    .label(format!("{} ({} notifications)", first.app, items.len()))
+                    .child(
+                        text(if collapsed { "▸" } else { "▾" })
+                            .font(rune::TextStyle::new(12.0, 600.0))
+                            .color(paint.subdued),
+                    )
+                    .child(
+                        text(first.app.clone())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(rune::TextStyle::new(12.0, 620.0))
+                            .color(paint.t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(format!("{}", items.len()))
+                            .font(rune::TextStyle::new(11.0, 580.0))
+                            .color(paint.subdued),
+                    )
+                    .on_press(move |ui: &mut Ui| {
+                        if !ui.collapsed_notification_apps.remove(&toggle_id) {
+                            ui.collapsed_notification_apps.insert(toggle_id.clone());
+                        }
+                    }),
+            );
+            if !collapsed {
+                for notification in items {
+                    list = list.child(notification_card(ui, notification, paint));
+                }
+            }
+        }
+        return list;
+    }
     let mut day = String::new();
     for notification in records {
         let stamp = notification_time::format(notification.timestamp_ms);
@@ -1898,130 +1993,160 @@ fn notifications(ui: &Ui, paint: Paint) -> El {
                     ),
             );
         }
-        let expanded = ui.expanded_notification.as_deref() == Some(notification.id.as_str());
-        let mut message = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(5.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(12.0)
-                    .child(
-                        text(notification.app.clone())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .font(rune::TextStyle::new(11.0, 580.0))
-                            .color(paint.subdued)
-                            .truncate(),
-                    )
-                    .child(
-                        text(stamp.time.clone())
-                            .key(format!("notification-time-{}", notification.id))
-                            .font(rune::TextStyle::new(11.0, 480.0))
-                            .color(paint.faint)
-                            .label(stamp.full.clone()),
-                    ),
-            )
-            .child(
-                text(notification.title.clone())
-                    .w_full()
-                    .font(rune::TextStyle::new(13.0, 610.0))
-                    .color(paint.t.text)
-                    .max_lines(if expanded { 4 } else { 2 }),
-            );
-        if !notification.body.is_empty() {
-            message = message.child(
-                text(notification.body.clone())
-                    .w_full()
-                    .font(rune::TextStyle::new(12.0, 450.0))
-                    .color(paint.subdued)
-                    .max_lines(if expanded { 20 } else { 2 }),
-            );
+        list = list.child(notification_card(ui, notification, paint));
+    }
+    list
+}
+
+fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint) -> El {
+    let stamp = notification_time::format(notification.timestamp_ms);
+    let expanded = ui.expanded_notification.as_deref() == Some(notification.id.as_str());
+    let mut message = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    text(notification.app.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(rune::TextStyle::new(11.0, 580.0))
+                        .color(paint.subdued)
+                        .truncate(),
+                )
+                .child(
+                    text(stamp.time.clone())
+                        .key(format!("notification-time-{}", notification.id))
+                        .font(rune::TextStyle::new(11.0, 480.0))
+                        .color(paint.faint)
+                        .label(stamp.full.clone()),
+                ),
+        )
+        .child(
+            text(notification.title.clone())
+                .w_full()
+                .font(rune::TextStyle::new(13.0, 610.0))
+                .color(paint.t.text)
+                .max_lines(if expanded { 4 } else { 2 }),
+        );
+    if !notification.body.is_empty() {
+        message = message.child(
+            text(notification.body.clone())
+                .w_full()
+                .font(rune::TextStyle::new(12.0, 450.0))
+                .color(paint.subdued)
+                .max_lines(if expanded { 20 } else { 2 }),
+        );
+    }
+    let otp_code = bridge::extract_otp_code(&notification.title, &notification.body);
+    if expanded {
+        message = message.child(
+            text(stamp.full)
+                .font(rune::TextStyle::new(10.0, 450.0))
+                .color(paint.faint),
+        );
+    }
+    if otp_code.is_some() || expanded {
+        let mut actions = row().gap(8.0).center_y();
+        if let Some(code) = otp_code {
+            let copy_code = code.clone();
+            actions = actions.child(button(
+                format!("copy-otp-{}", notification.id),
+                format!("Copy {code}"),
+                paint,
+                true,
+                move |ui| {
+                    let value = copy_code.clone();
+                    match bridge::copy_to_clipboard(&value, true) {
+                        Ok(()) => ui.show_notice("Copied verification code", NoticeKind::Success),
+                        Err(e) => ui.show_notice(e, NoticeKind::Error),
+                    };
+                },
+            ));
         }
-        let otp_code = bridge::extract_otp_code(&notification.title, &notification.body);
         if expanded {
-            message = message.child(
-                text(stamp.full)
-                    .font(rune::TextStyle::new(10.0, 450.0))
-                    .color(paint.faint),
-            );
-        }
-        if otp_code.is_some() || expanded {
-            let mut actions = row().gap(8.0).center_y();
-            if let Some(code) = otp_code {
-                let copy_code = code.clone();
+            let copy_text = if notification.body.is_empty() {
+                notification.title.clone()
+            } else {
+                format!("{}\n{}", notification.title, notification.body)
+            };
+            actions = actions.child(button(
+                format!("copy-notif-{}", notification.id),
+                "Copy text",
+                paint,
+                false,
+                move |ui| {
+                    match bridge::copy_to_clipboard(&copy_text, false) {
+                        Ok(()) => ui.show_notice("Copied notification text", NoticeKind::Success),
+                        Err(e) => ui.show_notice(e, NoticeKind::Error),
+                    };
+                },
+            ));
+            if !notification.key.is_empty() {
+                let dismiss_key = notification.key.clone();
                 actions = actions.child(button(
-                    format!("copy-otp-{}", notification.id),
-                    format!("Copy {code}"),
-                    paint,
-                    true,
-                    move |ui| {
-                        let value = copy_code.clone();
-                        match bridge::copy_to_clipboard(&value, true) {
-                            Ok(()) => {
-                                ui.show_notice("Copied verification code", NoticeKind::Success)
-                            }
-                            Err(e) => ui.show_notice(e, NoticeKind::Error),
-                        };
-                    },
-                ));
-            }
-            if expanded {
-                let copy_text = if notification.body.is_empty() {
-                    notification.title.clone()
-                } else {
-                    format!("{}\n{}", notification.title, notification.body)
-                };
-                actions = actions.child(button(
-                    format!("copy-notif-{}", notification.id),
-                    "Copy text",
+                    format!("dismiss-notif-{}", notification.id),
+                    "Dismiss",
                     paint,
                     false,
                     move |ui| {
-                        match bridge::copy_to_clipboard(&copy_text, false) {
-                            Ok(()) => {
-                                ui.show_notice("Copied notification text", NoticeKind::Success)
-                            }
-                            Err(e) => ui.show_notice(e, NoticeKind::Error),
-                        };
+                        let key = dismiss_key.clone();
+                        ui.operation_as(
+                            "Dismissing notification",
+                            "Notification dismissed",
+                            move || bridge::dismiss_notification(&key),
+                        );
                     },
                 ));
             }
-            message = message.child(actions);
+            if !notification.package.is_empty() {
+                let mute_pkg = notification.package.clone();
+                actions = actions.child(button(
+                    format!("mute-notif-{}", notification.id),
+                    "Mute app",
+                    paint,
+                    false,
+                    move |ui| {
+                        let pkg = mute_pkg.clone();
+                        ui.operation_as("Muting app", "Muted app on phone", move || {
+                            bridge::mute_notification_app(&pkg, true)
+                        });
+                    },
+                ));
+            }
         }
-        let id = notification.id.clone();
-        list = list.child(
-            row()
-                .key(format!("notification-{}", notification.id))
-                .w_full()
-                .padding(15.0)
-                .gap(14.0)
-                .radius(15.0)
-                .continuous_corners()
-                .fill(if expanded { paint.selected } else { paint.card })
-                .hover(paint.hover_wash)
-                .press(paint.press_wash)
-                .focusable(true)
-                .role("button")
-                .label(format!(
-                    "{}, {}, {}",
-                    notification.app, notification.title, stamp.time
-                ))
-                .child(notification_app_icon(ui, notification, paint))
-                .child(message)
-                .on_press(move |ui: &mut Ui| {
-                    ui.expanded_notification =
-                        if ui.expanded_notification.as_deref() == Some(id.as_str()) {
-                            None
-                        } else {
-                            Some(id.clone())
-                        };
-                }),
-        );
+        message = message.child(actions);
     }
-    list
+    let id = notification.id.clone();
+    row()
+        .key(format!("notification-{}", notification.id))
+        .w_full()
+        .padding(15.0)
+        .gap(14.0)
+        .radius(15.0)
+        .continuous_corners()
+        .fill(if expanded { paint.selected } else { paint.card })
+        .hover(paint.hover_wash)
+        .press(paint.press_wash)
+        .focusable(true)
+        .role("button")
+        .label(format!(
+            "{}, {}, {}",
+            notification.app, notification.title, stamp.time
+        ))
+        .child(notification_app_icon(ui, notification, paint))
+        .child(message)
+        .on_press(move |ui: &mut Ui| {
+            ui.expanded_notification = if ui.expanded_notification.as_deref() == Some(id.as_str()) {
+                None
+            } else {
+                Some(id.clone())
+            };
+        })
 }
 
 fn links(ui: &Ui, paint: Paint) -> El {
@@ -3281,39 +3406,50 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         } else {
             paint.accent
         };
+        let mut notice_bar = row()
+            .key("notice")
+            .w_full()
+            .padding(10.0)
+            .center_y()
+            .gap(10.0)
+            .radius(11.0)
+            .continuous_corners()
+            .fill(tint.alpha(0.12))
+            .child(
+                muted(notice.message.clone(), paint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(3),
+            );
+        if ui.can_undo_notifications && notice.kind == NoticeKind::Success {
+            notice_bar =
+                notice_bar.child(button("undo-notifications", "Undo", paint, true, |ui| {
+                    ui.can_undo_notifications = false;
+                    ui.operation_as(
+                        "Restoring notifications",
+                        "Notifications restored",
+                        bridge::undo_notifications,
+                    );
+                }));
+        }
         body = body.child(
-            row()
-                .key("notice")
-                .w_full()
-                .padding(10.0)
-                .center_y()
-                .gap(10.0)
-                .radius(11.0)
-                .continuous_corners()
-                .fill(tint.alpha(0.12))
-                .child(
-                    muted(notice.message.clone(), paint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_lines(3),
-                )
-                .child(
-                    el().key("dismiss-notice")
-                        .size(28.0, 28.0)
-                        .center()
-                        .radius(8.0)
-                        .continuous_corners()
-                        .role("button")
-                        .label("Dismiss message")
-                        .focusable(true)
-                        .hover(paint.hover_wash)
-                        .child(
-                            text("×")
-                                .font(rune::TextStyle::new(18.0, 450.0))
-                                .color(paint.subdued),
-                        )
-                        .on_press(|ui: &mut Ui| ui.dismiss_notice()),
-                ),
+            notice_bar.child(
+                el().key("dismiss-notice")
+                    .size(28.0, 28.0)
+                    .center()
+                    .radius(8.0)
+                    .continuous_corners()
+                    .role("button")
+                    .label("Dismiss message")
+                    .focusable(true)
+                    .hover(paint.hover_wash)
+                    .child(
+                        text("×")
+                            .font(rune::TextStyle::new(18.0, 450.0))
+                            .color(paint.subdued),
+                    )
+                    .on_press(|ui: &mut Ui| ui.dismiss_notice()),
+            ),
         );
     }
     let scroll_key = format!("page-scroll-{}", ui.page.name());
@@ -3505,6 +3641,7 @@ fn qa_overview(ui: &mut Ui) {
     });
     ui.snap.notifications = vec![bridge::Notification {
         id: "qa-notification".into(),
+        key: "qa-notification".into(),
         timestamp_ms: 1_793_888_400_000,
         package: "example.messages".into(),
         app: "Messages".into(),
@@ -3527,17 +3664,17 @@ fn qa_notifications(ui: &mut Ui) {
     ui.page = Page::Notifications;
     ui.snap.notifications.extend([
         bridge::Notification {
-            id: "qa-calendar".into(), timestamp_ms: 1_793_887_200_000,
+            id: "qa-calendar".into(), key: "qa-calendar".into(), timestamp_ms: 1_793_887_200_000,
             package: "example.calendar".into(), app: "Calendar".into(),
             title: "Design review".into(), body: "The team meeting starts in 15 minutes. Room 4 or join online.".into(),
         },
         bridge::Notification {
-            id: "qa-mail".into(), timestamp_ms: 1_793_883_600_000,
+            id: "qa-mail".into(), key: "qa-mail".into(), timestamp_ms: 1_793_883_600_000,
             package: "example.mail".into(), app: "Mail".into(),
             title: "Weekly project notes".into(), body: "The latest project notes are ready. Review the changes and share your feedback before the next planning session.".into(),
         },
         bridge::Notification {
-            id: "qa-message-previous".into(), timestamp_ms: 1_793_802_000_000,
+            id: "qa-message-previous".into(), key: "qa-message-previous".into(), timestamp_ms: 1_793_802_000_000,
             package: "example.messages".into(), app: "Messages".into(),
             title: "Avery".into(), body: "Thanks for sending the files. Everything arrived safely.".into(),
         },

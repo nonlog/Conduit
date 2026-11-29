@@ -53,6 +53,7 @@ pub struct Settings {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Notification {
     pub id: String,
+    pub key: String,
     pub timestamp_ms: u64,
     pub package: String,
     pub app: String,
@@ -214,6 +215,7 @@ fn parse_notification(line: &str) -> Option<Notification> {
         .collect();
     Some(Notification {
         id,
+        key: parts[1].to_owned(),
         timestamp_ms,
         package: parts[2].to_owned(),
         app: if parts[3].is_empty() {
@@ -837,6 +839,29 @@ pub fn cancel_transfer(id: &str) -> Result<(), String> {
         return Err("Invalid transfer identifier".into());
     }
     daemon_command(&["cancel-transfer", id]).map(|_| ())
+}
+
+pub fn dismiss_notification(key: &str) -> Result<(), String> {
+    if key.trim().is_empty() {
+        return Err("Notification key is missing".into());
+    }
+    daemon_command(&["notifications", "dismiss", key]).map(|_| ())
+}
+
+pub fn mute_notification_app(package: &str, muted: bool) -> Result<(), String> {
+    if package.trim().is_empty() {
+        return Err("Notification app package is missing".into());
+    }
+    daemon_command(&[
+        "notifications",
+        if muted { "mute" } else { "unmute" },
+        package,
+    ])
+    .map(|_| ())
+}
+
+pub fn undo_notifications() -> Result<(), String> {
+    daemon_command(&["notifications", "undo"]).map(|_| ())
 }
 
 pub fn clear_history(kind: &str) -> Result<(), String> {

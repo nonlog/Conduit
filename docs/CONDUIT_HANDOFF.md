@@ -1,5 +1,21 @@
 # Conduit handoff
 
+## Phase 1 (in progress on branch `codex/phase1-notifications-and-agent-alerts`): Notification overhaul & PC -> Phone agent alerts — 2026-11-28
+- **Branch**: `codex/phase1-notifications-and-agent-alerts` branched cleanly from `master` (`b17bf9f`, post-v0.1.32).
+- **Full 5-phase roadmap** recorded in `docs/TODO.md` (and Hindsight `coding-agent::Conduit` `conduit-nectarlink-roadmap-20261128`).
+- **Implemented in Phase 1 (zero polling / event-driven)**:
+  1. **Obtainium & downloader progress spam fix + Android 16 Live Updates**:
+     - `proto/conduit.proto`: backward-compatible `progress`, `progress_max`, `progress_indeterminate`, `is_live_update`, `progress_status` on `NotifNew` / `NotifUpdate`; added `Kind.TASK_NOTIFY = 24` (`TaskNotify`) and `Kind.NOTIF_MUTE_APP = 25` (`NotifMuteApp`).
+     - Android `NotificationRelay.kt`: detects progress notifications (`EXTRA_PROGRESS_MAX > 0`, `EXTRA_PROGRESS_INDETERMINATE`, `CATEGORY_PROGRESS`), `FLAG_ONLY_ALERT_ONCE` reposts, and Android 16 Live Updates (`FLAG_PROMOTED_ONGOING` / `ProgressStyle` / `hasPromotableCharacteristics()`). Allows Live Updates through ongoing filter; coalesces progress/only-alert-once reposts onto `Kind.NOTIF_UPDATE` with 1.5 s event-driven timestamp throttling (zero timers) and immediate completion delivery.
+     - Windows `toast.rs` & `notification_history.rs`: renders native WinRT `<progress>` bar in-place using a stable single `toast_key` (no `@conduit-event-{n}` stacking) and updates `notifications.tsv` in-place instead of appending duplicate rows.
+  2. **PC -> Phone reverse task/agent alerts (`TASK_NOTIFY`)**:
+     - Windows CLI `conduit-daemon notify [--to <id>] [--source <name>] [--tag <tag>] [--url <url>] [--urgent] <title> [body]` over existing Named Pipe (`control.rs`) for multi-agent workflows (Codex, Claude Code, Pi, OMP, Droid, OpenCode, Grok, Hermes, AgentDock).
+     - Android `DesktopAlerts.kt`: dedicated `conduit_desktop_alerts` & `conduit_desktop_alerts_urgent` channels, source grouping, in-place replacement by `tag`, validated `http/https` tap URL.
+  3. **Per-PC feature toggles, bidirectional dismiss, per-app mute, grouping & Undo**:
+     - Android `PairedDesktops.kt` / `SyncService.kt` / `MainActivity.kt`: backward-compatible per-desktop `Notifs` / `Clipboard` / `Captures` switches + Muted Apps unmute section in Settings.
+     - Windows `conduit-daemon` + `conduit-rune`: `notifications dismiss <key>` (hides toast, removes history, sends `Kind.NOTIF_REMOVE` to phone), `notifications mute|unmute <pkg>` (`Kind.NOTIF_MUTE_APP`), `notifications undo`, Rune app-grouping/collapse toggle, per-card Dismiss & Mute app buttons, and inline Undo banner.
+- **Next step**: Verify GitHub Actions CI (`Build` / `Android Expressive`) on branch `codex/phase1-notifications-and-agent-alerts`, then proceed with Phase 2 (file transfer reliability & usability) or install/test Phase 1 on Log + OnePlus 12.
+
 ## v0.1.31 release: self-hosted relay priority + iroh HTTP proxy fallback, clearable transfer history, and open file/folder actions — 2026-11-27
 - [v0.1.31](https://github.com/nonlog/Conduit/releases/tag/v0.1.31) is tagged at `5833162` (`Codex <codex@openai.com>`). GitHub Actions `Build` run `45999584752` passed across `Relay Linux x64`, `Windows x64`, `Android` (signed APK + `cargo-ndk`), and `GitHub Release`.
   - `Conduit-0.1.31-windows-x64.zip` (SHA-256 `d2b8e1f2dd1d47a76a985af91f1c29a01267c2e4e9fff41489607bdf5c552d8d`)

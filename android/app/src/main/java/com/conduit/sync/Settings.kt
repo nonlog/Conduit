@@ -33,6 +33,8 @@ object Settings {
     private const val LIQUID_GLASS = "liquid_glass"
     private const val THEME_MODE = "theme_mode"
     private const val WALLPAPER_ACCENT = "wallpaper_accent"
+    private const val MUTED_NOTIF_APPS = "muted_notif_apps"
+    internal const val MAX_MUTED_NOTIF_APPS = 256
 
     /**
      * Whether a mirrored notification arrives on the desktop with its text removed.
@@ -87,9 +89,53 @@ object Settings {
             save()
         }
 
+    /** Snapshot state of muted notification packages for Settings UI recomposition. */
+    var mutedNotificationApps: Set<String>
+        get() = mutedAppsState
+        private set(value) {
+            mutedAppsState = value
+            mutedAppsFast = value
+        }
+
+    /** Thread-safe check read by NotificationRelay without hitting disk. */
+    fun isNotificationAppMuted(packageName: String): Boolean =
+        packageName.isNotEmpty() && mutedAppsFast.contains(packageName)
+
+    @Synchronized
+    fun setNotificationAppMuted(packageName: String, muted: Boolean) {
+        val cleaned = sanitizePackageName(packageName) ?: return
+        val current = mutedAppsFast
+        val next = if (muted) {
+            if (cleaned in current || current.size >= MAX_MUTED_NOTIF_APPS) return
+            current + cleaned
+        } else {
+            if (cleaned !in current) return
+            current - cleaned
+        }
+        mutedNotificationApps = next
+        save()
+    }
+
+    internal fun parseMutedApps(raw: String?): Set<String> =
+        raw.orEmpty()
+            .split(',')
+            .mapNotNull(::sanitizePackageName)
+            .take(MAX_MUTED_NOTIF_APPS)
+            .toSet()
+
+    private fun sanitizePackageName(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 256) return null
+        return trimmed.takeIf { pkg ->
+            pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
+        }
+    }
+
     /** The snapshot state behind [hideNotificationContent]; the settings screen reads it. */
     private var hidden by mutableStateOf(false)
     private var glass by mutableStateOf(true)
+    private var mutedAppsState by mutableStateOf<Set<String>>(emptySet())
+    @Volatile private var mutedAppsFast: Set<String> = emptySet()
 
     /**
      * Volatile rather than snapshot state: nothing recomposes on it, but [SyncService] reads
@@ -120,9 +166,27 @@ object Settings {
         glass = stored[LIQUID_GLASS]?.toBooleanStrictOrNull() ?: true
         appearanceMode = stored[THEME_MODE]?.takeIf { it in setOf("system", "light", "dark") } ?: "system"
         wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
+        mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
         // Says what was restored, because a setting that silently fails to persist looks
         // exactly like one that was never toggled.
-        Log.i(TAG, "settings loaded, hide=$hidden wanted=$wanted")
+        Log.i(TAG, "settings loaded, hide=$hidden wanted=$wanted muted=${mutedAppsFast.size}")
+    }
+
+    @Synchronized
+    internal fun loadFromDirForTest(files: File) {
+        dir = files
+        val stored = runCatching { File(files, FILE).readText() }.getOrNull()
+            ?.lineSequence()
+            ?.map { it.trim().split('=', limit = 2) }
+            ?.filter { it.size == 2 }
+            ?.associate { it[0] to it[1] }
+            .orEmpty()
+        hidden = stored[HIDE_NOTIFICATION_CONTENT].toBoolean()
+        wanted = stored[LINK_WANTED]?.toBooleanStrictOrNull() ?: true
+        glass = stored[LIQUID_GLASS]?.toBooleanStrictOrNull() ?: true
+        appearanceMode = stored[THEME_MODE]?.takeIf { it in setOf("system", "light", "dark") } ?: "system"
+        wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
+        mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
     }
 
     /**
@@ -137,8 +201,9 @@ object Settings {
             return
         }
         runCatching {
+            val muted = mutedAppsFast.sorted().joinToString(",")
             File(files, FILE).writeText(
-                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$WALLPAPER_ACCENT=$wallpaperColors\n",
+                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$WALLPAPER_ACCENT=$wallpaperColors\n$MUTED_NOTIF_APPS=$muted\n",
             )
         }.onFailure { Log.w(TAG, "could not save settings", it) }
     }

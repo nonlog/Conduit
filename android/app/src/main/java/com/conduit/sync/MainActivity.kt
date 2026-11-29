@@ -43,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import android.widget.Toast
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -150,6 +151,9 @@ data class ConnectedDevice(
     val state: LinkState,
     val path: String,
     val enabled: Boolean = true,
+    val notificationsEnabled: Boolean = true,
+    val clipboardEnabled: Boolean = true,
+    val capturesEnabled: Boolean = true,
 )
 
 class MainActivity : ComponentActivity() {
@@ -221,7 +225,16 @@ class MainActivity : ComponentActivity() {
             LinkStatus.devices =
                 Identity.peers(filesDir).map { peer ->
                     val state = if (!Settings.linkWanted || !peer.enabled) LinkState.Paused else LinkState.Idle
-                    ConnectedDevice(peer.id, peer.name, state, "", enabled = peer.enabled)
+                    ConnectedDevice(
+                        id = peer.id,
+                        name = peer.name,
+                        state = state,
+                        path = "",
+                        enabled = peer.enabled,
+                        notificationsEnabled = peer.notificationsEnabled,
+                        clipboardEnabled = peer.clipboardEnabled,
+                        capturesEnabled = peer.capturesEnabled,
+                    )
                 }
         }
         if (LinkStatus.selectedDeviceId == null) LinkStatus.selectedDeviceId = PairedDesktops.selected(filesDir)
@@ -290,6 +303,7 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onSetDeviceEnabled = ::setDeviceEnabled,
+                    onSetDeviceFeature = ::setDeviceFeature,
                     onSendFiles = ::sendFiles,
                     onClearHistory = History::clear,
                 )
@@ -486,6 +500,20 @@ class MainActivity : ComponentActivity() {
      * Pausing is a background-service action. Resuming owns a transport, so it must start and
      * promote a foreground service within the platform's deadline.
      */
+    private fun setDeviceFeature(
+        id: String,
+        feature: String,
+        enabled: Boolean,
+    ) {
+        startService(
+            Intent(this, SyncService::class.java)
+                .setAction(ACTION_SET_DEVICE_FEATURE)
+                .putExtra(EXTRA_PEER_ID, id)
+                .putExtra(EXTRA_FEATURE, feature)
+                .putExtra(EXTRA_ENABLED, enabled),
+        )
+    }
+
     private fun setDeviceEnabled(
         id: String,
         enabled: Boolean,
@@ -604,6 +632,7 @@ internal fun ConduitApp(
     onSelectDevice: (String) -> Unit = {},
     onForgetDevice: (String) -> Unit = {},
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val selected = resolveActiveDevice(devices, selectedDeviceId, pairedDeviceId)
     val effectivePeer = selected?.name?.ifBlank { "Desktop" } ?: peerName
@@ -778,6 +807,7 @@ internal fun ConduitApp(
                         onSelectDevice = onSelectDevice,
                         onForgetDevice = onForgetDevice,
                         onSetDeviceEnabled = onSetDeviceEnabled,
+                        onSetDeviceFeature = onSetDeviceFeature,
                         onOpenHistory = { tabName = MainTab.Clipboard.name },
                     )
                 }
@@ -898,6 +928,7 @@ private fun SettingsTab(
     onSelectDevice: (String) -> Unit = {},
     onForgetDevice: (String) -> Unit = {},
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     var showTheme by rememberSaveable { mutableStateOf(false) }
     MotionAlertDialog(
@@ -1003,6 +1034,7 @@ private fun SettingsTab(
                 onSelectDevice = onSelectDevice,
                 onForgetDevice = { confirmForgetId = it },
                 onSetDeviceEnabled = onSetDeviceEnabled,
+                onSetDeviceFeature = onSetDeviceFeature,
             )
         }
         item {
@@ -1047,6 +1079,34 @@ private fun SettingsTab(
                             checked = hideNotifications,
                             onCheckedChange = onHideNotifications,
                         )
+                        val mutedApps = Settings.mutedNotificationApps.sorted()
+                        if (mutedApps.isNotEmpty()) {
+                            SettingsDivider()
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                Text(
+                                    "Muted notification apps (${mutedApps.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                mutedApps.forEach { pkg ->
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            pkg,
+                                            modifier = Modifier.weight(1f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                        )
+                                        TextButton(onClick = { Settings.setNotificationAppMuted(pkg, false) }) {
+                                            Text("Unmute")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1139,6 +1199,7 @@ private fun DeviceManagementCard(
     onSelectDevice: (String) -> Unit = {},
     onForgetDevice: (String) -> Unit = {},
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     ExpressiveCard(Modifier.fillMaxWidth()) {
         Column {
@@ -1172,6 +1233,46 @@ private fun DeviceManagementCard(
                         onClick = { onSelectDevice(device.id) },
                     )
                     if (!pairing) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = device.notificationsEnabled,
+                                onClick = {
+                                    onSetDeviceFeature(
+                                        device.id,
+                                        FEATURE_NOTIFICATIONS,
+                                        !device.notificationsEnabled,
+                                    )
+                                },
+                                label = { Text("Notifs") },
+                            )
+                            FilterChip(
+                                selected = device.clipboardEnabled,
+                                onClick = {
+                                    onSetDeviceFeature(
+                                        device.id,
+                                        FEATURE_CLIPBOARD,
+                                        !device.clipboardEnabled,
+                                    )
+                                },
+                                label = { Text("Clipboard") },
+                            )
+                            FilterChip(
+                                selected = device.capturesEnabled,
+                                onClick = {
+                                    onSetDeviceFeature(
+                                        device.id,
+                                        FEATURE_CAPTURES,
+                                        !device.capturesEnabled,
+                                    )
+                                },
+                                label = { Text("Captures") },
+                            )
+                        }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(onClick = { onSetDeviceEnabled(device.id, paused) }) {
                                 Text(if (paused) "Connect" else "Disconnect")

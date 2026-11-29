@@ -23,6 +23,9 @@ import android.os.SystemClock
 import android.util.Log
 import com.conduit.sync.proto.DeviceKind
 import com.conduit.sync.proto.NotifAction
+import com.conduit.sync.proto.NotifMuteApp
+import com.conduit.sync.proto.NotifRemove
+import com.conduit.sync.proto.TaskNotify
 import com.conduit.sync.proto.PeerInfo
 import com.conduit.sync.proto.PeerRoster
 import java.net.InetSocketAddress
@@ -226,6 +229,11 @@ internal fun serviceStartMayRedial(
 
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
+const val ACTION_SET_DEVICE_FEATURE = "com.conduit.sync.SET_DEVICE_FEATURE"
+const val EXTRA_FEATURE = "feature"
+const val FEATURE_NOTIFICATIONS = "notifications"
+const val FEATURE_CLIPBOARD = "clipboard"
+const val FEATURE_CAPTURES = "captures"
 
 /**
  * The long-running half of the app.
@@ -251,9 +259,22 @@ class SyncService : Service() {
             private set
 
         @Volatile private var connectedSnapshot: List<Pair<String, Link>> = emptyList()
+        @Volatile private var desktopFeaturesSnapshot: Map<String, PairedDesktop> = emptyMap()
 
         /** Immutable snapshot: one authenticated transport per simultaneously linked computer. */
         fun connectedLinks(): List<Pair<String, Link>> = connectedSnapshot
+
+        fun notificationLinks(): List<Pair<String, Link>> =
+            connectedSnapshot.filter { (id, _) -> desktopFeaturesSnapshot[id]?.notificationsEnabled != false }
+
+        fun clipboardLinks(): List<Pair<String, Link>> =
+            connectedSnapshot.filter { (id, _) -> desktopFeaturesSnapshot[id]?.clipboardEnabled != false }
+
+        fun captureLinks(): List<Pair<String, Link>> =
+            connectedSnapshot.filter { (id, _) -> desktopFeaturesSnapshot[id]?.capturesEnabled != false }
+
+        fun isClipboardEnabledFor(desktopId: String?): Boolean =
+            desktopId == null || desktopFeaturesSnapshot[desktopId]?.clipboardEnabled != false
     }
 
     private lateinit var phonePrivateKey: ByteArray
@@ -359,6 +380,7 @@ class SyncService : Service() {
                 emptyMap()
             }
         val peers = PairedDesktops.list(filesDir)
+        desktopFeaturesSnapshot = peers.associateBy { it.id }
         LinkStatus.devices =
             peers.map { peer ->
                 val isPrimary = peer.id == knownPeer
@@ -372,6 +394,9 @@ class SyncService : Service() {
                     state = if (!Settings.linkWanted || !peer.enabled) LinkState.Paused else live,
                     path = if (isPrimary) LinkStatus.path.orEmpty() else extra?.path.orEmpty(),
                     enabled = peer.enabled,
+                    notificationsEnabled = peer.notificationsEnabled,
+                    clipboardEnabled = peer.clipboardEnabled,
+                    capturesEnabled = peer.capturesEnabled,
                 )
             }
         val connected = ArrayList<Pair<String, Link>>()
@@ -1051,6 +1076,22 @@ class SyncService : Service() {
                         main.post { NotificationRelay.perform(action) }
                     }
 
+                    override fun onNotificationRemove(remove: NotifRemove) {
+                        main.post { NotificationRelay.dismiss(remove.key) }
+                    }
+
+                    override fun onNotificationMuteApp(mute: NotifMuteApp) {
+                        main.post { Settings.setNotificationAppMuted(mute.getPackage(), mute.muted) }
+                    }
+
+                    override fun onTaskNotify(task: TaskNotify) {
+                        main.post {
+                            if (!destroyed) {
+                                DesktopAlerts.show(this@SyncService, task, desktopNameFor(knownPeer))
+                            }
+                        }
+                    }
+
                     override fun authorizePeer(
                         deviceId: String,
                         viaRelay: Boolean,
@@ -1149,8 +1190,8 @@ class SyncService : Service() {
         // These observers are intentionally constructed now but registered only after Noise is up.
         // A parked Relay socket therefore does not make clipboard, MediaStore or wallpaper changes
         // wake Conduit while the desktop is offline.
-        photos = Photos(this) { connectedLinks().map { it.second } }
-        screenshots = Screenshots(this) { connectedLinks().map { it.second } }
+        photos = Photos(this) { captureLinks().map { it.second } }
+        screenshots = Screenshots(this) { captureLinks().map { it.second } }
         activeLink = null
         companions =
             CompanionLinks(
@@ -1190,6 +1231,15 @@ class SyncService : Service() {
                 onForgotten = { id -> forgetDevice(id, remote = true) },
                 onWallpaper = { peerLink, hash ->
                     peerLink.sendWallpaperPreview(hash) { Wallpapers.preview(this) }
+                },
+                onRemoveNotification = { remove -> main.post { NotificationRelay.dismiss(remove.key) } },
+                onMuteNotificationApp = { mute ->
+                    main.post { Settings.setNotificationAppMuted(mute.getPackage(), mute.muted) }
+                },
+                onTaskNotify = { peerId, task ->
+                    main.post {
+                        if (!destroyed) DesktopAlerts.show(this, task, desktopNameFor(peerId))
+                    }
                 },
             )
         companions.reconcile(knownPeer)
@@ -1271,6 +1321,26 @@ class SyncService : Service() {
             ACTION_SET_DEVICE_ENABLED -> {
                 intent.getStringExtra(EXTRA_PEER_ID)?.let { id ->
                     setDeviceEnabled(id, intent.getBooleanExtra(EXTRA_ENABLED, true))
+                }
+                return START_STICKY
+            }
+
+            ACTION_SET_DEVICE_FEATURE -> {
+                val id = intent.getStringExtra(EXTRA_PEER_ID)
+                val feature = intent.getStringExtra(EXTRA_FEATURE)
+                val enabled = intent.getBooleanExtra(EXTRA_ENABLED, true)
+                if (id != null && feature != null) {
+                    when (feature) {
+                        FEATURE_NOTIFICATIONS -> PairedDesktops.setFeatures(filesDir, id, notifications = enabled)
+                        FEATURE_CLIPBOARD -> PairedDesktops.setFeatures(filesDir, id, clipboard = enabled)
+                        FEATURE_CAPTURES -> PairedDesktops.setFeatures(filesDir, id, captures = enabled)
+                    }
+                    publishPeerConnections()
+                }
+                if (!Settings.linkWanted) {
+                    hideLinkNotification()
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
                 return START_STICKY
             }
@@ -2188,7 +2258,7 @@ class SyncService : Service() {
         }
         lastText = text
         History.record(Direction.Sent, text)
-        connectedLinks().forEach { (_, destination) -> destination.sendText(text) }
+        clipboardLinks().forEach { (_, destination) -> destination.sendText(text) }
     }
 
     /**
@@ -2211,7 +2281,7 @@ class SyncService : Service() {
             lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
                 Images.fromClipboard(this, clip)
             }
-        connectedLinks().forEach { (_, destination) ->
+        clipboardLinks().forEach { (_, destination) ->
             destination.sendImage("clip image") { payload.value }
         }
     }
@@ -2231,7 +2301,8 @@ class SyncService : Service() {
         }
         Log.i(TAG, "clip image in: ${png.size} B")
         History.record(Direction.Received, "Image, ${png.size / 1024} kB", image = true)
-        connectedLinks().forEach { (id, destination) ->
+        if (!photo && !screenshot && !isClipboardEnabledFor(origin)) return
+        clipboardLinks().forEach { (id, destination) ->
             if (id != origin) {
                 destination.sendImage("clipboard image") {
                     Images.Payload(png, "image/png")
@@ -2243,10 +2314,14 @@ class SyncService : Service() {
         main.post { Images.toClipboard(this, clipboard, png) }
     }
 
+    private fun desktopNameFor(peerId: String?): String? =
+        peerId?.let { desktopFeaturesSnapshot[it]?.name?.ifBlank { null } } ?: knownPeerName
+
     private fun onRemoteText(
         text: String,
         origin: String?,
     ) {
+        if (!isClipboardEnabledFor(origin)) return
         val normalised = text.replace("\r\n", "\n")
         if (normalised == lastText) return
         Log.i(TAG, "clip text in: ${normalised.length} chars")
@@ -2256,7 +2331,7 @@ class SyncService : Service() {
         History.record(Direction.Received, normalised)
         // Relay a change arriving from one trusted computer to the other
         // simultaneously connected computers, but never echo it to its origin.
-        connectedLinks().forEach { (id, destination) ->
+        clipboardLinks().forEach { (id, destination) ->
             if (id != origin) destination.sendText(normalised)
         }
         main.post {
