@@ -185,12 +185,12 @@
 
 Tracked here so nothing approved in the product roadmap is dropped. Every item must preserve Conduit's primary invariant: low Android idle CPU/radio wakeups, event-driven callbacks over polling, bounded memory/queues, and heavy work shifted to the plugged-in Windows side.
 
-### Phase 1 — Notification overhaul & PC -> Phone agent alerts (in progress)
+### Phase 1 — Notification overhaul & PC -> Phone agent alerts (CI verified on `codex/phase1-notifications-and-agent-alerts`)
 
-- [ ] **In-place progress notifications & Obtainium spam fix:** Detect progress / `FLAG_ONLY_ALERT_ONCE` updates on Android, route via `NOTIF_UPDATE` with event-driven timestamp throttling (no timers), render native Windows WinRT `<progress>` bar in-place with `SuppressPopup=true`, and update `notification_history.rs` in-place instead of appending duplicate rows.
-- [ ] **Android 16 Live Updates (`ProgressStyle`):** Allow promoted ongoing / `ProgressStyle` live updates through `worthMirroring` while keeping standard foreground-service/media ongoing notifications filtered, updating in-place on Windows.
-- [ ] **PC -> Phone reverse task notifications (`TASK_NOTIFY`):** Add `Kind.TASK_NOTIFY` and `conduit-daemon notify [--to <id>] [--source <name>] [--tag <tag>] [--url <url>] [--urgent] <title> [body]` over the existing Named Pipe for multi-agent workflows (Codex, Claude Code, Pi, OMP, Droid, OpenCode, Grok, Hermes, AgentDock).
-- [ ] **Per-PC feature toggles & notification management:** Independent Notifications/Clipboard/Captures toggles per paired desktop on Android; bidirectional dismissal (`NOTIF_REMOVE` Windows -> Android); per-app mute/hide sync (`NOTIF_MUTE_APP`) with Android unmute management; app grouping/collapse and finite Undo notice in `conduit-rune`.
+- [x] **In-place progress notifications & Obtainium spam fix:** Detect progress / `FLAG_ONLY_ALERT_ONCE` updates on Android, route via `NOTIF_UPDATE` with event-driven timestamp throttling (no timers), render native Windows WinRT `<progress>` bar in-place with `SuppressPopup=true`, and update `notification_history.rs` in-place instead of appending duplicate rows.
+- [x] **Android 16 Live Updates (`ProgressStyle`):** Allow promoted ongoing / `ProgressStyle` live updates through `worthMirroring` while keeping standard foreground-service/media ongoing notifications filtered, updating in-place on Windows.
+- [x] **PC -> Phone reverse task notifications (`TASK_NOTIFY`):** Add `Kind.TASK_NOTIFY` and `conduit-daemon notify [--to <id>] [--source <name>] [--tag <tag>] [--url <url>] [--urgent] <title> [body]` over the existing Named Pipe for multi-agent workflows (Codex, Claude Code, Pi, OMP, Droid, OpenCode, Grok, Hermes, AgentDock).
+- [x] **Per-PC feature toggles & notification management:** Independent Notifications/Clipboard/Captures toggles per paired desktop on Android; bidirectional dismissal (`NOTIF_REMOVE` Windows -> Android); per-app mute/hide sync (`NOTIF_MUTE_APP`) with Android unmute management; app grouping/collapse and finite Undo notice in `conduit-rune`.
 
 ### Phase 2 — File transfer reliability & usability
 

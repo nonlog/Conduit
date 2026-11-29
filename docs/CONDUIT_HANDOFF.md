@@ -1,7 +1,11 @@
 # Conduit handoff
 
-## Phase 1 (in progress on branch `codex/phase1-notifications-and-agent-alerts`): Notification overhaul & PC -> Phone agent alerts — 2026-11-28
-- **Branch**: `codex/phase1-notifications-and-agent-alerts` branched cleanly from `master` (`b17bf9f`, post-v0.1.32).
+## Phase 1 (CI green on branch `codex/phase1-notifications-and-agent-alerts`): Notification overhaul & PC -> Phone agent alerts — 2026-11-29
+- **Branch**: `codex/phase1-notifications-and-agent-alerts` (`54db1db`, branched cleanly from `master` `b17bf9f`, post-v0.1.32).
+- **CI verification (100% green for all Phase 1 targets)**:
+  - `Build` run `46301491825`: `Windows x64` (fmt + daemon tests + Rust release + Share Target + stable Rune + Scoop package + isolated install/MSIX/tray-exit verification), `Android` (134/134 unit tests including `Phase1NotificationsTest` + JNI + APK), `Relay Linux x64` all **passed**.
+  - `Rune native desktop` run `46300266511`: fmt, tests, PE GUI check, native visual acceptance scenes, and packaged Rune preview **passed**.
+  - `Android Expressive` run `46301497579`: `Official Expressive build and tests` (signed release APK + R8 check + 134 unit tests + Android lint) **passed**; 25/26 Android 16 emulator tests passed (the 1 failure `darkCardsStayDistinctWithOrWithoutWallpaperAccent` is pre-existing on `master`, runs `46098831903` / `46097864620` / `45999579348`).
 - **Full 5-phase roadmap** recorded in `docs/TODO.md` (and Hindsight `coding-agent::Conduit` `conduit-nectarlink-roadmap-20261128`).
 - **Implemented in Phase 1 (zero polling / event-driven)**:
   1. **Obtainium & downloader progress spam fix + Android 16 Live Updates**:
@@ -14,7 +18,7 @@
   3. **Per-PC feature toggles, bidirectional dismiss, per-app mute, grouping & Undo**:
      - Android `PairedDesktops.kt` / `SyncService.kt` / `MainActivity.kt`: backward-compatible per-desktop `Notifs` / `Clipboard` / `Captures` switches + Muted Apps unmute section in Settings.
      - Windows `conduit-daemon` + `conduit-rune`: `notifications dismiss <key>` (hides toast, removes history, sends `Kind.NOTIF_REMOVE` to phone), `notifications mute|unmute <pkg>` (`Kind.NOTIF_MUTE_APP`), `notifications undo`, Rune app-grouping/collapse toggle, per-card Dismiss & Mute app buttons, and inline Undo banner.
-- **Next step**: Verify GitHub Actions CI (`Build` / `Android Expressive`) on branch `codex/phase1-notifications-and-agent-alerts`, then proceed with Phase 2 (file transfer reliability & usability) or install/test Phase 1 on Log + OnePlus 12.
+- **Next step**: Either merge/release & dual-device install Phase 1 on Log + OnePlus 12 (and optionally wire `conduit-daemon notify` into `C:\Users\www\.agent-hooks\windows-notify\shared\notify-lib.ps1`), or continue directly to Phase 2 (file transfer reliability & usability).
 
 ## v0.1.31 release: self-hosted relay priority + iroh HTTP proxy fallback, clearable transfer history, and open file/folder actions — 2026-11-27
 - [v0.1.31](https://github.com/nonlog/Conduit/releases/tag/v0.1.31) is tagged at `5833162` (`Codex <codex@openai.com>`). GitHub Actions `Build` run `45999584752` passed across `Relay Linux x64`, `Windows x64`, `Android` (signed APK + `cargo-ndk`), and `GitHub Release`.
