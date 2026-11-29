@@ -256,12 +256,17 @@ object PairedDesktops {
     private fun save(dir: File, peers: List<PairedDesktop>) {
         require(peers.size <= MAX_PEERS)
         val text = peers.joinToString("\n", postfix = if (peers.isEmpty()) "" else "\n") {
-            it.id + "\t" + Base64.getUrlEncoder().withoutPadding()
+            val base = it.id + "\t" + Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(it.name.toByteArray(Charsets.UTF_8)) +
-                "\t" + (if (it.enabled) "1" else "0") +
-                "\t" + (if (it.notificationsEnabled) "1" else "0") +
-                "\t" + (if (it.clipboardEnabled) "1" else "0") +
-                "\t" + (if (it.capturesEnabled) "1" else "0")
+                "\t" + (if (it.enabled) "1" else "0")
+            if (it.notificationsEnabled && it.clipboardEnabled && it.capturesEnabled) {
+                base
+            } else {
+                base +
+                    "\t" + (if (it.notificationsEnabled) "1" else "0") +
+                    "\t" + (if (it.clipboardEnabled) "1" else "0") +
+                    "\t" + (if (it.capturesEnabled) "1" else "0")
+            }
         }
         writeAtomic(File(dir, REGISTRY), text)
     }

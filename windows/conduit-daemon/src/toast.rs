@@ -1880,6 +1880,7 @@ mod tests {
             avatar: Vec::new(),
             actions: Vec::new(),
             suppress_popup: false,
+            progress: None,
         });
         std::thread::sleep(std::time::Duration::from_millis(1500));
         assert!(in_history(&tag)?, "Show did not reach Action Center");
@@ -1889,6 +1890,7 @@ mod tests {
             title: "Second title".into(),
             body: "Updated in place, and it must not have popped again.".into(),
             messages: Vec::new(),
+            progress: None,
         });
         std::thread::sleep(std::time::Duration::from_millis(1500));
         assert!(in_history(&tag)?, "Update removed the toast instead");
