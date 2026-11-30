@@ -199,11 +199,11 @@ Tracked here so nothing approved in the product roadmap is dropped. Every item m
 - [x] **Recursive folder transfer & richer Windows file entrypoints:** Sanitized POSIX `relative_path` subfolder delivery, bounded symlink-skipping recursive walk, folder picker & drag-and-drop onto `conduit-rune`, opt-in Windows `Ctrl+C` (`CF_HDROP`) file clipboard bridge (`clipboard_files = false`), Explorer multi-select file (`MultiSelectModel=Player`) & folder (`Directory\shell`) context menu, and Share Target folder support.
 - [x] **Optional LocalSend v2.1 LAN interop toggle:** Opt-in (`localsend_enabled = false`, zero sockets/tasks/wakeups when disabled) UDP multicast `224.0.0.167:53317` + HTTP/1.1 `/api/localsend/v2/*` receiver, peer list, and outbound client on Windows.
 
-### Phase 3 — Connection diagnostics, fallback links & self-update
+### Phase 3 - Connection diagnostics, fallback links & self-update (CI verified on `codex/phase3-diagnostics-usb-update`)
 
-- [ ] **On-demand Connection Doctor:** One-shot diagnostic check for Windows Firewall, public/private network profile, VPN routing, mDNS/AP isolation, and Android battery optimization/OEM freezer state.
-- [ ] **USB ADB tunnel direct transport:** Zero-radio high-bandwidth USB fallback (plus evaluate offline Bluetooth fallback).
-- [ ] **In-app GitHub Releases update check:** SHA-256 verified update check with bidirectional `update.hint`.
+- [x] **On-demand Connection Doctor:** One-shot diagnostic check for Windows LAN listener (`0.0.0.0:41112`), Firewall inbound rules, Private/Public network profile, VPN/TUN/proxy interference, WAN Relay/iroh config, paired devices, and USB ADB tunnel (`doctor.rs` + CLI `conduit-daemon doctor` + `doctor.tsv` + Rune UI), plus Android one-shot check for desktop link/route, Wi-Fi/cellular/VPN transport, USB loopback `127.0.0.1:41112`, battery optimization, notification listener access, and clipboard mode (`ConnectionDoctor.kt` + Settings UI).
+- [x] **USB ADB tunnel direct transport:** Zero-radio high-bandwidth USB fallback reusing Conduit's Noise XX TCP listener via `adb reverse tcp:41112 tcp:41112` (`usb_adb.rs`, `conduit-daemon usb <status|setup|clear>`, `usb > lan > relay` session precedence, Android fast 1200ms loopback connect, event-driven `ACTION_POWER_CONNECTED` one-shot probe, Settings action). *Bluetooth offline fallback evaluation:* rejected for resident core because BLE GATT throughput is unsuitable for file transfer and maintaining BLE scan/advertising adds Android radio wakeups plus `BLUETOOTH_SCAN`/`BLUETOOTH_CONNECT` permissions; USB ADB loopback covers offline direct sync with zero radio cost.
+- [x] **In-app GitHub Releases update check:** Strictly on-demand GitHub Releases checker with strict URL allowlist (`https://github.com/nonlog/Conduit/releases/`), `SHA256SUMS` parsing & local SHA-256 file verification, and bidirectional `Kind.UPDATE_HINT = 42` peer signaling (`update.rs`, `UpdateChecker.kt`, Named Pipe `UPDATE_HINT_COMMAND`, Rune & Android Settings UI).
 
 ### Phase 4 — Zero-idle-cost utilities
 
