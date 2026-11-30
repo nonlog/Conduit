@@ -136,9 +136,7 @@ fn curl_get(url: &str, proxy: Option<&str>, max_bytes: usize) -> Result<String> 
         cmd.args(["--proxy", proxy]);
     }
     cmd.arg(url);
-    let output = cmd
-        .output()
-        .context("running curl.exe for GitHub Releases")?;
+    let output = cmd.output().context("running curl.exe for GitHub Releases")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         bail!(
@@ -260,8 +258,12 @@ pub fn parse_sha256sums(text: &str) -> Vec<(String, String)> {
             continue;
         }
         let mut parts = line.splitn(2, char::is_whitespace);
-        let Some(hash) = parts.next() else { continue };
-        let Some(rest) = parts.next() else { continue };
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(rest) = parts.next() else {
+            continue;
+        };
         let name = rest.trim().trim_start_matches('*');
         if is_valid_sha256_hex(hash) && !name.is_empty() {
             out.push((name.to_owned(), hash.to_ascii_lowercase()));
@@ -341,7 +343,14 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo> {
 }
 
 fn parse_json_string(bytes: &[u8], start_quote: usize) -> Option<(String, usize)> {
-    if bytes.get(start_quote) != Some(&b'"') {\n        return None;\n    }\n    let mut i = start_quote + 1;\n    let mut out = String::new();\n    while i < bytes.len() {\n        match bytes[i] {\n            b'"' => return Some((out, i + 1)),
+    if bytes.get(start_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start_quote + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
             b'\\' => {
                 i += 1;
                 if i >= bytes.len() {
@@ -354,8 +363,8 @@ fn parse_json_string(bytes: &[u8], start_quote: usize) -> Option<(String, usize)
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
-                    b'b' => out.push(''),
-                    b'f' => out.push(''),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
                     b'u' if i + 4 < bytes.len() => {
                         if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
                             if let Ok(code) = u32::from_str_radix(hex, 16) {
@@ -415,7 +424,12 @@ fn extract_top_level_string(json: &str, wanted_key: &str) -> Option<String> {
                 depth_arr -= 1;
                 i += 1;
             }
-            b'"' => {\n                let (text, next) = parse_json_string(bytes, i)?;\n                i = skip_ws(bytes, next);\n                if depth_obj == 1 && depth_arr == 0 && bytes.get(i) == Some(&b':') {\n                    let val_pos = skip_ws(bytes, i + 1);\n                    if text == wanted_key && bytes.get(val_pos) == Some(&b'"') {
+            b'"' => {
+                let (text, next) = parse_json_string(bytes, i)?;
+                i = skip_ws(bytes, next);
+                if depth_obj == 1 && depth_arr == 0 && bytes.get(i) == Some(&b':') {
+                    let val_pos = skip_ws(bytes, i + 1);
+                    if text == wanted_key && bytes.get(val_pos) == Some(&b'"') {
                         let (val, _) = parse_json_string(bytes, val_pos)?;
                         return Some(val);
                     }
@@ -451,16 +465,114 @@ fn extract_assets(json: &str) -> Vec<ReleaseAsset> {
                 depth_arr -= 1;
                 i += 1;
             }
-            b'"' => {\n                let Some((text, next)) = parse_json_string(bytes, i) else {\n                    break;\n                };\n                i = skip_ws(bytes, next);\n                if depth_obj == 1\n                    && depth_arr == 0\n                    && text == "assets"\n                    && bytes.get(i) == Some(&b':')\n                {\n                    let arr_pos = skip_ws(bytes, i + 1);\n                    if bytes.get(arr_pos) == Some(&b'[') {\n                        assets_start = Some(arr_pos + 1);\n                        break;\n                    }\n                }\n            }\n            _ => i += 1,\n        }\n    }\n    let Some(mut pos) = assets_start else {\n        return Vec::new();\n    };\n    let mut assets = Vec::new();\n    let mut obj_depth: i32 = 0;\n    let mut current: Option<ReleaseAsset> = None;\n    while pos < bytes.len() {\n        match bytes[pos] {\n            b']' if obj_depth == 0 => break,\n            b'{' => {\n                obj_depth += 1;\n                if obj_depth == 1 {\n                    current = Some(ReleaseAsset::default());\n                }\n                pos += 1;\n            }\n            b'}' => {\n                if obj_depth == 1 {\n                    if let Some(asset) = current.take() {\n                        if !asset.name.is_empty() {\n                            assets.push(asset);\n                        }\n                    }\n                }\n                obj_depth -= 1;\n                pos += 1;\n            }\n            b'"' => {
+            b'"' => {
+                let Some((text, next)) = parse_json_string(bytes, i) else {
+                    break;
+                };
+                i = skip_ws(bytes, next);
+                if depth_obj == 1
+                    && depth_arr == 0
+                    && text == "assets"
+                    && bytes.get(i) == Some(&b':')
+                {
+                    let arr_pos = skip_ws(bytes, i + 1);
+                    if bytes.get(arr_pos) == Some(&b'[') {
+                        assets_start = Some(arr_pos + 1);
+                        break;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(mut pos) = assets_start else {
+        return Vec::new();
+    };
+    let mut assets = Vec::new();
+    let mut obj_depth: i32 = 0;
+    let mut current: Option<ReleaseAsset> = None;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b']' if obj_depth == 0 => break,
+            b'{' => {
+                obj_depth += 1;
+                if obj_depth == 1 {
+                    current = Some(ReleaseAsset::default());
+                }
+                pos += 1;
+            }
+            b'}' => {
+                if obj_depth == 1 {
+                    if let Some(asset) = current.take() {
+                        if !asset.name.is_empty() {
+                            assets.push(asset);
+                        }
+                    }
+                }
+                obj_depth -= 1;
+                pos += 1;
+            }
+            b'"' => {
                 let Some((text, next)) = parse_json_string(bytes, pos) else {
                     break;
                 };
                 pos = skip_ws(bytes, next);
                 if obj_depth == 1 && bytes.get(pos) == Some(&b':') {
                     let val_pos = skip_ws(bytes, pos + 1);
-                    if bytes.get(val_pos) == Some(&b'"') {\n                        if let Some((val, after)) = parse_json_string(bytes, val_pos) {\n                            if let Some(asset) = current.as_mut() {\n                                match text.as_str() {\n                                    "name" => asset.name = val,\n                                    "browser_download_url" => asset.download_url = val,\n                                    "digest" => asset.digest = val,\n                                    _ => {}\n                                }\n                            }\n                            pos = after;\n                            continue;\n                        }\n                    }\n                }\n            }\n            _ => pos += 1,\n        }\n    }\n    assets\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn compares_semver_cleanly() {\n        assert_eq!(parse_semver("v0.1.33"), Some((0, 1, 33)));\n        assert_eq!(parse_semver("0.2.0-rc1"), Some((0, 2, 0)));\n        assert!(is_newer("0.1.32", "v0.1.33"));\n        assert!(is_newer("0.1.32", "0.2.0"));\n        assert!(!is_newer("0.1.32", "0.1.32"));\n        assert!(!is_newer("0.1.32", "0.1.31"));\n        assert!(!is_newer("0.1.32", "invalid"));\n    }\n\n    #[test]\n    fn validates_github_release_urls_strictly() {\n        assert!(is_valid_release_url(\n            "https://github.com/nonlog/Conduit/releases/tag/v0.1.33"\n        ));\n        assert!(!is_valid_release_url(\n            "https://evil.example/releases/v0.1.33"\n        ));\n        assert!(!is_valid_release_url(\n            "https://github.com/nonlog/Conduit/releases/../other"
+                    if bytes.get(val_pos) == Some(&b'"') {
+                        if let Some((val, after)) = parse_json_string(bytes, val_pos) {
+                            if let Some(asset) = current.as_mut() {
+                                match text.as_str() {
+                                    "name" => asset.name = val,
+                                    "browser_download_url" => asset.download_url = val,
+                                    "digest" => asset.digest = val,
+                                    _ => {}
+                                }
+                            }
+                            pos = after;
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+    assets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_cleanly() {
+        assert_eq!(parse_semver("v0.1.33"), Some((0, 1, 33)));
+        assert_eq!(parse_semver("0.2.0-rc1"), Some((0, 2, 0)));
+        assert!(is_newer("0.1.32", "v0.1.33"));
+        assert!(is_newer("0.1.32", "0.2.0"));
+        assert!(!is_newer("0.1.32", "0.1.32"));
+        assert!(!is_newer("0.1.32", "0.1.31"));
+        assert!(!is_newer("0.1.32", "invalid"));
+    }
+
+    #[test]
+    fn validates_github_release_urls_strictly() {
+        assert!(is_valid_release_url(
+            "https://github.com/nonlog/Conduit/releases/tag/v0.1.33"
         ));
-        assert!(!is_valid_release_url("javascript:alert(1)"));\n    }\n\n    #[test]\n    fn parses_github_release_json_and_assets() {\n        let payload = r#"{
+        assert!(!is_valid_release_url(
+            "https://evil.example/releases/v0.1.33"
+        ));
+        assert!(!is_valid_release_url(
+            "https://github.com/nonlog/Conduit/releases/../other"
+        ));
+        assert!(!is_valid_release_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn parses_github_release_json_and_assets() {
+        let payload = r#"{
             "tag_name": "v0.1.33",
             "html_url": "https://github.com/nonlog/Conduit/releases/tag/v0.1.33",
             "author": { "name": "ignored" },
@@ -476,6 +588,55 @@ fn extract_assets(json: &str) -> Vec<ReleaseAsset> {
                     "browser_download_url": "https://github.com/nonlog/Conduit/releases/download/v0.1.33/SHA256SUMS"
                 }
             ]
-        }"#;\n        let info = parse_github_release_json(payload).unwrap();\n        assert_eq!(info.tag_name, "v0.1.33");\n        assert_eq!(info.assets.len(), 2);\n        assert_eq!(\n            pick_windows_asset_digest(&info.assets).as_deref(),\n            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")\n        );\n    }\n\n    #[test]\n    fn parses_sha256sums_and_verifies_file_hash() {\n        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";\n        let sums = parse_sha256sums(&format!(\n            "{hash}  conduit-windows-x64.zip
-"\n        ));\n        assert_eq!(sums.len(), 1);\n        assert_eq!(sums[0].0, "conduit-windows-x64.zip");\n        let path = std::env::temp_dir().join(format!("conduit-sha-{}.bin", std::process::id()));\n        std::fs::write(&path, b"abc").unwrap();\n        assert_eq!(verify_file_sha256(&path, hash).unwrap(), hash);\n        assert!(verify_file_sha256(&path, &"0".repeat(64)).is_err());\n        let _ = std::fs::remove_file(&path);\n    }\n\n    #[test]\n    fn peer_update_hint_rejects_untrusted_url_and_persists_newer_release() {\n        let dir =\n            std::env::temp_dir().join(format!("conduit-upd-{}-{}", std::process::id(), now_ms()));\n        let bad = pb::UpdateHint {\n            version: "9.9.9".into(),\n            release_url: "https://attacker.test/conduit".into(),\n            ..Default::default()\n        };\n        assert!(record_peer_hint(&dir, &bad).is_err());\n        let good = pb::UpdateHint {\n            version: "9.9.9".into(),\n            release_url: "https://github.com/nonlog/Conduit/releases/tag/v9.9.9".into(),\n            sha256: "a".repeat(64),\n            notes: "New release".into(),\n            source_platform: "android".into(),\n            timestamp_ms: 1,\n        };\n        let saved = record_peer_hint(&dir, &good).unwrap().unwrap();\n        assert!(saved.update_available);\n        assert_eq!(saved.source, "peer-android");\n        let raw = std::fs::read_to_string(dir.join(STATUS_FILE)).unwrap();\n        assert!(raw.contains(\n            "latest_version=9.9.9
-"\n        ));\n        let _ = std::fs::remove_dir_all(&dir);\n    }\n}\n
+        }"#;
+        let info = parse_github_release_json(payload).unwrap();
+        assert_eq!(info.tag_name, "v0.1.33");
+        assert_eq!(info.assets.len(), 2);
+        assert_eq!(
+            pick_windows_asset_digest(&info.assets).as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_and_verifies_file_hash() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sums = parse_sha256sums(&format!("{hash}  conduit-windows-x64.zip\n"));
+        assert_eq!(sums.len(), 1);
+        assert_eq!(sums[0].0, "conduit-windows-x64.zip");
+        let path = std::env::temp_dir().join(format!("conduit-sha-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(verify_file_sha256(&path, hash).unwrap(), hash);
+        assert!(verify_file_sha256(&path, &"0".repeat(64)).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn peer_update_hint_rejects_untrusted_url_and_persists_newer_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "conduit-upd-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let bad = pb::UpdateHint {
+            version: "9.9.9".into(),
+            release_url: "https://attacker.test/conduit".into(),
+            ..Default::default()
+        };
+        assert!(record_peer_hint(&dir, &bad).is_err());
+        let good = pb::UpdateHint {
+            version: "9.9.9".into(),
+            release_url: "https://github.com/nonlog/Conduit/releases/tag/v9.9.9".into(),
+            sha256: "a".repeat(64),
+            notes: "New release".into(),
+            source_platform: "android".into(),
+            timestamp_ms: 1,
+        };
+        let saved = record_peer_hint(&dir, &good).unwrap().unwrap();
+        assert!(saved.update_available);
+        assert_eq!(saved.source, "peer-android");
+        let raw = std::fs::read_to_string(dir.join(STATUS_FILE)).unwrap();
+        assert!(raw.contains("latest_version=9.9.9\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
