@@ -192,12 +192,12 @@ Tracked here so nothing approved in the product roadmap is dropped. Every item m
 - [x] **PC -> Phone reverse task notifications (`TASK_NOTIFY`):** Add `Kind.TASK_NOTIFY` and `conduit-daemon notify [--to <id>] [--source <name>] [--tag <tag>] [--url <url>] [--urgent] <title> [body]` over the existing Named Pipe for multi-agent workflows (Codex, Claude Code, Pi, OMP, Droid, OpenCode, Grok, Hermes, AgentDock).
 - [x] **Per-PC feature toggles & notification management:** Independent Notifications/Clipboard/Captures toggles per paired desktop on Android; bidirectional dismissal (`NOTIF_REMOVE` Windows -> Android); per-app mute/hide sync (`NOTIF_MUTE_APP`) with Android unmute management; app grouping/collapse and finite Undo notice in `conduit-rune`.
 
-### Phase 2 — File transfer reliability & usability
+### Phase 2 — File transfer reliability & usability (CI verified on `codex/phase2-file-transfer-reliability`)
 
-- [ ] **Persistent offline `Waiting to send` queue:** Queue files, links, and latest clipboard when offline and flush automatically on reconnect (event-driven, zero polling).
-- [ ] **Resumable & verified transfers:** Pause/resume, offset-based reconnect resume, and end-to-end SHA-256 / BLAKE3 verification.
-- [ ] **Recursive folder transfer & richer Windows file entrypoints:** Folder send/receive, drag-and-drop onto `conduit-rune`, Windows `Ctrl+C` (`CF_HDROP`) file bridge, and Win11 top-level Explorer context menu.
-- [ ] **Optional LocalSend v2.1 LAN interop toggle:** Opt-in UDP `53317` + HTTP `/api/localsend/v2/*` interop for sharing with non-Conduit LAN devices.
+- [x] **Persistent offline `Waiting to send` queue:** Queue files, links, and latest clipboard when offline and flush automatically on reconnect (event-driven, zero polling).
+- [x] **Resumable & verified transfers:** Pause/resume (`Kind.FILE_PAUSE`), offset-based reconnect resume (`Kind.FILE_RESUME_QUERY` / `FILE_RESUME_REPLY` with chunk-boundary SHA-256 verification and bounded partial cache), and end-to-end SHA-256 verification before publication (`transfer_protocol = 2`).
+- [x] **Recursive folder transfer & richer Windows file entrypoints:** Sanitized POSIX `relative_path` subfolder delivery, bounded symlink-skipping recursive walk, folder picker & drag-and-drop onto `conduit-rune`, opt-in Windows `Ctrl+C` (`CF_HDROP`) file clipboard bridge (`clipboard_files = false`), Explorer multi-select file (`MultiSelectModel=Player`) & folder (`Directory\shell`) context menu, and Share Target folder support.
+- [x] **Optional LocalSend v2.1 LAN interop toggle:** Opt-in (`localsend_enabled = false`, zero sockets/tasks/wakeups when disabled) UDP multicast `224.0.0.167:53317` + HTTP/1.1 `/api/localsend/v2/*` receiver, peer list, and outbound client on Windows.
 
 ### Phase 3 — Connection diagnostics, fallback links & self-update
 
