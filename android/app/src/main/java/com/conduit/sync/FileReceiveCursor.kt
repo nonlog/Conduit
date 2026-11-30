@@ -15,6 +15,13 @@ internal class FileReceiveCursor(private val offer: FileOffer) {
         require(offer.chunkSize in 1..32768) { "Invalid chunk size" }
         require(offer.chunkCount == Files.chunkCount(offer.totalBytes, offer.chunkSize)) { "Invalid chunk count" }
         require(offer.transferId.size() in 1..64) { "Invalid transfer id" }
+        require(offer.sha256.isEmpty || offer.sha256.size() == 32) { "Invalid sha256 digest length" }
+        val start = offer.startOffset
+        require(start >= 0L && start < offer.totalBytes && start % offer.chunkSize == 0L) {
+            "Invalid resume start offset $start"
+        }
+        written = start
+        next = start / offer.chunkSize
     }
 
     fun matches(chunk: FileChunk): Boolean = chunk.transferId == offer.transferId

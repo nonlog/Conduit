@@ -21,6 +21,8 @@ data class FileTransfer(
     val phase: TransferPhase = if (direction == FileTransferDirection.ToPhone) TransferPhase.Receiving else TransferPhase.Sending,
     val error: String = "",
     val canCancel: Boolean = false,
+    val canPause: Boolean = false,
+    val verified: Boolean = false,
     val contentUri: String? = null,
     val mimeType: String? = null,
 ) {

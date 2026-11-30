@@ -28,8 +28,24 @@ import com.conduit.sync.proto.NotifRemove
 import com.conduit.sync.proto.TaskNotify
 import com.conduit.sync.proto.PeerInfo
 import com.conduit.sync.proto.PeerRoster
+import java.io.File
+import java.io.FileInputStream
+import java.io.FilterInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FilterInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FilterInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FilterInputStream
 import java.net.InetSocketAddress
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.Executors
+import java.util.concurrent.Executors
+import java.util.concurrent.Executors
 
 private const val TAG = "conduit.svc"
 private const val LINK_CHANNEL = "link"
@@ -213,6 +229,11 @@ private const val PAIRING_RETRY_MS = 2_000L
 /** Sent by [ShareActivity]: URIs in the intent's ClipData, or text in EXTRA_TEXT. */
 const val ACTION_SHARE = "com.conduit.sync.SHARE"
 const val ACTION_CANCEL_TRANSFER = "com.conduit.sync.CANCEL_TRANSFER"
+const val ACTION_PAUSE_TRANSFER = "com.conduit.sync.PAUSE_TRANSFER"
+const val ACTION_RESUME_TRANSFER = "com.conduit.sync.RESUME_TRANSFER"
+const val ACTION_CLEAR_OFFLINE_QUEUE = "com.conduit.sync.CLEAR_OFFLINE_QUEUE"
+const val ACTION_REMOVE_OFFLINE_ITEM = "com.conduit.sync.REMOVE_OFFLINE_ITEM"
+const val EXTRA_OFFLINE_ITEM_ID = "offline_item_id"
 const val ACTION_SELECT_DEVICE = "com.conduit.sync.SELECT_DEVICE"
 const val ACTION_FORGET_DEVICE = "com.conduit.sync.FORGET_DEVICE"
 
@@ -225,7 +246,7 @@ const val EXTRA_PEER_ID = "peer_id"
 internal fun serviceStartMayRedial(
     action: String?,
     connected: Boolean,
-): Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_ACCESSIBILITY_CLIP
+) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP
 
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
@@ -284,6 +305,14 @@ class SyncService : Service() {
     private lateinit var photos: Photos
     private lateinit var screenshots: Screenshots
     private lateinit var clipboard: ClipboardManager
+    private lateinit var offlineQueue: OfflineQueue
+    private val queueIo = Executors.newSingleThreadExecutor()
+    private lateinit var offlineQueue: OfflineQueue
+    private val queueIo = Executors.newSingleThreadExecutor()
+    private lateinit var offlineQueue: OfflineQueue
+    private val queueIo = Executors.newSingleThreadExecutor()
+    private lateinit var offlineQueue: OfflineQueue
+    private val queueIo = Executors.newSingleThreadExecutor()
     private lateinit var connectivity: ConnectivityManager
     private lateinit var wallpaperManager: WallpaperManager
     private lateinit var relayQuality: RelayQualityStore
@@ -791,6 +820,10 @@ class SyncService : Service() {
         // remembered disconnect it is about to read lives in one of them.
         Settings.load(this)
         History.load(this)
+        offlineQueue = OfflineQueue(filesDir, cacheDir)
+        offlineQueue = OfflineQueue(filesDir, cacheDir)
+        offlineQueue = OfflineQueue(filesDir, cacheDir)
+        offlineQueue = OfflineQueue(filesDir, cacheDir)
         relayEndpoints = RelayCatalog.load(filesDir)
         relayQuality = RelayQualityStore(filesDir)
         Log.i(TAG, "relay inventory: ${relayEndpoints.joinToString { it.id }}")
@@ -845,6 +878,7 @@ class SyncService : Service() {
                                     cancelOfflineDemotion()
                                     showLinkedNotification()
                                     maybeRecheckLanAfterRelay()
+                                    knownPeer?.let { flushOfflineQueue(it, link) }
                                 }
                             }
 
@@ -1146,7 +1180,8 @@ class SyncService : Service() {
                         Log.i(TAG, "session lost")
                     }
                 },
-                openIncomingFile = { offer -> Files.Incoming.begin(contentResolver, offer) },
+                openIncomingFile = { offer -> Files.Incoming.begin(contentResolver, offer, File(cacheDir, "partials")) },
+                partialsDir = File(cacheDir, "partials"),
                 pairingCodeProvider = { if (pairingActive()) pairingCode else null },
             )
         discovery =
@@ -1241,6 +1276,7 @@ class SyncService : Service() {
                         if (!destroyed) DesktopAlerts.show(this, task, desktopNameFor(peerId))
                     }
                 },
+                onPeerConnected = { peerId, peerLink -> flushOfflineQueue(peerId, peerLink) },
             )
         companions.reconcile(knownPeer)
 
@@ -1279,6 +1315,110 @@ class SyncService : Service() {
                     companions.cancelTransfer(id)
                 }
                 return START_STICKY
+            }
+
+            ACTION_PAUSE_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.pauseTransfer(id)
+                    companions.pauseTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_RESUME_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.resumeTransfer(id)
+                    companions.resumeTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_CLEAR_OFFLINE_QUEUE -> {
+                offlineQueue.clear()
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_REMOVE_OFFLINE_ITEM -> {
+                intent.getStringExtra(EXTRA_OFFLINE_ITEM_ID)?.let { offlineQueue.remove(it) }
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_PAUSE_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.pauseTransfer(id)
+                    companions.pauseTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_RESUME_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.resumeTransfer(id)
+                    companions.resumeTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_CLEAR_OFFLINE_QUEUE -> {
+                offlineQueue.clear()
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_REMOVE_OFFLINE_ITEM -> {
+                intent.getStringExtra(EXTRA_OFFLINE_ITEM_ID)?.let { offlineQueue.remove(it) }
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_PAUSE_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.pauseTransfer(id)
+                    companions.pauseTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_RESUME_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.resumeTransfer(id)
+                    companions.resumeTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_CLEAR_OFFLINE_QUEUE -> {
+                offlineQueue.clear()
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_REMOVE_OFFLINE_ITEM -> {
+                intent.getStringExtra(EXTRA_OFFLINE_ITEM_ID)?.let { offlineQueue.remove(it) }
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_PAUSE_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.pauseTransfer(id)
+                    companions.pauseTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_RESUME_TRANSFER -> {
+                intent.getStringExtra(EXTRA_TRANSFER_ID)?.let { id ->
+                    link.resumeTransfer(id)
+                    companions.resumeTransfer(id)
+                }
+                return START_STICKY
+            }
+
+            ACTION_CLEAR_OFFLINE_QUEUE -> {
+                offlineQueue.clear()
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_REMOVE_OFFLINE_ITEM -> {
+                intent.getStringExtra(EXTRA_OFFLINE_ITEM_ID)?.let { offlineQueue.remove(it) }
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
             }
 
             ACTION_DISCONNECT -> {
@@ -1441,6 +1581,10 @@ class SyncService : Service() {
         runCatching { connectivity.unregisterNetworkCallback(network) }
         runCatching { connectivity.unregisterNetworkCallback(physicalLanNetworks) }
         discovery.stop()
+        queueIo.shutdownNow()
+        queueIo.shutdownNow()
+        queueIo.shutdownNow()
+        queueIo.shutdownNow()
         link.close()
         IrohBridge.stop()
         hideAllTransferNotifications()
@@ -2132,15 +2276,14 @@ class SyncService : Service() {
     private fun onShare(intent: Intent) {
         val requestedId = intent.getStringExtra(EXTRA_PEER_ID)
         val destination = selectedLink(requestedId)
-        if (destination == null) {
-            Log.w(TAG, "No selected trusted desktop is available for this share")
-            return
-        }
-        if (requestedId != null && connectedSnapshot.none { it.first == requestedId }) {
-            Log.w(TAG, "Selected desktop is trusted but offline; share not queued: ${requestedId.take(8)}")
-            android.widget.Toast
-                .makeText(this, "That desktop is offline", android.widget.Toast.LENGTH_SHORT)
-                .show()
+        val targetOffline = destination == null || (requestedId != null && connectedSnapshot.none { it.first == requestedId })
+        if (targetOffline) {
+            val queuePeer = requestedId ?: PairedDesktops.selected(filesDir) ?: knownPeer
+            enqueueOfflineShare(intent, queuePeer)
+            if (Settings.linkWanted) {
+                cancelRetry()
+                redial()
+            }
             return
         }
         intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { shared ->
@@ -2183,6 +2326,262 @@ class SyncService : Service() {
         for (uri in uris) {
             Log.i(TAG, "sharing $uri")
             destination.sendFile(uri.lastPathSegment?.take(200) ?: "Shared file") { Files.open(this, uri) }
+        }
+    }
+
+    private fun enqueueOfflineShare(intent: Intent, peerId: String?) {
+        intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { shared ->
+            sharedWebUrl(shared)?.let { url ->
+                val title = intent.getStringExtra(Intent.EXTRA_TITLE)?.trim().orEmpty()
+                offlineQueue.enqueueUrl(peerId, url, title)
+                Log.i(TAG, "queued offline URL $url")
+                return
+            }
+            val text = shared.replace("\r\n", "\n")
+            if (text.length <= MAX_TEXT) {
+                offlineQueue.enqueueClipboard(peerId, text)
+                Log.i(TAG, "queued offline text")
+            }
+            return
+        }
+        val clip = intent.clipData ?: return
+        val uris = boundedShare((0 until minOf(clip.itemCount, MAX_SHARE_FILES)).mapNotNull { clip.getItemAt(it).uri })
+        if (uris.isEmpty()) return
+        queueIo.execute {
+            for (uri in uris) {
+                offlineQueue.enqueueFile(this, peerId, uri)
+            }
+        }
+    }
+
+    private fun flushOfflineQueue(peerId: String, destination: Link) {
+        queueIo.execute {
+            val items = offlineQueue.drainForPeer(peerId)
+            if (items.isEmpty()) return@execute
+            Log.i(TAG, "flushing ${items.size} offline queued item(s) to ${peerId.take(8)}")
+            for (item in items) {
+                when (item.kind) {
+                    OfflineKind.CLIPBOARD -> {
+                        if (item.text.length <= MAX_TEXT) {
+                            lastText = item.text
+                            History.record(Direction.Sent, item.text)
+                            destination.sendText(item.text)
+                        }
+                    }
+                    OfflineKind.URL -> destination.sendSharedUrl(item.url, item.title, localDeviceName)
+                    OfflineKind.FILE -> {
+                        val staged = File(item.path)
+                        if (!staged.exists() || staged.length() <= 0L) continue
+                        val sha = runCatching { Files.computeSha256(staged) }.getOrDefault(ByteArray(0))
+                        val token = runCatching { transferIdBytes(item.resumeTokenHex) }.getOrDefault(ByteArray(0))
+                        destination.sendFile(
+                            what = item.name,
+                            sha256 = sha,
+                            resumeToken = token,
+                        ) {
+                            val meta = Files.Meta(item.name, item.mime.ifBlank { "application/octet-stream" }, staged.length())
+                            val stream = object : FilterInputStream(FileInputStream(staged)) {
+                                override fun close() {
+                                    try { super.close() } finally { runCatching { staged.delete() } }
+                                }
+                            }
+                            Files.Source(meta, stream)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enqueueOfflineShare(intent: Intent, peerId: String?) {
+        intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { shared ->
+            sharedWebUrl(shared)?.let { url ->
+                val title = intent.getStringExtra(Intent.EXTRA_TITLE)?.trim().orEmpty()
+                offlineQueue.enqueueUrl(peerId, url, title)
+                Log.i(TAG, "queued offline URL $url")
+                return
+            }
+            val text = shared.replace("\r\n", "\n")
+            if (text.length <= MAX_TEXT) {
+                offlineQueue.enqueueClipboard(peerId, text)
+                Log.i(TAG, "queued offline text")
+            }
+            return
+        }
+        val clip = intent.clipData ?: return
+        val uris = boundedShare((0 until minOf(clip.itemCount, MAX_SHARE_FILES)).mapNotNull { clip.getItemAt(it).uri })
+        if (uris.isEmpty()) return
+        queueIo.execute {
+            for (uri in uris) {
+                offlineQueue.enqueueFile(this, peerId, uri)
+            }
+        }
+    }
+
+    private fun flushOfflineQueue(peerId: String, destination: Link) {
+        queueIo.execute {
+            val items = offlineQueue.drainForPeer(peerId)
+            if (items.isEmpty()) return@execute
+            Log.i(TAG, "flushing ${items.size} offline queued item(s) to ${peerId.take(8)}")
+            for (item in items) {
+                when (item.kind) {
+                    OfflineKind.CLIPBOARD -> {
+                        if (item.text.length <= MAX_TEXT) {
+                            lastText = item.text
+                            History.record(Direction.Sent, item.text)
+                            destination.sendText(item.text)
+                        }
+                    }
+                    OfflineKind.URL -> destination.sendSharedUrl(item.url, item.title, localDeviceName)
+                    OfflineKind.FILE -> {
+                        val staged = File(item.path)
+                        if (!staged.exists() || staged.length() <= 0L) continue
+                        val sha = runCatching { Files.computeSha256(staged) }.getOrDefault(ByteArray(0))
+                        val token = runCatching { transferIdBytes(item.resumeTokenHex) }.getOrDefault(ByteArray(0))
+                        destination.sendFile(
+                            what = item.name,
+                            sha256 = sha,
+                            resumeToken = token,
+                        ) {
+                            val meta = Files.Meta(item.name, item.mime.ifBlank { "application/octet-stream" }, staged.length())
+                            val stream = object : FilterInputStream(FileInputStream(staged)) {
+                                override fun close() {
+                                    try { super.close() } finally { runCatching { staged.delete() } }
+                                }
+                            }
+                            Files.Source(meta, stream)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enqueueOfflineShare(intent: Intent, peerId: String?) {
+        intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { shared ->
+            sharedWebUrl(shared)?.let { url ->
+                val title = intent.getStringExtra(Intent.EXTRA_TITLE)?.trim().orEmpty()
+                offlineQueue.enqueueUrl(peerId, url, title)
+                Log.i(TAG, "queued offline URL $url")
+                return
+            }
+            val text = shared.replace("\r\n", "\n")
+            if (text.length <= MAX_TEXT) {
+                offlineQueue.enqueueClipboard(peerId, text)
+                Log.i(TAG, "queued offline text")
+            }
+            return
+        }
+        val clip = intent.clipData ?: return
+        val uris = boundedShare((0 until minOf(clip.itemCount, MAX_SHARE_FILES)).mapNotNull { clip.getItemAt(it).uri })
+        if (uris.isEmpty()) return
+        queueIo.execute {
+            for (uri in uris) {
+                offlineQueue.enqueueFile(this, peerId, uri)
+            }
+        }
+    }
+
+    private fun flushOfflineQueue(peerId: String, destination: Link) {
+        queueIo.execute {
+            val items = offlineQueue.drainForPeer(peerId)
+            if (items.isEmpty()) return@execute
+            Log.i(TAG, "flushing ${items.size} offline queued item(s) to ${peerId.take(8)}")
+            for (item in items) {
+                when (item.kind) {
+                    OfflineKind.CLIPBOARD -> {
+                        if (item.text.length <= MAX_TEXT) {
+                            lastText = item.text
+                            History.record(Direction.Sent, item.text)
+                            destination.sendText(item.text)
+                        }
+                    }
+                    OfflineKind.URL -> destination.sendSharedUrl(item.url, item.title, localDeviceName)
+                    OfflineKind.FILE -> {
+                        val staged = File(item.path)
+                        if (!staged.exists() || staged.length() <= 0L) continue
+                        val sha = runCatching { Files.computeSha256(staged) }.getOrDefault(ByteArray(0))
+                        val token = runCatching { transferIdBytes(item.resumeTokenHex) }.getOrDefault(ByteArray(0))
+                        destination.sendFile(
+                            what = item.name,
+                            sha256 = sha,
+                            resumeToken = token,
+                        ) {
+                            val meta = Files.Meta(item.name, item.mime.ifBlank { "application/octet-stream" }, staged.length())
+                            val stream = object : FilterInputStream(FileInputStream(staged)) {
+                                override fun close() {
+                                    try { super.close() } finally { runCatching { staged.delete() } }
+                                }
+                            }
+                            Files.Source(meta, stream)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enqueueOfflineShare(intent: Intent, peerId: String?) {
+        intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { shared ->
+            sharedWebUrl(shared)?.let { url ->
+                val title = intent.getStringExtra(Intent.EXTRA_TITLE)?.trim().orEmpty()
+                offlineQueue.enqueueUrl(peerId, url, title)
+                Log.i(TAG, "queued offline URL $url")
+                return
+            }
+            val text = shared.replace("\r\n", "\n")
+            if (text.length <= MAX_TEXT) {
+                offlineQueue.enqueueClipboard(peerId, text)
+                Log.i(TAG, "queued offline text")
+            }
+            return
+        }
+        val clip = intent.clipData ?: return
+        val uris = boundedShare((0 until minOf(clip.itemCount, MAX_SHARE_FILES)).mapNotNull { clip.getItemAt(it).uri })
+        if (uris.isEmpty()) return
+        queueIo.execute {
+            for (uri in uris) {
+                offlineQueue.enqueueFile(this, peerId, uri)
+            }
+        }
+    }
+
+    private fun flushOfflineQueue(peerId: String, destination: Link) {
+        queueIo.execute {
+            val items = offlineQueue.drainForPeer(peerId)
+            if (items.isEmpty()) return@execute
+            Log.i(TAG, "flushing ${items.size} offline queued item(s) to ${peerId.take(8)}")
+            for (item in items) {
+                when (item.kind) {
+                    OfflineKind.CLIPBOARD -> {
+                        if (item.text.length <= MAX_TEXT) {
+                            lastText = item.text
+                            History.record(Direction.Sent, item.text)
+                            destination.sendText(item.text)
+                        }
+                    }
+                    OfflineKind.URL -> destination.sendSharedUrl(item.url, item.title, localDeviceName)
+                    OfflineKind.FILE -> {
+                        val staged = File(item.path)
+                        if (!staged.exists() || staged.length() <= 0L) continue
+                        val sha = runCatching { Files.computeSha256(staged) }.getOrDefault(ByteArray(0))
+                        val token = runCatching { transferIdBytes(item.resumeTokenHex) }.getOrDefault(ByteArray(0))
+                        destination.sendFile(
+                            what = item.name,
+                            sha256 = sha,
+                            resumeToken = token,
+                        ) {
+                            val meta = Files.Meta(item.name, item.mime.ifBlank { "application/octet-stream" }, staged.length())
+                            val stream = object : FilterInputStream(FileInputStream(staged)) {
+                                override fun close() {
+                                    try { super.close() } finally { runCatching { staged.delete() } }
+                                }
+                            }
+                            Files.Source(meta, stream)
+                        }
+                    }
+                }
+            }
         }
     }
 

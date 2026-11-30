@@ -17,7 +17,9 @@ mod explorer;
 mod file;
 mod image;
 mod link_intent;
+mod localsend;
 mod notification_history;
+mod offline_queue;
 mod pairing;
 mod shared_links;
 mod shutdown;
@@ -221,34 +223,41 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         if command == "send" {
+            let usage = "usage: conduit-daemon send [--to <id>] [--no-queue] <file-or-folder>...";
             let mut to = None;
-            let mut source = None;
+            let mut no_queue = false;
+            let mut sources: Vec<PathBuf> = Vec::new();
             while let Some(arg) = args.next() {
                 if arg == "--to" {
-                    let id = args
-                        .next()
-                        .context("usage: conduit-daemon send [--to <id>] <file>")?;
+                    let id = args.next().context(usage)?;
                     to = Some(id.to_string_lossy().into_owned());
-                } else if source.is_none() {
-                    source = Some(PathBuf::from(arg));
+                } else if arg == "--no-queue" {
+                    no_queue = true;
                 } else {
-                    bail!("usage: conduit-daemon send [--to <id>] <file>");
+                    sources.push(PathBuf::from(arg));
                 }
             }
-            let path = source.context("usage: conduit-daemon send [--to <id>] <file>")?;
+            if sources.is_empty() {
+                bail!("{usage}");
+            }
             let mut stdout = std::io::stdout();
-            let path = control::queue_to_progress(to.as_deref(), &path, |transferred, total| {
-                let _ = writeln!(stdout, "PROGRESS {transferred} {total}");
-            })
-            .await?;
-            // A GUI-subsystem command launched from Explorer may have no stdout handle. Output is
-            // best-effort only; publication success belongs to the resident daemon/peer handshake.
-            let _ = writeln!(
-                stdout,
-                "Sent to {}: {}",
-                to.as_deref().unwrap_or("peer"),
-                path.display()
-            );
+            for source in sources {
+                let path = control::queue_to_progress_opts(
+                    to.as_deref(),
+                    &source,
+                    no_queue,
+                    |transferred, total| {
+                        let _ = writeln!(stdout, "PROGRESS {transferred} {total}");
+                    },
+                )
+                .await?;
+                let _ = writeln!(
+                    stdout,
+                    "Sent to {}: {}",
+                    to.as_deref().unwrap_or("peer"),
+                    path.display()
+                );
+            }
             return Ok(());
         }
         if command == "share-url" {
@@ -572,14 +581,84 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         if command == "transfers" {
-            let action = args
-                .next()
-                .context("usage: conduit-daemon transfers <clear>")?;
-            let action = action.to_string_lossy();
-            if args.next().is_some() || action.as_ref() != "clear" {
-                bail!("usage: conduit-daemon transfers <clear>");
+            let usage = "usage: conduit-daemon transfers <clear|pause <id>|resume <id>>";
+            let action = args.next().context(usage)?.to_string_lossy().into_owned();
+            match action.as_str() {
+                "clear" if args.next().is_none() => control::clear_transfers().await?,
+                "pause" => {
+                    let id = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    control::pause(&id).await?;
+                }
+                "resume" => {
+                    let id = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    control::resume(&id).await?;
+                }
+                _ => bail!("{usage}"),
             }
-            control::clear_transfers().await?;
+            return Ok(());
+        }
+        if command == "queue" {
+            let usage = "usage: conduit-daemon queue <list|clear|remove <id>>";
+            let action = args.next().context(usage)?.to_string_lossy().into_owned();
+            let dir = config_dir()?;
+            match action.as_str() {
+                "list" if args.next().is_none() => {
+                    let q = offline_queue::OfflineQueue::load(&dir);
+                    for item in q.list() {
+                        println!(
+                            "{}	{}	{}	{}",
+                            item.id,
+                            item.kind_label(),
+                            item.peer_id,
+                            item.display_label()
+                        );
+                    }
+                }
+                "clear" if args.next().is_none() => {
+                    if control::clear_queue().await.is_err() {
+                        let _ = offline_queue::OfflineQueue::load(&dir).clear()?;
+                    }
+                }
+                "remove" => {
+                    let id = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    if control::remove_queue_item(&id).await.is_err() {
+                        let _ = offline_queue::OfflineQueue::load(&dir).remove(&id)?;
+                    }
+                }
+                _ => bail!("{usage}"),
+            }
+            return Ok(());
+        }
+        if command == "localsend" {
+            let usage = "usage: conduit-daemon localsend <peers|send <host:port> <file>>";
+            let action = args.next().context(usage)?.to_string_lossy().into_owned();
+            match action.as_str() {
+                "peers" if args.next().is_none() => {
+                    let path = config_dir()?.join(localsend::PEERS_FILE);
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        print!("{text}");
+                    }
+                }
+                "send" => {
+                    let target = args.next().context(usage)?.to_string_lossy().into_owned();
+                    let file_arg = args.next().context(usage)?;
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    control::localsend_send(&target, Path::new(&file_arg)).await?;
+                    println!("Sent via LocalSend to {target}");
+                }
+                _ => bail!("{usage}"),
+            }
             return Ok(());
         }
         if command == "reload" && args.next().is_none() {
@@ -725,7 +804,52 @@ async fn run() -> Result<()> {
     let metrics = Arc::new(Metrics::default());
     // One listener thread for the process, started before the socket so a clip copied
     // during the first handshake is already in the ring.
+    let offline_queue = Arc::new(offline_queue::OfflineQueue::load(&dir));
     let bridge = Arc::new(clip::Bridge::start()?);
+    bridge.set_files_enabled(user_config.clipboard_files());
+    {
+        let mut offline_clips = bridge.subscribe();
+        let oq = offline_queue.clone();
+        let transfers = desktop_status.transfers.clone();
+        let oq_dir = dir.clone();
+        tokio::spawn(async move {
+            loop {
+                match offline_clips.recv().await {
+                    Ok(clip::Clip::Text(text)) => {
+                        let selected = pairing::selected_peer(&oq_dir);
+                        let phone = pairing::peer_id(&oq_dir);
+                        if transfers
+                            .route_for(None, selected.as_deref(), phone.as_deref())
+                            .is_err()
+                        {
+                            let peer = selected.as_deref().or(phone.as_deref());
+                            let _ = oq.enqueue_clipboard_text(peer, text);
+                        }
+                    }
+                    Ok(clip::Clip::Files(paths)) => {
+                        let selected = pairing::selected_peer(&oq_dir);
+                        let phone = pairing::peer_id(&oq_dir);
+                        if transfers
+                            .route_for(None, selected.as_deref(), phone.as_deref())
+                            .is_err()
+                        {
+                            let peer = selected.as_deref().or(phone.as_deref());
+                            for p in paths {
+                                if let Ok(expanded) = file::expand_outbound_paths(&p) {
+                                    for (fp, rel) in expanded {
+                                        let _ = oq.enqueue_file(peer, fp, rel, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(clip::Clip::Image(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
     // One ephemeral action bus from the already-resident toast thread back into the currently
     // active Noise session. It has no backlog semantics: with no live session receiver, a toast
     // click is dropped rather than replayed against a future/stale Android notification.
@@ -766,8 +890,27 @@ async fn run() -> Result<()> {
     let (reload_tx, mut reload_rx) = mpsc::channel::<control::ReloadRequest>(4);
     let (pair_tx, mut pair_rx) = mpsc::channel::<control::PairRequest>(4);
     let (pair_session_tx, _) = broadcast::channel::<control::PairAction>(4);
+    let mut localsend_handle = if user_config.localsend_enabled() {
+        match file::downloads(user_config.receive_dir.as_deref()) {
+            Ok(dl) => Some(localsend::start(
+                advert::hostname(),
+                fingerprint.clone(),
+                dir.clone(),
+                dl,
+                toasts.clone(),
+            )),
+            Err(e) => {
+                warn!(error = %e, "LocalSend receive folder unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let control_transfers = desktop_status.transfers.clone();
+    let control_offline_queue = offline_queue.clone();
     let control_history = history.clone();
+    let control_fingerprint = fingerprint.clone();
     let control_dir = dir.clone();
     let control_toasts = toasts.clone();
     let control_task = tokio::spawn(async move {
@@ -780,7 +923,9 @@ async fn run() -> Result<()> {
             control_notif_control_tx,
             control_toasts,
             control_transfers,
+            control_offline_queue,
             control_history,
+            control_fingerprint,
             control_dir,
         )
         .await
@@ -908,6 +1053,28 @@ async fn run() -> Result<()> {
                         }
                         if let Some(toasts) = &toasts {
                             toasts.set_auto_copy_otp(new_config.auto_copy_otp());
+                        }
+                        bridge.set_files_enabled(new_config.clipboard_files());
+                        let want_localsend = new_config.localsend_enabled();
+                        if want_localsend != localsend_handle.is_some() {
+                            if want_localsend {
+                                match file::downloads(new_config.receive_dir.as_deref()) {
+                                    Ok(dl) => {
+                                        localsend_handle = Some(localsend::start(
+                                            advert::hostname(),
+                                            fingerprint.clone(),
+                                            dir.clone(),
+                                            dl,
+                                            toasts.clone(),
+                                        ));
+                                        info!("LocalSend v2.1 LAN interop enabled");
+                                    }
+                                    Err(e) => apply_error = Some(format!("starting LocalSend: {e:#}")),
+                                }
+                            } else {
+                                localsend_handle = None;
+                                info!("LocalSend v2.1 LAN interop disabled");
+                            }
                         }
                         if let Err(error) = new_config.publish_effective(&dir, DEFAULT_RELAYS) {
                             apply_error = Some(format!("publishing effective settings: {error:#}"));
@@ -1425,6 +1592,7 @@ async fn run() -> Result<()> {
         let notif_control_tx = notif_control_tx.clone();
         let data_dir = dir.clone();
         let history = history.clone();
+        let offline_queue = offline_queue.clone();
         let end_tx = event_tx.clone();
         let local_id = device_id.clone();
         let session_peer = remote_id.clone();
@@ -1454,6 +1622,7 @@ async fn run() -> Result<()> {
                 &end_tx,
                 &data_dir,
                 &history,
+                &offline_queue,
             )
             .await
             {
@@ -1747,6 +1916,7 @@ async fn serve(
     end_tx: &mpsc::UnboundedSender<DaemonEvent>,
     data_dir: &std::path::Path,
     history: &notification_history::History,
+    offline_queue: &Arc<offline_queue::OfflineQueue>,
 ) -> Result<()> {
     let phone = peer_kind == pairing::PeerKind::Phone;
     let idle_ping = if path.starts_with("relay") {
@@ -1801,6 +1971,7 @@ async fn serve(
     let mut sending: Option<transfer::Sending> = None;
     let mut queued = std::collections::VecDeque::<control::SendRequest>::new();
     let capable = peer_hello.transfer_protocol >= 1;
+    let resumable = peer_hello.transfer_protocol >= 2;
     let lease = desktop_status.transfers.session(&remote_id, capable)?;
     let transfers = &lease.transfers;
     let owner = &lease.owner;
@@ -1812,7 +1983,80 @@ async fn serve(
     let mut heartbeat = Heartbeat::new(idle_ping, PONG_DEADLINE);
     let (mut reader, socket_writer) = stream.into_split();
     let mut stream = transfer::Writer::start(socket_writer);
+    let mut pending_resume: Option<(control::SendRequest, tokio::time::Instant)> = None;
 
+    // Event-driven flush of offline-queued items for this peer immediately on connect.
+    for item in offline_queue.drain_for_peer(&remote_id) {
+        match item.payload {
+            offline_queue::QueuedPayload::ClipboardText { text } => {
+                let clip = pb::ClipText {
+                    timestamp_ms: now_ms(),
+                    mime: "text/plain".into(),
+                    text,
+                };
+                let payload = clip.encode_to_vec();
+                if payload.len() <= wire::MAX_PLAINTEXT - 32 {
+                    if session
+                        .send(&mut stream, pb::Kind::ClipText, &payload)
+                        .await
+                        .is_ok()
+                    {
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            offline_queue::QueuedPayload::Url { url, title } => {
+                let share = pb::UrlShare { url, title };
+                if session
+                    .send(&mut stream, pb::Kind::UrlShare, &share.encode_to_vec())
+                    .await
+                    .is_ok()
+                {
+                    metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            offline_queue::QueuedPayload::File {
+                path,
+                relative_path,
+                resume_token,
+            } => {
+                if let Ok(meta) = tokio::fs::metadata(&path).await {
+                    if meta.is_file() && meta.len() > 0 {
+                        let total = meta.len();
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let token = resume_token.unwrap_or_else(|| {
+                            file::resume_token_for(&remote_id, &path, total, mtime)
+                        });
+                        if let Ok((id, req_owner)) = transfers.enqueue(owner, &path, total) {
+                            let (progress, _) =
+                                tokio::sync::watch::channel(control::TransferProgress {
+                                    transferred: 0,
+                                    total,
+                                });
+                            queued.push_back(control::SendRequest {
+                                id,
+                                peer_id: remote_id.clone(),
+                                owner: req_owner,
+                                path,
+                                relative_path,
+                                resume_token: token,
+                                start_offset: 0,
+                                completion: None,
+                                progress,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let session_res: Result<()> = async {
     loop {
         // A request belongs to the authenticated session that accepted it, never its replacement.
         let mut index = 0;
@@ -1831,9 +2075,57 @@ async fn serve(
                 index += 1;
             }
         }
-        if sending.is_none() {
+        if pending_resume.as_ref().is_some_and(|(_, d)| tokio::time::Instant::now() >= *d) {
+            let (request, _) = pending_resume.take().unwrap();
+            sending = Some(transfer::Sending::start(request));
+        }
+        if sending.is_none() && pending_resume.is_none() {
             if let Some(request) = queued.pop_front() {
-                sending = Some(transfer::Sending::start(request));
+                let total = tokio::fs::metadata(&request.path).await.map(|m| m.len()).unwrap_or(0);
+                if resumable && !request.resume_token.is_empty() && total > 65536 && stream.control_ready() {
+                    let query = pb::FileResumeQuery {
+                        transfer_id: request.id.clone(),
+                        resume_token: request.resume_token.clone(),
+                        total_bytes: total,
+                        chunk_size: 32 * 1024,
+                    };
+                    session
+                        .send(&mut stream, pb::Kind::FileResumeQuery, &query.encode_to_vec())
+                        .await?;
+                    metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    pending_resume = Some((request, tokio::time::Instant::now() + Duration::from_secs(5)));
+                } else {
+                    sending = Some(transfer::Sending::start(request));
+                }
+            }
+        }
+        if resumable && stream.control_ready() {
+            if let Some(rx) = &mut arriving {
+                let paused = transfers.is_paused(owner, &rx.id);
+                if paused != rx.pause_sent {
+                    let msg = pb::FilePause {
+                        transfer_id: rx.id.clone(),
+                        paused,
+                    };
+                    session.send(&mut stream, pb::Kind::FilePause, &msg.encode_to_vec()).await?;
+                    metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    rx.set_paused(paused);
+                    rx.pause_sent = paused;
+                }
+            }
+            if let Some(active) = &mut sending {
+                if active.total > 0 {
+                    let paused = transfers.is_paused(owner, &active.request.id);
+                    if paused != active.pause_sent {
+                        let msg = pb::FilePause {
+                            transfer_id: active.request.id.clone(),
+                            paused,
+                        };
+                        session.send(&mut stream, pb::Kind::FilePause, &msg.encode_to_vec()).await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                        active.pause_sent = paused;
+                    }
+                }
             }
         }
         if arriving
@@ -1929,6 +2221,7 @@ async fn serve(
         // also still catches a dead peer, because a ping demands a pong.
         let deadline = heartbeat.deadline(session.quiet_for(), tokio::time::Instant::now());
         let result_deadline = sending.as_ref().and_then(|s| s.waiting);
+        let resume_deadline = pending_resume.as_ref().map(|(_, d)| *d);
         let data_ready = stream.data_ready();
         let control_ready = stream.control_ready();
         let writer_slots = stream.slots();
@@ -1973,6 +2266,41 @@ async fn serve(
                             Err(e) => warn!(error = %e, "local clipboard image refused"),
                         }
                     }
+                    Ok(clip::Clip::Files(paths)) => {
+                        let expanded = tokio::task::spawn_blocking(move || {
+                            let mut out = Vec::new();
+                            for p in paths {
+                                if let Ok(items) = file::expand_outbound_paths(&p) {
+                                    out.extend(items);
+                                }
+                            }
+                            out
+                        })
+                        .await
+                        .unwrap_or_default();
+                        for (fp, rel) in expanded {
+                            if queued.len() >= 64 { break; }
+                            if let Ok(meta) = tokio::fs::metadata(&fp).await {
+                                let total = meta.len();
+                                let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+                                let token = file::resume_token_for(&remote_id, &fp, total, mtime);
+                                if let Ok((id, req_owner)) = transfers.enqueue(owner, &fp, total) {
+                                    let (progress, _) = tokio::sync::watch::channel(control::TransferProgress { transferred: 0, total });
+                                    queued.push_back(control::SendRequest {
+                                        id,
+                                        peer_id: remote_id.clone(),
+                                        owner: req_owner,
+                                        path: fp,
+                                        relative_path: rel,
+                                        resume_token: token,
+                                        start_offset: 0,
+                                        completion: None,
+                                        progress,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     // The ring overwrote clips faster than this session drained them.
                     // Skipping is correct: only the newest clipboard state matters.
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -1998,6 +2326,8 @@ async fn serve(
                 if arriving.as_ref().is_some_and(|r| r.tx.capacity() == 0) => { continue; }
             _ = async { tokio::time::sleep_until(result_deadline.unwrap()).await; },
                 if result_deadline.is_some() => { continue; }
+            _ = async { tokio::time::sleep_until(resume_deadline.unwrap()).await; },
+                if resume_deadline.is_some() => { continue; }
             _ = async { let _ = image_jobs.reserve().await; }, if image_jobs.capacity() == 0 => { continue; }
             Some(received) = received_rx.recv(), if control_ready => {
                 if arriving.as_ref().is_none_or(|r| r.id != received.result.transfer_id) { continue; }
@@ -2010,7 +2340,7 @@ async fn serve(
                 continue;
             }
             frame = async { sending.as_mut().unwrap().frames.recv().await },
-                if sending.as_ref().is_some_and(|s| s.waiting.is_none()) && !heartbeat.awaiting_pong() && data_ready
+                if sending.as_ref().is_some_and(|s| s.waiting.is_none() && !transfers.is_paused(owner, &s.request.id)) && !heartbeat.awaiting_pong() && data_ready
                     && (file_turn || outgoing_image.is_none()) => {
                 file_turn = false;
                 let active = sending.as_mut().unwrap();
@@ -2528,6 +2858,8 @@ async fn serve(
                         error,
                         name: offer.name.chars().take(256).collect(),
                         cancelled: false,
+                        sha256: Vec::new(),
+                        resume_offset: 0,
                     };
                     session
                         .send(&mut stream, pb::Kind::FileResult, &result.encode_to_vec())
@@ -2654,6 +2986,8 @@ async fn serve(
                         cancelled: true,
                         error: "Cancelled by receiver".into(),
                         name: String::new(),
+                        sha256: Vec::new(),
+                        resume_offset: 0,
                     };
                     session
                         .send(&mut stream, pb::Kind::FileResult, &result.encode_to_vec())
@@ -2661,9 +2995,123 @@ async fn serve(
                     metrics.frames_out.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            pb::Kind::FilePause => {
+                let Ok(pause) = pb::FilePause::decode(&envelope.payload[..]) else {
+                    warn!("malformed file pause dropped");
+                    continue;
+                };
+                if !resumable { continue; }
+                transfers.set_remote_paused(owner, &pause.transfer_id, pause.paused);
+                if let Some(rx) = &mut arriving {
+                    if rx.id == pause.transfer_id {
+                        rx.set_paused(pause.paused);
+                        rx.pause_sent = pause.paused;
+                    }
+                }
+                if let Some(active) = &mut sending {
+                    if active.request.id == pause.transfer_id {
+                        active.pause_sent = pause.paused;
+                    }
+                }
+            }
+            pb::Kind::FileResumeQuery => {
+                let Ok(query) = pb::FileResumeQuery::decode(&envelope.payload[..]) else {
+                    warn!("malformed file resume query dropped");
+                    continue;
+                };
+                if !resumable { continue; }
+                let partials = data_dir.join("partials");
+                let token = query.resume_token.clone();
+                let total = query.total_bytes;
+                let cs = query.chunk_size;
+                let found = tokio::task::spawn_blocking(move || {
+                    file::query_partial(&partials, &token, total, cs)
+                })
+                .await
+                .ok()
+                .flatten();
+                let reply = match found {
+                    Some((offset, hash)) => pb::FileResumeReply {
+                        transfer_id: query.transfer_id,
+                        accepted: true,
+                        resume_offset: offset,
+                        last_chunk_sha256: hash,
+                    },
+                    None => pb::FileResumeReply {
+                        transfer_id: query.transfer_id,
+                        accepted: false,
+                        resume_offset: 0,
+                        last_chunk_sha256: Vec::new(),
+                    },
+                };
+                session.send(&mut stream, pb::Kind::FileResumeReply, &reply.encode_to_vec()).await?;
+                metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+            }
+            pb::Kind::FileResumeReply => {
+                let Ok(reply) = pb::FileResumeReply::decode(&envelope.payload[..]) else {
+                    warn!("malformed file resume reply dropped");
+                    continue;
+                };
+                if pending_resume.as_ref().is_some_and(|(req, _)| req.id == reply.transfer_id) {
+                    let (mut request, _) = pending_resume.take().unwrap();
+                    if reply.accepted && reply.resume_offset >= 32 * 1024 && reply.resume_offset % (32 * 1024) == 0 && reply.last_chunk_sha256.len() == 32 {
+                        let p = request.path.clone();
+                        let off = reply.resume_offset;
+                        let expected = reply.last_chunk_sha256.clone();
+                        let verified = tokio::task::spawn_blocking(move || {
+                            file::compute_chunk_sha256(&p, off - 32 * 1024, 32 * 1024)
+                                .is_ok_and(|h| h == expected)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if verified {
+                            info!(offset = off, path = %request.path.display(), "resuming verified partial transfer");
+                            request.start_offset = off;
+                        }
+                    }
+                    sending = Some(transfer::Sending::start(request));
+                }
+            }
             other => warn!(?other, "unhandled kind"),
         }
     }
+    }.await;
+    if session_res.is_err() {
+        if let Some(active) = sending.take() {
+            if !active.cancel_sent
+                && !active.request.resume_token.is_empty()
+                && active.sent < active.total
+            {
+                let _ = offline_queue.enqueue_file(
+                    Some(&remote_id),
+                    active.request.path,
+                    active.request.relative_path,
+                    Some(active.request.resume_token),
+                );
+            }
+        }
+        if let Some((req, _)) = pending_resume.take() {
+            if !req.resume_token.is_empty() {
+                let _ = offline_queue.enqueue_file(
+                    Some(&remote_id),
+                    req.path,
+                    req.relative_path,
+                    Some(req.resume_token),
+                );
+            }
+        }
+        while let Some(req) = queued.pop_front() {
+            if !req.resume_token.is_empty() {
+                let _ = offline_queue.enqueue_file(
+                    Some(&remote_id),
+                    req.path,
+                    req.relative_path,
+                    Some(req.resume_token),
+                );
+            }
+        }
+    }
+    session_res
 }
 
 fn notif_progress(
@@ -2915,7 +3363,7 @@ fn inbound_hello(
         version: env!("CARGO_PKG_VERSION").to_string(),
         wallpaper_hash: wallpaper::cached_hash(dir),
         pairing: state.pairing,
-        transfer_protocol: 1,
+        transfer_protocol: 2,
         device_kind: pb::DeviceKind::Desktop as i32,
         pairing_proof: state
             .pairing_code
@@ -2948,7 +3396,7 @@ async fn dial_stream(
         device_id: local_id.to_owned(),
         device_name: advert::hostname(),
         pairing: code.is_some(),
-        transfer_protocol: 1,
+        transfer_protocol: 2,
         device_kind: pb::DeviceKind::Desktop as i32,
         pairing_proof: code
             .map(|code| pairing::pairing_proof(code, local_id, remote_id))
@@ -3261,6 +3709,9 @@ mod peer_tests {
                 peer_id: owner.to_owned(),
                 owner: "session-owner".to_owned(),
                 path: PathBuf::from("notes.txt"),
+                relative_path: None,
+                resume_token: Vec::new(),
+                start_offset: 0,
                 completion: Some(completion),
                 progress,
             },

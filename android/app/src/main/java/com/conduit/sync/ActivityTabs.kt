@@ -121,6 +121,11 @@ internal fun TransfersTab(
     onClearHistory: () -> Unit = {},
     onOpenTransfer: (FileTransfer) -> Unit = {},
     onOpenFolder: () -> Unit = {},
+    onPause: (String) -> Unit = {},
+    onResume: (String) -> Unit = {},
+    offlineQueue: List<OfflineItem> = emptyList(),
+    onRemoveQueued: (String) -> Unit = {},
+    onClearQueued: () -> Unit = {},
 ) {
     val active = transfers.filter { !it.phase.terminal }
     val finished = transfers.filter { it.phase.terminal }
@@ -145,7 +150,44 @@ internal fun TransfersTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (transfers.isEmpty()) {
+        if (offlineQueue.isNotEmpty()) {
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    ExpressiveSectionTitle("Waiting to send", offlineQueue.size.toString())
+                    TextButton(onClick = onClearQueued) { Text("Clear") }
+                }
+            }
+            items(offlineQueue, key = { "queued:${it.id}" }) { item ->
+                ExpressiveCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        StatusPill(item.kind.wire.replaceFirstChar { it.uppercase() }, active = false)
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                item.displayLabel(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "Will send automatically when connected",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { onRemoveQueued(item.id) }) { Text("Remove") }
+                    }
+                }
+            }
+        }
+        if (transfers.isEmpty() && offlineQueue.isEmpty()) {
             item {
                 ExpressiveCard(Modifier.fillMaxWidth()) {
                     Column(
@@ -179,7 +221,7 @@ internal fun TransfersTab(
         if (active.isNotEmpty()) {
             item { ExpressiveSectionTitle("In progress", active.size.toString()) }
             items(active, key = { "${it.direction}:${it.id}" }) {
-                ExpressiveTransferCard(it, peerName, onCancel, onOpenTransfer, onOpenFolder)
+                ExpressiveTransferCard(it, peerName, onCancel, onOpenTransfer, onOpenFolder, onPause, onResume)
             }
         }
         if (finished.isNotEmpty()) {

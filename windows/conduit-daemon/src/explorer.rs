@@ -10,6 +10,8 @@ use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_ID
 
 const VERB_KEY: &str = r"Software\Classes\*\shell\Conduit.SendToPhone";
 const COMMAND_KEY: &str = r"Software\Classes\*\shell\Conduit.SendToPhone\command";
+const DIR_VERB_KEY: &str = r"Software\Classes\Directory\shell\Conduit.SendToPhone";
+const DIR_COMMAND_KEY: &str = r"Software\Classes\Directory\shell\Conduit.SendToPhone\command";
 const VERB_LABEL: &str = "Send with Conduit";
 
 pub fn install() -> Result<String> {
@@ -24,30 +26,33 @@ pub fn install() -> Result<String> {
     let command = command_for(&helper.to_string_lossy());
     let icon_spec = icon_spec_for(&exe);
 
-    let verb = windows_registry::CURRENT_USER
-        .create(VERB_KEY)
-        .context("creating the Conduit Explorer verb")?;
-    verb.set_string("", VERB_LABEL)?;
-    verb.set_string("Icon", &icon_spec)?;
-    // The transport currently serialises explicit file sends; do not imply multi-select support
-    // in Explorer until the shell command can report a batch result coherently.
-    verb.set_string("MultiSelectModel", "Single")?;
+    for (verb_key, cmd_key) in [(VERB_KEY, COMMAND_KEY), (DIR_VERB_KEY, DIR_COMMAND_KEY)] {
+        let verb = windows_registry::CURRENT_USER
+            .create(verb_key)
+            .context("creating the Conduit Explorer verb")?;
+        verb.set_string("", VERB_LABEL)?;
+        verb.set_string("Icon", &icon_spec)?;
+        verb.set_string("MultiSelectModel", "Player")?;
 
-    windows_registry::CURRENT_USER
-        .create(COMMAND_KEY)?
-        .set_string("", &command)?;
+        windows_registry::CURRENT_USER
+            .create(cmd_key)?
+            .set_string("", &command)?;
+    }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(command)
 }
 
 pub fn remove() -> Result<bool> {
-    if windows_registry::CURRENT_USER.open(VERB_KEY).is_err() {
-        return Ok(false);
+    let mut removed = false;
+    for key in [VERB_KEY, DIR_VERB_KEY] {
+        if windows_registry::CURRENT_USER.open(key).is_ok() {
+            windows_registry::CURRENT_USER
+                .remove_tree(key)
+                .context("removing the Conduit Explorer verb")?;
+            removed = true;
+        }
     }
-    windows_registry::CURRENT_USER
-        .remove_tree(VERB_KEY)
-        .context("removing the Conduit Explorer verb")?;
-    Ok(true)
+    Ok(removed)
 }
 
 pub fn status() -> Option<String> {
@@ -62,17 +67,22 @@ pub fn status() -> Option<String> {
 /// daemon's existing blocked tray window when Windows announces a theme change; it creates no
 /// watcher, timer or additional resident worker.
 pub fn refresh_icon() -> Result<bool> {
-    let Ok(verb) = windows_registry::CURRENT_USER.open(VERB_KEY) else {
-        return Ok(false);
-    };
     let exe = std::env::current_exe().context("finding the Conduit executable")?;
     let wanted = icon_spec_for(&exe);
-    if verb.get_string("Icon").ok().as_deref() == Some(wanted.as_str()) {
-        return Ok(false);
+    let mut changed = false;
+    for key in [VERB_KEY, DIR_VERB_KEY] {
+        let Ok(verb) = windows_registry::CURRENT_USER.open(key) else {
+            continue;
+        };
+        if verb.get_string("Icon").ok().as_deref() != Some(wanted.as_str()) {
+            verb.set_string("Icon", &wanted)?;
+            changed = true;
+        }
     }
-    verb.set_string("Icon", &wanted)?;
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
-    Ok(true)
+    if changed {
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
+    }
+    Ok(changed)
 }
 
 fn themed_icon(exe: &std::path::Path) -> std::path::PathBuf {

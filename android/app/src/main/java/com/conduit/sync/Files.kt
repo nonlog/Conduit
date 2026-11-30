@@ -12,8 +12,13 @@ import android.util.Log
 import com.conduit.sync.proto.FileChunk
 import com.conduit.sync.proto.FileOffer
 import com.google.protobuf.ByteString
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
+import java.security.MessageDigest
 
 private const val TAG = "conduit.file"
 
@@ -114,7 +119,15 @@ object Files {
     }
 
     /** Reads at most one wire chunk per scheduler turn, with a single fixed-size buffer. */
-    class Outgoing(val id: ByteString, private val input: InputStream, val meta: Meta) : AutoCloseable {
+    class Outgoing(
+        val id: ByteString,
+        private val input: InputStream,
+        val meta: Meta,
+        val sha256: ByteArray = ByteArray(0),
+        val relativePath: String = "",
+        val resumeToken: ByteArray = ByteArray(0),
+        val startOffset: Long = 0L,
+    ) : AutoCloseable {
         private val buffer = ByteArray(CHUNK)
         var sent = 0L
             private set
@@ -124,10 +137,35 @@ object Files {
         init {
             require(id.size() == 16) { "invalid transfer id" }
             require(meta.size in 1..MAX_FILE) { "file is empty, unknown-size or over 512 MB" }
+            require(startOffset >= 0L && startOffset < meta.size && startOffset % CHUNK == 0L) {
+                "invalid start offset $startOffset"
+            }
+            if (startOffset > 0L) {
+                var remaining = startOffset
+                while (remaining > 0L) {
+                    val skipped = input.skip(remaining)
+                    if (skipped > 0L) {
+                        remaining -= skipped
+                    } else {
+                        val want = minOf(buffer.size.toLong(), remaining).toInt()
+                        val n = fill(input, buffer, want)
+                        require(n == want) { "Source ended before resume offset $startOffset" }
+                        remaining -= n
+                    }
+                }
+                sent = startOffset
+                index = startOffset / CHUNK
+            }
             offer = FileOffer.newBuilder()
                 .setName(meta.name.take(200)).setMime(meta.mime.take(200))
                 .setTotalBytes(meta.size).setChunkSize(CHUNK).setChunkCount(chunkCount(meta.size))
-                .setTransferId(id).setTimestampMs(System.currentTimeMillis()).build()
+                .setTransferId(id).setTimestampMs(System.currentTimeMillis())
+                .apply {
+                    if (sha256.size == 32) setSha256(ByteString.copyFrom(sha256))
+                    if (relativePath.isNotBlank()) setRelativePath(relativePath.take(240))
+                    if (resumeToken.size in 8..32) setResumeToken(ByteString.copyFrom(resumeToken))
+                    if (startOffset > 0L) setStartOffset(startOffset)
+                }.build()
         }
 
         fun next(): FileChunk {
@@ -190,9 +228,18 @@ object Files {
         val id: ByteArray,
         val total: Long,
         private val chunks: Long,
+        private val chunkSize: Int,
         private val cursor: FileReceiveCursor,
+        private val expectedSha256: ByteArray,
+        private val resumeToken: ByteArray,
+        private val partialsDir: File?,
+        private val digest: MessageDigest,
     ) : AutoCloseable {
         private var published = false
+        var sha256Digest: ByteArray = ByteArray(0)
+            private set
+        var sha256Verified: Boolean = false
+            private set
         val transferred: Long get() = cursor.written
 
         data class Progress(
@@ -207,18 +254,69 @@ object Files {
             val bytes = chunk.data.toByteArray()
             val sink = requireNotNull(output) { "transfer already finished" }
             sink.write(bytes)
+            digest.update(bytes)
             if (!cursor.complete) return Progress(transferred, total, complete = false)
 
             sink.flush()
             sink.close()
             output = null
+            val computed = digest.digest()
+            sha256Digest = computed
+            if (expectedSha256.size == 32) {
+                check(computed.contentEquals(expectedSha256)) {
+                    "SHA-256 verification failed for $name"
+                }
+                sha256Verified = true
+            }
             val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             require(resolver.update(uri, values, null, null) == 1) {
                 "Downloads provider did not publish $name"
             }
             published = true
-            Log.i(TAG, "received $name, $transferred B as $chunks chunks")
+            clearPartial()
+            Log.i(TAG, "received $name, $transferred B as $chunks chunks (verified=$sha256Verified)")
             return Progress(transferred, total, complete = true)
+        }
+
+        /** Saves the aligned received prefix into the bounded partial cache before deleting pending MediaStore row. */
+        fun preservePartial(): Long {
+            val dir = partialsDir ?: return 0L
+            if (published || resumeToken.size !in 8..32) return 0L
+            val aligned = (transferred / chunkSize) * chunkSize
+            if (aligned <= 0L || aligned >= total) return 0L
+            return runCatching {
+                output?.flush()
+                output?.close()
+                output = null
+                dir.mkdirs()
+                prunePartials(dir, keepMax = MAX_PARTIALS - 1)
+                val stem = resumeToken.toHexString()
+                val part = File(dir, "$stem.part")
+                val meta = File(dir, "$stem.meta")
+                resolver.openInputStream(uri)?.use { src ->
+                    FileOutputStream(part).use { dst ->
+                        val buf = ByteArray(32 * 1024)
+                        var left = aligned
+                        while (left > 0L) {
+                            val n = src.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                            if (n <= 0) break
+                            dst.write(buf, 0, n)
+                            left -= n
+                        }
+                        if (left > 0L) { part.delete(); return@runCatching 0L }
+                    }
+                } ?: return@runCatching 0L
+                meta.writeText("$total\t$chunkSize\n")
+                aligned
+            }.getOrDefault(0L)
+        }
+
+        private fun clearPartial() {
+            val dir = partialsDir ?: return
+            if (resumeToken.size !in 8..32) return
+            val stem = resumeToken.toHexString()
+            runCatching { File(dir, "$stem.part").delete() }
+            runCatching { File(dir, "$stem.meta").delete() }
         }
 
         override fun close() {
@@ -231,28 +329,59 @@ object Files {
         }
 
         companion object {
-            /** Validates [offer] before creating a MediaStore row. */
-            fun begin(resolver: ContentResolver, offer: FileOffer): Incoming {
-                val cursor = FileReceiveCursor(offer)
+            private const val MAX_PARTIALS = 4
 
+            /** Validates [offer] before creating a MediaStore row. */
+            fun begin(
+                resolver: ContentResolver,
+                offer: FileOffer,
+                partialsDir: File? = null,
+            ): Incoming {
+                val cursor = FileReceiveCursor(offer)
                 val name = safeName(offer.name)
                 val mime = offer.mime.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                val subDir = sanitiseRelativeDir(offer.relativePath)
+                val relPath = if (subDir.isEmpty()) {
+                    Environment.DIRECTORY_DOWNLOADS + "/"
+                } else {
+                    Environment.DIRECTORY_DOWNLOADS + "/" + subDir
+                }
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, name)
                     put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(
-                        MediaStore.Downloads.RELATIVE_PATH,
-                        Environment.DIRECTORY_DOWNLOADS + "/",
-                    )
+                    put(MediaStore.Downloads.RELATIVE_PATH, relPath)
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val uri = requireNotNull(
                     resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values),
                 ) { "Downloads provider refused $name" }
+                val digest = MessageDigest.getInstance("SHA-256")
+                val token = offer.resumeToken.toByteArray()
                 val stream = try {
-                    requireNotNull(resolver.openOutputStream(uri, "w")) {
+                    val out = requireNotNull(resolver.openOutputStream(uri, "w")) {
                         "Downloads provider did not open $uri"
                     }
+                    if (offer.startOffset > 0L) {
+                        require(partialsDir != null && token.size in 8..32) {
+                            "Resume offset requested without partial cache"
+                        }
+                        val part = File(partialsDir, "${token.toHexString()}.part")
+                        require(part.exists() && part.length() >= offer.startOffset) {
+                            "Partial file missing for resume"
+                        }
+                        FileInputStream(part).use { src ->
+                            val buf = ByteArray(32 * 1024)
+                            var left = offer.startOffset
+                            while (left > 0L) {
+                                val n = src.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                                require(n > 0) { "Partial file ended early" }
+                                out.write(buf, 0, n)
+                                digest.update(buf, 0, n)
+                                left -= n
+                            }
+                        }
+                    }
+                    out
                 } catch (t: Throwable) {
                     runCatching { resolver.delete(uri, null, null) }
                     throw t
@@ -266,8 +395,47 @@ object Files {
                     id = offer.transferId.toByteArray(),
                     total = offer.totalBytes,
                     chunks = offer.chunkCount,
+                    chunkSize = offer.chunkSize,
                     cursor = cursor,
+                    expectedSha256 = offer.sha256.toByteArray(),
+                    resumeToken = token,
+                    partialsDir = partialsDir,
+                    digest = digest,
                 )
+            }
+
+            fun queryPartial(
+                partialsDir: File,
+                token: ByteArray,
+                totalBytes: Long,
+                chunkSize: Int,
+            ): Pair<Long, ByteArray>? {
+                if (token.size !in 8..32 || chunkSize !in 1..CHUNK) return null
+                val stem = token.toHexString()
+                val part = File(partialsDir, "$stem.part")
+                val meta = File(partialsDir, "$stem.meta")
+                if (!part.exists() || !meta.exists()) return null
+                val fields = runCatching { meta.readText().trim().split('\t') }.getOrNull() ?: return null
+                if (fields.size < 2) return null
+                val savedTotal = fields[0].toLongOrNull() ?: return null
+                val savedChunk = fields[1].toIntOrNull() ?: return null
+                if (savedTotal != totalBytes || savedChunk != chunkSize) return null
+                val aligned = (part.length() / chunkSize) * chunkSize
+                if (aligned <= 0L || aligned >= totalBytes) return null
+                val hash = runCatching { computeChunkSha256(part, aligned - chunkSize, chunkSize) }.getOrNull() ?: return null
+                return aligned to hash
+            }
+
+            private fun prunePartials(dir: File, keepMax: Int) {
+                val parts = dir.listFiles { f -> f.name.endsWith(".part") }?.sortedBy { it.lastModified() } ?: return
+                var excess = parts.size - keepMax
+                for (p in parts) {
+                    if (excess <= 0) break
+                    val stem = p.name.removeSuffix(".part")
+                    runCatching { p.delete() }
+                    runCatching { File(dir, "$stem.meta").delete() }
+                    excess--
+                }
             }
         }
     }
@@ -292,4 +460,53 @@ object Files {
         val ext = if (dot > 0) cleaned.substring(dot) else ""
         return stem.take(120) + ext.take(80)
     }
+
+    /** Sanitises a peer-supplied POSIX relative path (including filename) into a safe Downloads subfolder. */
+    internal fun sanitiseRelativeDir(raw: String): String {
+        if (raw.isBlank()) return ""
+        val parts = raw.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+        if (parts.size <= 1) return ""
+        val dirs = parts.dropLast(1).mapNotNull { seg ->
+            val cleaned = safeName(seg)
+            cleaned.takeIf { it.isNotEmpty() && it != "." && it != ".." && it != "file" || seg == "file" }?.take(80)
+        }.take(8)
+        if (dirs.isEmpty()) return ""
+        val joined = "Conduit/" + dirs.joinToString("/") + "/"
+        return if (joined.length <= 240) joined else ""
+    }
+
+    internal fun computeSha256(file: File): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest()
+    }
+
+    internal fun computeChunkSha256(file: File, offset: Long, len: Int): ByteArray {
+        val buf = ByteArray(len)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            raf.readFully(buf)
+        }
+        return MessageDigest.getInstance("SHA-256").digest(buf)
+    }
+
+    internal fun resumeTokenFor(peerId: String, name: String, size: Long): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update("conduit-resume-v2:".toByteArray())
+        md.update(peerId.toByteArray())
+        md.update(":".toByteArray())
+        md.update(name.toByteArray())
+        md.update(":".toByteArray())
+        md.update(size.toString().toByteArray())
+        return md.digest().copyOf(16)
+    }
+
+    private fun ByteArray.toHexString(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
 }

@@ -46,6 +46,8 @@ pub struct Settings {
     pub receive_dir: String,
     pub tray_icon: bool,
     pub auto_copy_otp: bool,
+    pub clipboard_files: bool,
+    pub localsend_enabled: bool,
     pub autostart: bool,
     pub explorer: bool,
 }
@@ -99,6 +101,24 @@ pub struct PeerDevice {
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
+pub struct OfflineQueueItem {
+    pub id: String,
+    pub kind: String,
+    pub peer_id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct LocalSendPeer {
+    pub fingerprint: String,
+    pub alias: String,
+    pub ip: String,
+    pub port: u16,
+    pub protocol: String,
+    pub device_model: String,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
     pub connection: Connection,
     pub pairing: Pairing,
@@ -106,6 +126,8 @@ pub struct Snapshot {
     pub notifications: Vec<Notification>,
     pub links: Vec<SharedLink>,
     pub transfers: Vec<Transfer>,
+    pub offline_queue: Vec<OfflineQueueItem>,
+    pub localsend_peers: Vec<LocalSendPeer>,
     pub peers: Vec<PeerDevice>,
     pub daemon_available: bool,
 }
@@ -122,6 +144,8 @@ pub const OBSERVED_FILES: &[&str] = &[
     "notifications.tsv",
     "shared-links.tsv",
     "transfers.tsv",
+    "offline-queue.tsv",
+    "localsend-peers.tsv",
     "link-intent.txt",
     "effective-settings.txt",
 ];
@@ -473,6 +497,7 @@ fn parse_transfer(line: &str) -> Option<Transfer> {
         || ![
             "queued",
             "transferring",
+            "paused",
             "waiting confirmation",
             "completed",
             "failed",
@@ -496,6 +521,38 @@ fn parse_transfer(line: &str) -> Option<Transfer> {
         state: cols[4].into(),
         detail: cols[6].into(),
         terminal: ["completed", "failed", "cancelled"].contains(&cols[4]),
+    })
+}
+
+fn parse_offline_queue(line: &str) -> Option<OfflineQueueItem> {
+    let cols: Vec<_> = line.split('\t').collect();
+    if cols.len() < 8 || cols[0].is_empty() || cols[0].len() > 64 {
+        return None;
+    }
+    if !["file", "url", "clipboard"].contains(&cols[1]) {
+        return None;
+    }
+    Some(OfflineQueueItem {
+        id: cols[0].into(),
+        kind: cols[1].into(),
+        peer_id: cols[2].into(),
+        label: cols[4].into(),
+    })
+}
+
+fn parse_localsend_peer(line: &str) -> Option<LocalSendPeer> {
+    let cols: Vec<_> = line.split('\t').collect();
+    if cols.len() < 7 || cols[0].is_empty() || cols[2].is_empty() {
+        return None;
+    }
+    let port = cols[3].parse::<u16>().ok()?;
+    Some(LocalSendPeer {
+        fingerprint: cols[0].into(),
+        alias: cols[1].into(),
+        ip: cols[2].into(),
+        port,
+        protocol: cols[4].into(),
+        device_model: cols[5].into(),
     })
 }
 
@@ -683,6 +740,14 @@ pub fn snapshot() -> Snapshot {
                 .get("auto_copy_otp")
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
                 .unwrap_or(true),
+            clipboard_files: config
+                .get("clipboard_files")
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+                .unwrap_or(false),
+            localsend_enabled: config
+                .get("localsend_enabled")
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+                .unwrap_or(false),
             autostart,
             explorer,
         },
@@ -721,6 +786,16 @@ pub fn snapshot() -> Snapshot {
             .lines()
             .take(32)
             .filter_map(parse_transfer)
+            .collect(),
+        offline_queue: bounded(&dir.join("offline-queue.tsv"), 1024 * 1024)
+            .lines()
+            .take(64)
+            .filter_map(parse_offline_queue)
+            .collect(),
+        localsend_peers: bounded(&dir.join("localsend-peers.tsv"), 256 * 1024)
+            .lines()
+            .take(32)
+            .filter_map(parse_localsend_peer)
             .collect(),
         peers,
         daemon_available: daemon_path().is_some(),
@@ -784,7 +859,10 @@ pub fn send_file_to_with_error(
     on_error: impl FnOnce(String) + Send + 'static,
 ) -> Result<(), String> {
     let metadata = fs::metadata(path).map_err(|e| format!("File unavailable: {e}"))?;
-    if !metadata.is_file() || metadata.len() == 0 {
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err("Select a file or folder".into());
+    }
+    if metadata.is_file() && metadata.len() == 0 {
         return Err("Select a nonempty file".into());
     }
     let path = fs::canonicalize(path).map_err(|e| format!("Resolving file: {e}"))?;
@@ -839,6 +917,28 @@ pub fn cancel_transfer(id: &str) -> Result<(), String> {
         return Err("Invalid transfer identifier".into());
     }
     daemon_command(&["cancel-transfer", id]).map(|_| ())
+}
+
+pub fn pause_transfer(id: &str) -> Result<(), String> {
+    daemon_command(&["transfers", "pause", id]).map(|_| ())
+}
+
+pub fn resume_transfer(id: &str) -> Result<(), String> {
+    daemon_command(&["transfers", "resume", id]).map(|_| ())
+}
+
+pub fn clear_offline_queue() -> Result<(), String> {
+    daemon_command(&["queue", "clear"]).map(|_| ())
+}
+
+pub fn remove_offline_item(id: &str) -> Result<(), String> {
+    daemon_command(&["queue", "remove", id]).map(|_| ())
+}
+
+pub fn send_localsend_file(target: &str, path: &Path) -> Result<(), String> {
+    let path = fs::canonicalize(path).map_err(|e| format!("Resolving file: {e}"))?;
+    let text = path.to_string_lossy().into_owned();
+    daemon_command(&["localsend", "send", target, &text]).map(|_| ())
 }
 
 pub fn dismiss_notification(key: &str) -> Result<(), String> {
@@ -975,6 +1075,8 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
         ),
         ("tray_icon", settings.tray_icon.to_string()),
         ("auto_copy_otp", settings.auto_copy_otp.to_string()),
+        ("clipboard_files", settings.clipboard_files.to_string()),
+        ("localsend_enabled", settings.localsend_enabled.to_string()),
         ("receive_dir", settings.receive_dir.trim().into()),
         (
             "notification_retention_days",

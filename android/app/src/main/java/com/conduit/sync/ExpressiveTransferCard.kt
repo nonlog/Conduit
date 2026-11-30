@@ -44,6 +44,8 @@ internal fun ExpressiveTransferCard(
     onCancel: (String) -> Unit,
     onOpen: ((FileTransfer) -> Unit)? = null,
     onOpenFolder: (() -> Unit)? = null,
+    onPause: ((String) -> Unit)? = null,
+    onResume: ((String) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalConduitMotion.current
@@ -138,7 +140,7 @@ internal fun ExpressiveTransferCard(
                                 color = colors.onSurface,
                             )
                             Text(
-                                text = formatBytes(transfer.transferred) + " of " + formatBytes(transfer.total),
+                                text = formatBytes(transfer.transferred) + " of " + formatBytes(transfer.total) + if (transfer.phase == TransferPhase.Completed && transfer.verified) " · SHA-256 verified" else "",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant,
                             )
@@ -150,19 +152,38 @@ internal fun ExpressiveTransferCard(
                                 )
                             }
                         }
-                        if (transfer.canCancel) {
-                            FilledTonalButton(
-                                onClick = { onCancel(transfer.id) },
-                                modifier = Modifier.heightIn(min = 48.dp).semantics {
-                                    contentDescription = "Cancel " + transfer.name
-                                },
-                                shape = RoundedCornerShape(18.dp),
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = colors.surfaceContainerHighest,
-                                    contentColor = colors.onSurface,
-                                ),
-                            ) {
-                                Text("Cancel")
+                        if (transfer.canCancel || transfer.canPause) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (transfer.canPause) {
+                                    val paused = transfer.phase == TransferPhase.Paused
+                                    val action = if (paused) onResume else onPause
+                                    if (action != null) {
+                                        FilledTonalButton(
+                                            onClick = { action(transfer.id) },
+                                            modifier = Modifier.heightIn(min = 48.dp).semantics {
+                                                contentDescription = (if (paused) "Resume " else "Pause ") + transfer.name
+                                            },
+                                            shape = RoundedCornerShape(18.dp),
+                                        ) {
+                                            Text(if (paused) "Resume" else "Pause")
+                                        }
+                                    }
+                                }
+                                if (transfer.canCancel) {
+                                    FilledTonalButton(
+                                        onClick = { onCancel(transfer.id) },
+                                        modifier = Modifier.heightIn(min = 48.dp).semantics {
+                                            contentDescription = "Cancel " + transfer.name
+                                        },
+                                        shape = RoundedCornerShape(18.dp),
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = colors.surfaceContainerHighest,
+                                            contentColor = colors.onSurface,
+                                        ),
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                }
                             }
                         } else if (transfer.phase == TransferPhase.Completed &&
                             transfer.direction == FileTransferDirection.ToPhone

@@ -144,6 +144,7 @@ struct Row {
     state: &'static str,
     detail: String,
     cancel: bool,
+    paused: bool,
 }
 fn terminal(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "cancelled")
@@ -193,7 +194,7 @@ fn restore_snapshot(body: &str) -> VecDeque<Row> {
             "completed" => ("completed", fields[6].chars().take(512).collect()),
             "failed" => ("failed", fields[6].chars().take(512).collect()),
             "cancelled" => ("cancelled", fields[6].chars().take(512).collect()),
-            "queued" | "transferring" | "waiting confirmation" => (
+            "queued" | "transferring" | "paused" | "waiting confirmation" => (
                 "failed",
                 "Transfer interrupted by desktop restart".to_owned(),
             ),
@@ -209,6 +210,7 @@ fn restore_snapshot(body: &str) -> VecDeque<Row> {
             state,
             detail,
             cancel: false,
+            paused: false,
         });
     }
     newest_first.reverse();
@@ -474,6 +476,7 @@ impl Transfers {
                 state: "queued",
                 detail: String::new(),
                 cancel: false,
+                paused: false,
             },
         )?;
         drop(s);
@@ -495,11 +498,12 @@ impl Transfers {
                 owner: owner.into(),
                 name: offer.name.chars().take(256).collect(),
                 direction: "inbound",
-                bytes: 0,
+                bytes: offer.start_offset.min(offer.total_bytes),
                 total: offer.total_bytes,
                 state: "transferring",
                 detail: String::new(),
                 cancel: false,
+                paused: false,
             },
         )?;
         drop(s);
@@ -542,6 +546,79 @@ impl Transfers {
             .rows
             .iter()
             .any(|r| r.owner == owner && r.id == id && r.cancel)
+    }
+    pub fn is_paused(&self, owner: &str, id: &[u8]) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|r| r.owner == owner && r.id == id && r.paused && !terminal(r.state))
+    }
+    pub fn pause(&self, id: &[u8]) -> Result<()> {
+        self.set_local_paused(id, true)
+    }
+    pub fn resume(&self, id: &[u8]) -> Result<()> {
+        self.set_local_paused(id, false)
+    }
+    fn set_local_paused(&self, id: &[u8], paused: bool) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        let owner = s
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.owner.clone())
+            .context("transfer is no longer in this session")?;
+        let capable = s
+            .live
+            .values()
+            .find(|(live, _)| live == &owner)
+            .map(|(_, capable)| *capable)
+            .context("the transfer's session has ended")?;
+        let row = s
+            .rows
+            .iter_mut()
+            .find(|r| r.owner == owner && r.id == id)
+            .context("transfer is no longer in this session")?;
+        if terminal(row.state) || row.cancel {
+            return Ok(());
+        }
+        if !capable {
+            bail!("this peer does not support pausing transfers");
+        }
+        if row.paused == paused {
+            return Ok(());
+        }
+        row.paused = paused;
+        row.state = if paused { "paused" } else { "transferring" };
+        row.detail = if paused {
+            "Paused".into()
+        } else {
+            String::new()
+        };
+        drop(s);
+        self.changed();
+        self.wake.notify_waiters();
+        Ok(())
+    }
+    pub fn set_remote_paused(&self, owner: &str, id: &[u8], paused: bool) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(row) = s
+            .rows
+            .iter_mut()
+            .find(|r| r.owner == owner && r.id == id && !terminal(r.state) && !r.cancel)
+        {
+            row.paused = paused;
+            row.state = if paused { "paused" } else { "transferring" };
+            row.detail = if paused {
+                "Paused by peer".into()
+            } else {
+                String::new()
+            };
+        }
+        drop(s);
+        self.changed();
+        self.wake.notify_waiters();
     }
     /// Serialises the queued-to-offered transition against a legacy peer's queued cancellation.
     pub fn claim(&self, owner: &str, id: &[u8], total: u64) -> bool {
@@ -640,6 +717,7 @@ pub struct Sending {
     pub waiting: Option<tokio::time::Instant>,
     pub last_progress: std::time::Instant,
     pub cancel_sent: bool,
+    pub pause_sent: bool,
     producer: tokio::task::JoinHandle<()>,
 }
 impl Sending {
@@ -647,20 +725,29 @@ impl Sending {
         let (tx, frames) = mpsc::channel(1);
         let path = request.path.clone();
         let id = request.id.clone();
+        let relative_path = request.relative_path.clone();
+        let resume_token = request.resume_token.clone();
+        let start_offset = request.start_offset;
         let producer = tokio::spawn(async move {
             let result: Result<()> = async {
-                let mut source = file::Outbound::open(&path).await?;
+                let mut source = file::Outbound::open_with_options(
+                    &path,
+                    relative_path,
+                    resume_token,
+                    start_offset,
+                )
+                .await?;
                 let offer = source.offer(&id);
                 let total = offer.total_bytes;
+                let mut bytes = offer.start_offset;
                 tx.send(Ok(Frame {
                     kind: pb::Kind::FileOffer,
                     payload: offer.encode_to_vec(),
-                    bytes: 0,
+                    bytes,
                     total,
                 }))
                 .await
                 .ok();
-                let mut bytes = 0;
                 loop {
                     let permit = tx.reserve().await.context("sender closed")?;
                     let Some(chunk) = source.next_chunk().await? else {
@@ -682,14 +769,15 @@ impl Sending {
             }
         });
         Self {
+            sent: request.start_offset,
             request,
             frames,
-            sent: 0,
             total: 0,
             waiting: None,
             producer,
             last_progress: std::time::Instant::now(),
             cancel_sent: false,
+            pause_sent: false,
         }
     }
     pub fn stop_producer(&mut self) {
@@ -718,7 +806,9 @@ pub struct Receiving {
     pub id: Vec<u8>,
     pub tx: mpsc::Sender<pb::FileChunk>,
     cancel: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     pub cancel_sent: bool,
+    pub pause_sent: bool,
     wake: Arc<Notify>,
 }
 impl Receiving {
@@ -732,34 +822,66 @@ impl Receiving {
         let (tx, mut rx) = mpsc::channel::<pb::FileChunk>(4);
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_flag = paused.clone();
         let wake = Arc::new(Notify::new());
         let worker_wake = wake.clone();
         let id = offer.transfer_id.clone();
         let worker_id = id.clone();
         tokio::spawn(async move {
+            let partials_dir = dir.join("partials");
+            let partials_for_begin = partials_dir.clone();
             let begin = tokio::task::spawn_blocking(move || {
                 let configured = crate::config::Config::load(&dir)?.receive_dir;
-                file::Incoming::begin(&offer, &file::downloads(configured.as_deref())?)
-                    .map(|file| (file, offer))
+                file::Incoming::begin_with_partials(
+                    &offer,
+                    &file::downloads(configured.as_deref())?,
+                    Some(&partials_for_begin),
+                )
+                .map(|file| (file, offer))
             })
             .await;
             let mut path = None;
             let mut bytes = 0;
             let mut name = String::new();
             let mut cancelled = false;
+            let mut sha256 = Vec::new();
+            let mut resume_offset = 0u64;
             let outcome: Result<()> = async {
                 let (mut file, offer) = begin.context("receive worker stopped")??;
                 name = file.name().into();
+                bytes = file.written();
                 let mut progress_deadline = tokio::time::Instant::now() + RECEIVE_TIMEOUT;
                 loop {
                     if flag.load(Ordering::Acquire) {
                         cancelled = true;
                         bail!("Cancelled");
                     }
+                    let is_paused = paused_flag.load(Ordering::Acquire);
                     let chunk = tokio::select! {
-                        chunk = rx.recv() => chunk.context("session disconnected")?,
-                        _ = worker_wake.notified() => continue,
-                        _ = tokio::time::sleep_until(progress_deadline) => bail!("Receive stalled for 120 seconds"),
+                        chunk = rx.recv() => match chunk {
+                            Some(c) => c,
+                            None => {
+                                if !flag.load(Ordering::Acquire) && file.written() > 0 {
+                                    if let Some(off) = file.preserve_partial(&partials_dir) {
+                                        resume_offset = off;
+                                    }
+                                }
+                                bail!("session disconnected");
+                            }
+                        },
+                        _ = worker_wake.notified() => {
+                            progress_deadline = tokio::time::Instant::now() + RECEIVE_TIMEOUT;
+                            continue;
+                        },
+                        _ = tokio::time::sleep_until(progress_deadline), if !is_paused => {
+                            if file.written() > 0 {
+                                if let Some(off) = file.preserve_partial(&partials_dir) {
+                                    resume_offset = off;
+                                }
+                            }
+                            bail!("Receive stalled for 120 seconds");
+                        },
                     };
                     let write_flag = flag.clone();
                     let step = tokio::task::spawn_blocking(move || {
@@ -773,16 +895,30 @@ impl Receiving {
                     match step.1 {
                         Ok(Some(published)) => {
                             bytes = offer.total_bytes;
+                            sha256 = file.sha256().to_vec();
                             path = Some(published);
                             return Ok(());
                         }
                         Ok(None) => {
                             bytes = file.written();
                             progress_deadline = tokio::time::Instant::now() + RECEIVE_TIMEOUT;
-                            transfers.update(&owner, &offer.transfer_id, bytes, "transferring", "");
+                            if !paused_flag.load(Ordering::Acquire) {
+                                transfers.update(
+                                    &owner,
+                                    &offer.transfer_id,
+                                    bytes,
+                                    "transferring",
+                                    "",
+                                );
+                            }
                         }
                         Err(e) => {
                             cancelled = flag_cancelled(&flag);
+                            if !cancelled && file.written() > 0 {
+                                if let Some(off) = file.preserve_partial(&partials_dir) {
+                                    resume_offset = off;
+                                }
+                            }
                             return Err(e);
                         }
                     }
@@ -816,6 +952,8 @@ impl Receiving {
                         error: detail,
                         name,
                         cancelled,
+                        sha256,
+                        resume_offset,
                     },
                     path,
                 })
@@ -825,12 +963,18 @@ impl Receiving {
             id,
             tx,
             cancel,
+            paused,
             wake,
             cancel_sent: false,
+            pause_sent: false,
         }
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
         self.wake.notify_waiters();
     }
 }
@@ -866,6 +1010,10 @@ mod tests {
             chunk_count: 1,
             transfer_id: vec![id; 16],
             timestamp_ms: 0,
+            sha256: Vec::new(),
+            relative_path: String::new(),
+            resume_token: Vec::new(),
+            start_offset: 0,
         }
     }
 
@@ -1203,6 +1351,9 @@ mod tests {
             peer_id: "peer".into(),
             owner: "session".into(),
             path: path.clone(),
+            relative_path: None,
+            resume_token: Vec::new(),
+            start_offset: 0,
             completion: Some(completion),
             progress,
         };
@@ -1215,6 +1366,8 @@ mod tests {
             error: String::new(),
             name: String::new(),
             cancelled: false,
+            sha256: Vec::new(),
+            resume_offset: 0,
         };
         assert!(
             !sender.accepts(&ack),
@@ -1242,6 +1395,26 @@ mod tests {
         assert!(result.await?.is_ok());
         drop(sender);
         std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pause_and_resume_transitions_are_targeted() -> Result<()> {
+        let registry = registry();
+        let lease = registry.session("phone", true)?;
+        let (id, owner) = registry.enqueue(&lease.owner, Path::new("big.bin"), 1024)?;
+        assert!(registry.claim(&owner, &id, 1024));
+        registry.pause(&id)?;
+        assert!(registry.is_paused(&owner, &id));
+        assert!(registry.snapshot().contains("	paused	"));
+        registry.resume(&id)?;
+        assert!(!registry.is_paused(&owner, &id));
+        assert!(registry.snapshot().contains("	transferring	"));
+        registry.set_remote_paused(&owner, &id, true);
+        assert!(registry.is_paused(&owner, &id));
+        assert!(registry.snapshot().contains("Paused by peer"));
+        registry.set_remote_paused(&owner, &id, false);
+        assert!(!registry.is_paused(&owner, &id));
         Ok(())
     }
 }

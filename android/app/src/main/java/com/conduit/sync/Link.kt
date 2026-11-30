@@ -13,7 +13,11 @@ import com.conduit.sync.proto.Envelope
 import com.conduit.sync.proto.FileCancel
 import com.conduit.sync.proto.FileChunk
 import com.conduit.sync.proto.FileOffer
+import com.conduit.sync.proto.FilePause
 import com.conduit.sync.proto.FileResult
+import com.conduit.sync.proto.FileResumeQuery
+import com.conduit.sync.proto.FileResumeReply
+import java.io.File
 import com.conduit.sync.proto.Kind
 import com.conduit.sync.proto.NotifAction
 import com.conduit.sync.proto.NotifMuteApp
@@ -136,6 +140,7 @@ class Link(
     private val openIncomingFile: (FileOffer) -> Files.Incoming? = { null },
     /** The six digits the user typed for this pairing attempt, or null outside a Pair-new window. */
     private val pairingCodeProvider: () -> String? = { null },
+    private val partialsDir: File? = null,
 ) {
     interface Events {
         fun onTransfer(transfer: FileTransfer) {}
@@ -272,11 +277,13 @@ class Link(
         @Volatile var authenticated = false
 
         @Volatile var transferProtocol = false
+        @Volatile var transferProtocolVersion = 0
         val receiveLock = Any()
         var image: Images.Assembly? = null
         var imageStarted = 0L
 
         @Volatile var incoming: Files.Incoming? = null
+        @Volatile var incomingPaused = false
         val receiveGate = TransferProgressGate()
         var incomingStarted = 0L
         var incomingUpdated = 0L
@@ -289,6 +296,10 @@ class Link(
         val owner: Connection,
         val id: String,
         val what: String,
+        val sha256: ByteArray = ByteArray(0),
+        val relativePath: String = "",
+        val resumeToken: ByteArray = ByteArray(0),
+        val startOffset: Long = 0L,
     ) {
         val receipt = TransferReceipt(id)
         var source: Files.Outgoing? = null
@@ -335,6 +346,8 @@ class Link(
                 phase,
                 upload.receipt.error,
                 !phase.terminal && phase != TransferPhase.Cancelling && (!upload.offered || upload.owner.transferProtocol),
+                canPause = !phase.terminal && phase != TransferPhase.Cancelling && phase != TransferPhase.WaitingConfirmation && upload.offered && upload.owner.transferProtocolVersion >= 2,
+                verified = phase == TransferPhase.Completed && upload.sha256.size == 32,
             ),
         )
     }
@@ -473,6 +486,10 @@ class Link(
     // The ID exists before admission; every rejection is a visible terminal row.
     fun sendFile(
         what: String,
+        sha256: ByteArray = ByteArray(0),
+        relativePath: String = "",
+        resumeToken: ByteArray = ByteArray(0),
+        startOffset: Long = 0L,
         open: () -> Files.Source?,
     ): String =
         synchronized(connectionLock) {
@@ -493,7 +510,7 @@ class Link(
                 )
                 return@synchronized id
             }
-            val upload = Upload(owner, id, what)
+            val upload = Upload(owner, id, what, sha256, relativePath, resumeToken, startOffset)
             val admitted =
                 synchronized(uploadLock) {
                     if (uploads.size >= 16) {
@@ -522,7 +539,7 @@ class Link(
             return false
         }
         if (upload.receipt.phase.terminal) return false
-        if (upload.receipt.phase == TransferPhase.WaitingConfirmation || upload.receipt.phase == TransferPhase.Cancelling) {
+        if (upload.receipt.phase == TransferPhase.WaitingConfirmation || upload.receipt.phase == TransferPhase.Cancelling || upload.receipt.phase == TransferPhase.Paused) {
             sender.pauseBulk()
             return true
         }
@@ -533,7 +550,15 @@ class Link(
                 upload.total = source.meta.size
                 upload.source =
                     try {
-                        Files.Outgoing(ByteString.copyFrom(transferIdBytes(upload.id)), source.stream, source.meta)
+                        Files.Outgoing(
+                            ByteString.copyFrom(transferIdBytes(upload.id)),
+                            source.stream,
+                            source.meta,
+                            sha256 = upload.sha256,
+                            relativePath = upload.relativePath,
+                            resumeToken = upload.resumeToken,
+                            startOffset = upload.startOffset,
+                        )
                     } catch (e: Exception) {
                         runCatching { source.stream.close() }
                         throw e
@@ -676,6 +701,42 @@ class Link(
                                 .build()
                         wire(owner, Kind.FILE_CANCEL, cancel.toByteArray())
                         endIncoming(owner, TransferPhase.Cancelled, "", result = true)
+                    }
+                }
+            }
+        }
+    }
+
+    fun pauseTransfer(id: String) = setTransferPaused(id, true)
+
+    fun resumeTransfer(id: String) = setTransferPaused(id, false)
+
+    private fun setTransferPaused(id: String, paused: Boolean) {
+        val owner = current ?: return
+        if (owner.transferProtocolVersion < 2) return
+        control(owner, priority = true, critical = false) {
+            val upload = uploads[id]?.takeIf { it.owner === owner }
+            if (upload != null && upload.offered) {
+                val changed = if (paused) upload.receipt.pause() else upload.receipt.resume()
+                if (changed) {
+                    val msg = FilePause.newBuilder()
+                        .setTransferId(ByteString.copyFrom(transferIdBytes(upload.id)))
+                        .setPaused(paused).build()
+                    wire(owner, Kind.FILE_PAUSE, msg.toByteArray())
+                    if (paused) sender.pauseBulk() else upload.work?.let(sender::resumeBulk)
+                    report(upload)
+                }
+            } else {
+                synchronized(owner.receiveLock) {
+                    val rx = owner.incoming
+                    if (rx != null && transferIdString(rx.id) == id && owner.incomingPaused != paused) {
+                        owner.incomingPaused = paused
+                        owner.incomingUpdated = SystemClock.elapsedRealtime()
+                        val msg = FilePause.newBuilder()
+                            .setTransferId(ByteString.copyFrom(rx.id))
+                            .setPaused(paused).build()
+                        wire(owner, Kind.FILE_PAUSE, msg.toByteArray())
+                        reportIncoming(owner, rx, rx.transferred, if (paused) TransferPhase.Paused else TransferPhase.Receiving)
                     }
                 }
             }
@@ -894,7 +955,7 @@ class Link(
                         .setDeviceId(localDeviceId)
                         .setDeviceName(localDeviceName.take(PEER_NAME_MAX))
                         .setPairing(events.pairingRequested())
-                        .setTransferProtocol(1)
+                        .setTransferProtocol(2)
                         .setDeviceKind(DeviceKind.DEVICE_KIND_PHONE)
                         .setIrohEndpointId(IrohBridge.endpointId)
                         .apply {
@@ -917,6 +978,7 @@ class Link(
                 synchronized(connectionLock) {
                     if (!usable(owner)) return
                     owner.transferProtocol = desktopHello.transferProtocol >= 1
+                    owner.transferProtocolVersion = desktopHello.transferProtocol
                     owner.authenticated = true
                     events.onPeer(remoteId)
                     desktopHello.deviceName
@@ -1079,6 +1141,51 @@ class Link(
                 }
             }
 
+            Kind.FILE_PAUSE -> {
+                if (owner.transferProtocolVersion < 2) return
+                val pause = FilePause.parseFrom(envelope.payload)
+                val id = transferIdString(pause.transferId.toByteArray())
+                control(owner, priority = true) {
+                    uploads[id]?.takeIf { it.owner === owner }?.let { upload ->
+                        val changed = if (pause.paused) upload.receipt.pause() else upload.receipt.resume()
+                        if (changed) {
+                            if (pause.paused) sender.pauseBulk() else upload.work?.let(sender::resumeBulk)
+                            report(upload)
+                        }
+                    }
+                }
+                synchronized(owner.receiveLock) {
+                    val rx = owner.incoming
+                    if (rx != null && rx.id.contentEquals(pause.transferId.toByteArray())) {
+                        owner.incomingPaused = pause.paused
+                        owner.incomingUpdated = SystemClock.elapsedRealtime()
+                        reportIncoming(owner, rx, rx.transferred, if (pause.paused) TransferPhase.Paused else TransferPhase.Receiving)
+                    }
+                }
+            }
+
+            Kind.FILE_RESUME_QUERY -> {
+                if (owner.transferProtocolVersion < 2) return
+                val query = FileResumeQuery.parseFrom(envelope.payload)
+                val found = partialsDir?.let { dir ->
+                    Files.Incoming.queryPartial(dir, query.resumeToken.toByteArray(), query.totalBytes, query.chunkSize)
+                }
+                val reply = FileResumeReply.newBuilder().setTransferId(query.transferId).apply {
+                    if (found != null) {
+                        setAccepted(true)
+                        setResumeOffset(found.first)
+                        setLastChunkSha256(ByteString.copyFrom(found.second))
+                    } else {
+                        setAccepted(false)
+                    }
+                }.build()
+                control(owner, priority = true) { it.send(Kind.FILE_RESUME_REPLY, reply.toByteArray()) }
+            }
+
+            Kind.FILE_RESUME_REPLY -> {
+                Log.d(TAG, "received file resume reply")
+            }
+
             else -> {
                 Log.d(TAG, "unhandled kind ${envelope.kind}")
             }
@@ -1147,6 +1254,8 @@ class Link(
                 phase,
                 error.take(300),
                 !phase.terminal && owner.transferProtocol,
+                canPause = !phase.terminal && owner.transferProtocolVersion >= 2,
+                verified = phase == TransferPhase.Completed && rx.sha256Verified,
                 contentUri = if (phase == TransferPhase.Completed) rx.uri.toString() else null,
                 mimeType = rx.mimeType,
             ),
@@ -1163,11 +1272,13 @@ class Link(
         owner.receiveTimeout?.let(deadlines::removeCallbacks)
         owner.receiveTimeout = null
         owner.incoming = null
+        owner.incomingPaused = false
+        val resumeOffset = if (phase == TransferPhase.Failed) rx.preservePartial() else 0L
         rx.close()
         owner.receivedIds.addLast(transferIdString(rx.id))
         while (owner.receivedIds.size > 32) owner.receivedIds.removeFirst()
         reportIncoming(owner, rx, if (phase == TransferPhase.Completed) rx.total else rx.transferred, phase, error)
-        if (result) queueFileResult(owner, rx.id, rx.name, phase == TransferPhase.Completed, error, phase == TransferPhase.Cancelled)
+        if (result) queueFileResult(owner, rx.id, rx.name, phase == TransferPhase.Completed, error, phase == TransferPhase.Cancelled, sha256 = if (phase == TransferPhase.Completed) rx.sha256Digest else ByteArray(0), resumeOffset = resumeOffset)
         if (current === owner && !hasActiveFileTransfers) events.onTransfersIdle()
     }
 
@@ -1179,6 +1290,10 @@ class Link(
                     control(owner, priority = true) {
                         synchronized(owner.receiveLock) {
                             if (owner.incoming === expected) {
+                                if (owner.incomingPaused) {
+                                    deadlines.postDelayed(this, TRANSFER_TIMEOUT_MS)
+                                    return@synchronized
+                                }
                                 val remaining = TRANSFER_TIMEOUT_MS - (SystemClock.elapsedRealtime() - owner.incomingUpdated)
                                 if (remaining > 0) {
                                     deadlines.postDelayed(this, remaining)
@@ -1201,6 +1316,8 @@ class Link(
         success: Boolean,
         error: String,
         cancelled: Boolean = false,
+        sha256: ByteArray = ByteArray(0),
+        resumeOffset: Long = 0L,
     ) {
         if (id.size !in 1..64) return
         val result =
@@ -1211,7 +1328,10 @@ class Link(
                 .setName(name.take(200))
                 .setError(error.take(300))
                 .setCancelled(cancelled)
-                .build()
+                .apply {
+                    if (sha256.size == 32) setSha256(ByteString.copyFrom(sha256))
+                    if (resumeOffset > 0L) setResumeOffset(resumeOffset)
+                }.build()
         owner.pendingResults.incrementAndGet()
         control(owner, priority = true, after = {
             owner.pendingResults.decrementAndGet()

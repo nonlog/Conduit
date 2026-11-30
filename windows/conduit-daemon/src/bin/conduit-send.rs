@@ -20,18 +20,16 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let file = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .ok_or_else(|| "Explorer did not provide a file to send.".to_string())?;
-    if std::env::args_os().nth(2).is_some() {
-        return Err("Conduit currently sends one selected file at a time.".into());
-    }
+    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let first = files
+        .first()
+        .cloned()
+        .ok_or_else(|| "Explorer did not provide a file or folder to send.".to_string())?;
     let daemon = std::env::current_exe()
         .map_err(|e| format!("Could not locate Conduit: {e}"))?
         .with_file_name("conduit-daemon.exe");
     let mut progress = |_: u64, _: u64| {};
-    let mut error = invoke_send(&daemon, &file, &mut progress).err();
+    let mut error = invoke_send_many(&daemon, &files, &mut progress).err();
 
     // Explorer can invoke this helper before the sign-in daemon has finished creating its
     // control pipe. Only that pre-request failure is safe to retry: once the resident daemon has
@@ -45,7 +43,7 @@ fn run() -> Result<(), String> {
             .spawn();
         for _ in 0..4 {
             thread::sleep(Duration::from_millis(250));
-            match invoke_send(&daemon, &file, &mut progress) {
+            match invoke_send_many(&daemon, &files, &mut progress) {
                 Ok(()) => {
                     error = None;
                     break;
@@ -63,18 +61,21 @@ fn run() -> Result<(), String> {
 
     match error {
         None => Ok(()),
-        Some(reason) => Err(send_error(&file, &reason)),
+        Some(reason) => Err(send_error(&first, &reason)),
     }
 }
 
-fn invoke_send(
+fn invoke_send_many(
     daemon: &Path,
-    file: &Path,
+    files: &[PathBuf],
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    let mut child = Command::new(daemon)
-        .arg("send")
-        .arg(file)
+    let mut cmd = Command::new(daemon);
+    cmd.arg("send");
+    for path in files {
+        cmd.arg(path);
+    }
+    let mut child = cmd
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

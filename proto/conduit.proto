@@ -35,6 +35,9 @@ enum Kind {
   FILE_CHUNK         = 31;
   FILE_RESULT        = 32;
   FILE_CANCEL        = 33;  // targeted, session-scoped cancellation; see transfer_protocol
+  FILE_PAUSE         = 34;  // sender <-> receiver pause/resume notification; transfer_protocol >= 2
+  FILE_RESUME_QUERY  = 35;  // sender asks receiver for verified partial offset; transfer_protocol >= 2
+  FILE_RESUME_REPLY  = 36;  // receiver reports verified partial offset + boundary hash; transfer_protocol >= 2
   SHARED_URL         = 40;
   WALLPAPER_PREVIEW  = 41;
 }
@@ -66,7 +69,7 @@ message PairRequest {
   string     version           = 4;
   bytes      wallpaper_hash    = 5;  // SHA-256 of the cached desktop preview; empty means missing
   bool       pairing           = 6;  // true only during a user-opened two-minute LAN pairing window
-  uint32     transfer_protocol = 7;  // 1: FileResult in both directions and targeted FileCancel; 0: legacy
+  uint32     transfer_protocol = 7;  // 2: SHA-256, relative_path, pause, offset resume; 1: FileResult/FileCancel; 0: legacy
   DeviceKind device_kind       = 8;  // endpoint form factor; never trusted to escalate Phone privileges
   bytes      pairing_proof     = 9;  // SHA-256("conduit-pair-proof-v1:" + code + ":" + initiator_id + ":" + responder_id)
   string     lan_hint          = 10; // desktop only: "ip:port" of its listener on the interface used for this session; the phone dials it once instead of relying on multicast discovery
@@ -142,13 +145,17 @@ message ClipImageChunk {
 // from being inherited by the next one.
 
 message FileOffer {
-  string name         = 1;  // basename; the receiver sanitises it regardless
-  string mime         = 2;
-  uint64 total_bytes  = 3;
-  uint32 chunk_size   = 4;  // 32 KiB, same ceiling as an image chunk
-  uint64 chunk_count  = 5;  // ceil(total_bytes / chunk_size)
-  bytes  transfer_id  = 6;  // chunks reference it, so a stale chunk cannot join a new file
-  uint64 timestamp_ms = 7;
+  string name          = 1;  // basename; the receiver sanitises it regardless
+  string mime          = 2;
+  uint64 total_bytes   = 3;
+  uint32 chunk_size    = 4;  // 32 KiB, same ceiling as an image chunk
+  uint64 chunk_count   = 5;  // ceil(total_bytes / chunk_size)
+  bytes  transfer_id   = 6;  // chunks reference it, so a stale chunk cannot join a new file
+  uint64 timestamp_ms  = 7;
+  bytes  sha256        = 8;  // optional 32-byte SHA-256 of complete file for end-to-end verification
+  string relative_path = 9;  // optional POSIX relative path (e.g. "folder/sub/a.txt") for folder transfers
+  bytes  resume_token  = 10; // optional 16-byte stable token for reconnect partial resume
+  uint64 start_offset  = 11; // byte offset (multiple of chunk_size) where chunks begin on resume
 }
 
 message FileChunk {
@@ -162,11 +169,13 @@ message FileChunk {
 // distinguish "the sender wrote the last TCP frame" from "the receiver actually published the
 // file", which matters to the desktop CLI and future Explorer integration.
 message FileResult {
-  bytes  transfer_id = 1;
-  bool   success     = 2;
-  string error       = 3;
-  string name        = 4;
-  bool   cancelled   = 5;  // distinct from a receiver or transport failure
+  bytes  transfer_id   = 1;
+  bool   success       = 2;
+  string error         = 3;
+  string name          = 4;
+  bool   cancelled     = 5;  // distinct from a receiver or transport failure
+  bytes  sha256        = 6;  // optional 32-byte SHA-256 verified by receiver on publication
+  uint64 resume_offset = 7;  // optional contiguous verified offset retained by receiver on disconnect
 }
 
 // Either direction may cancel exactly one session-scoped file by its unpredictable id.
@@ -175,6 +184,27 @@ message FileResult {
 message FileCancel {
   bytes transfer_id = 1;
   string reason = 2;
+}
+
+// Pause or resume an active file transfer without closing the Noise session.
+message FilePause {
+  bytes transfer_id = 1;
+  bool  paused      = 2;
+}
+
+// Sender asks receiver whether it holds a verified partial for a resumable transfer.
+message FileResumeQuery {
+  bytes  resume_token = 1;
+  uint64 total_bytes  = 2;
+  uint32 chunk_size   = 3;
+}
+
+// Receiver answers FileResumeQuery with the verified chunk-aligned byte offset and the
+// SHA-256 digest of the final stored chunk so the sender can verify the exact boundary.
+message FileResumeReply {
+  bytes  resume_token      = 1;
+  uint64 offset            = 2;
+  bytes  last_chunk_sha256 = 3;
 }
 
 // --- shared web pages ---

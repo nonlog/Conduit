@@ -7,11 +7,13 @@
 //! is a trust boundary rather than a tidying pass.
 
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::{info, warn};
 
 use crate::wire::pb;
@@ -24,6 +26,149 @@ const CHUNK: u32 = 32 * 1024;
 /// "send this to my PC" and it bounds what a peer can make this machine write; raise it
 /// when someone actually wants to move a disk image over a phone.
 const MAX_FILE: u64 = 512 * 1024 * 1024;
+const MAX_FOLDER_FILES: usize = 256;
+const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_PARTIALS: usize = 4;
+
+/// Expands a file or directory into bounded `(canonical_path, optional_posix_relative_path)` pairs.
+/// Symlinks/reparse points are skipped so directory cycles cannot escape or loop.
+pub fn expand_outbound_paths(path: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
+    let canonical =
+        std::fs::canonicalize(path).with_context(|| format!("opening {}", path.display()))?;
+    let meta = std::fs::metadata(&canonical)
+        .with_context(|| format!("reading {}", canonical.display()))?;
+    if meta.is_file() {
+        if !(1..=MAX_FILE).contains(&meta.len()) {
+            bail!("file of {} B is outside 1..{MAX_FILE}", meta.len());
+        }
+        return Ok(vec![(canonical, None)]);
+    }
+    if !meta.is_dir() {
+        bail!(
+            "{} is neither a regular file nor a folder",
+            canonical.display()
+        );
+    }
+    let root_name = canonical
+        .file_name()
+        .map(|n| sanitise(&n.to_string_lossy()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "folder".into());
+    let mut out = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut queue = VecDeque::new();
+    queue.push_back((canonical.clone(), root_name));
+    while let Some((dir, rel_prefix)) = queue.pop_front() {
+        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&dir)
+            .with_context(|| format!("reading folder {}", dir.display()))?
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let entry_path = entry.path();
+            let Ok(sym) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if sym.file_type().is_symlink() {
+                continue;
+            }
+            let seg = sanitise(&entry.file_name().to_string_lossy());
+            if seg.is_empty() {
+                continue;
+            }
+            let rel = format!("{rel_prefix}/{seg}");
+            if sym.is_dir() {
+                queue.push_back((entry_path, rel));
+            } else if sym.is_file() {
+                let len = sym.len();
+                if len == 0 {
+                    continue;
+                }
+                if len > MAX_FILE {
+                    bail!(
+                        "file {} ({len} B) exceeds {MAX_FILE} B limit",
+                        entry_path.display()
+                    );
+                }
+                if out.len() >= MAX_FOLDER_FILES {
+                    bail!("folder exceeds {MAX_FOLDER_FILES} file limit");
+                }
+                total_bytes = total_bytes.saturating_add(len);
+                if total_bytes > MAX_FOLDER_BYTES {
+                    bail!("folder exceeds 2 GiB total limit");
+                }
+                out.push((entry_path, Some(rel)));
+            }
+        }
+    }
+    if out.is_empty() {
+        bail!("folder {} contains no non-empty files", canonical.display());
+    }
+    Ok(out)
+}
+
+pub fn compute_sha256(path: &Path) -> Result<Vec<u8>> {
+    let mut f = File::open(path).with_context(|| format!("hashing {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_vec())
+}
+
+pub fn compute_chunk_sha256(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut f = File::open(path).with_context(|| format!("reading chunk of {}", path.display()))?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf)?;
+    Ok(Sha256::digest(&buf).to_vec())
+}
+
+pub fn resume_token_for(peer_id: &str, path: &Path, total: u64, mtime_ms: u64) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"conduit-resume-v2:");
+    hasher.update(peer_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update(b":");
+    hasher.update(total.to_le_bytes());
+    hasher.update(mtime_ms.to_le_bytes());
+    hasher.finalize()[..16].to_vec()
+}
+
+pub fn query_partial(
+    partials_dir: &Path,
+    token: &[u8],
+    total_bytes: u64,
+    chunk_size: u32,
+) -> Option<(u64, Vec<u8>)> {
+    if token.len() < 8 || token.len() > 32 || chunk_size == 0 || chunk_size > CHUNK {
+        return None;
+    }
+    let stem = hex(token);
+    let part = partials_dir.join(format!("{stem}.part"));
+    let meta_path = partials_dir.join(format!("{stem}.meta"));
+    let meta = std::fs::read_to_string(&meta_path).ok()?;
+    let mut parts = meta.trim().split('\t');
+    let saved_total: u64 = parts.next()?.parse().ok()?;
+    let saved_chunk: u32 = parts.next()?.parse().ok()?;
+    if saved_total != total_bytes || saved_chunk != chunk_size {
+        return None;
+    }
+    let len = std::fs::metadata(&part).ok()?.len();
+    let cs = chunk_size as u64;
+    let aligned = (len / cs) * cs;
+    if aligned == 0 || aligned >= total_bytes {
+        return None;
+    }
+    let boundary_hash = compute_chunk_sha256(&part, aligned - cs, chunk_size as usize).ok()?;
+    Some((aligned, boundary_hash))
+}
 
 /// Checks a local file before it can enter the daemon's bounded outbound queue.
 ///
@@ -58,9 +203,23 @@ pub struct Outbound {
 
 impl Outbound {
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with_options(path, None, Vec::new(), 0).await
+    }
+
+    pub async fn open_with_options(
+        path: &Path,
+        relative_path: Option<String>,
+        resume_token: Vec<u8>,
+        start_offset: u64,
+    ) -> Result<Self> {
         let path = path.to_path_buf();
-        let path = tokio::task::spawn_blocking(move || validate_outbound(&path)).await??;
-        let file = tokio::fs::File::open(&path)
+        let (path, sha256) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, Vec<u8>)> {
+            let canonical = validate_outbound(&path)?;
+            let digest = compute_sha256(&canonical)?;
+            Ok((canonical, digest))
+        })
+        .await??;
+        let mut file = tokio::fs::File::open(&path)
             .await
             .with_context(|| format!("opening {}", path.display()))?;
         let metadata = file.metadata().await?;
@@ -76,7 +235,14 @@ impl Outbound {
         if !(1..=MAX_FILE).contains(&total) {
             bail!("file of {total} B is outside 1..{MAX_FILE}");
         }
-        let chunks = total.div_ceil(CHUNK as u64);
+        let cs = CHUNK as u64;
+        let clamped_offset = if start_offset > 0 && start_offset < total && start_offset % cs == 0 {
+            file.seek(SeekFrom::Start(start_offset)).await?;
+            start_offset
+        } else {
+            0
+        };
+        let chunks = total.div_ceil(cs);
         let timestamp_ms = now_ms();
         let transfer_id = crate::transfer::new_id()?;
         let offer = pb::FileOffer {
@@ -87,13 +253,17 @@ impl Outbound {
             chunk_count: chunks,
             transfer_id,
             timestamp_ms,
+            sha256,
+            relative_path: relative_path.unwrap_or_default(),
+            resume_token,
+            start_offset: clamped_offset,
         };
         Ok(Self {
             path,
             file,
             offer,
-            sent: 0,
-            index: 0,
+            sent: clamped_offset,
+            index: clamped_offset / cs,
         })
     }
 
@@ -199,6 +369,55 @@ pub fn downloads(configured: Option<&str>) -> Result<PathBuf> {
 ///  - device names are prefixed rather than dropped
 ///  - the stem is capped so the whole component stays inside the 255-unit filesystem limit
 ///    with room for a ` (2)` suffix
+/// Public single-component filename sanitiser (also used by LocalSend interop).
+pub fn sanitise_name(name: &str) -> String {
+    sanitise(name)
+}
+
+/// Sanitises an optional POSIX relative path (`folder/sub/file.txt`) into a safe
+/// relative subdirectory path (excluding the final filename) capped at 16 segments.
+pub fn sanitise_relative_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for seg in segments[..segments.len() - 1].iter().take(16) {
+        let clean = sanitise(seg);
+        if !clean.is_empty() && clean != "." && clean != ".." {
+            rel.push(clean);
+        }
+    }
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+pub fn unique_destination(dir: &Path, name: &str) -> Result<PathBuf> {
+    let safe = sanitise(name);
+    let (stem, ext) = match safe.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (safe.as_str(), String::new()),
+    };
+    for n in 1..=999 {
+        let candidate = if n == 1 {
+            safe.clone()
+        } else {
+            format!("{stem} ({n}){ext}")
+        };
+        let path = dir.join(candidate);
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Ok(path);
+        }
+    }
+    bail!("no free name for received file")
+}
+
 fn sanitise(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base
@@ -278,11 +497,23 @@ pub struct Incoming {
     total: u64,
     chunks: u64,
     chunk_size: u64,
+    hasher: Sha256,
+    expected_sha256: Option<Vec<u8>>,
+    final_sha256: Vec<u8>,
+    resume_token: Vec<u8>,
 }
 
 impl Incoming {
     /// Validates the offer and opens the scratch file, or fails without creating anything.
     pub fn begin(offer: &pb::FileOffer, dir: &Path) -> Result<Self> {
+        Self::begin_with_partials(offer, dir, None)
+    }
+
+    pub fn begin_with_partials(
+        offer: &pb::FileOffer,
+        dir: &Path,
+        partials_dir: Option<&Path>,
+    ) -> Result<Self> {
         if !(1..=MAX_FILE).contains(&offer.total_bytes) {
             bail!("file of {} B is outside 1..{MAX_FILE}", offer.total_bytes);
         }
@@ -301,30 +532,118 @@ impl Incoming {
         if offer.transfer_id.is_empty() || offer.transfer_id.len() > 64 {
             bail!("offer transfer id must contain 1..64 bytes");
         }
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        if !offer.sha256.is_empty() && offer.sha256.len() != 32 {
+            bail!("offer sha256 must be 32 bytes");
+        }
+        let target_dir = match sanitise_relative_path(&offer.relative_path) {
+            Some(rel) => dir.join(rel),
+            None => dir.to_path_buf(),
+        };
+        std::fs::create_dir_all(&target_dir)
+            .with_context(|| format!("creating {}", target_dir.display()))?;
 
         let name = sanitise(&offer.name);
-        // A private random name plus exclusive creation cannot truncate a stale partial/symlink.
-        let scratch = dir.join(format!("conduit-{}.part", hex(&crate::transfer::new_id()?)));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&scratch)
-            .with_context(|| format!("creating {}", scratch.display()))?;
+        let scratch = target_dir.join(format!("conduit-{}.part", hex(&crate::transfer::new_id()?)));
+        let cs = offer.chunk_size as u64;
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        let mut next = 0u64;
+
+        let file = if offer.start_offset > 0 {
+            if offer.start_offset >= offer.total_bytes || offer.start_offset % cs != 0 {
+                bail!("invalid resume start_offset {}", offer.start_offset);
+            }
+            let pdir = partials_dir.context("resume requested without partials cache")?;
+            if offer.resume_token.len() < 8 || offer.resume_token.len() > 32 {
+                bail!("resume requested with invalid resume_token");
+            }
+            let stem = hex(&offer.resume_token);
+            let part = pdir.join(format!("{stem}.part"));
+            let meta_path = pdir.join(format!("{stem}.meta"));
+            let mut src = File::open(&part).context("partial file for resume is missing")?;
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&scratch)?;
+            let mut buf = [0u8; 64 * 1024];
+            let mut remaining = offer.start_offset;
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                src.read_exact(&mut buf[..want])?;
+                dst.write_all(&buf[..want])?;
+                hasher.update(&buf[..want]);
+                remaining -= want as u64;
+            }
+            drop(src);
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&meta_path);
+            written = offer.start_offset;
+            next = offer.start_offset / cs;
+            dst
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&scratch)
+                .with_context(|| format!("creating {}", scratch.display()))?
+        };
 
         Ok(Self {
-            dir: dir.to_path_buf(),
+            dir: target_dir,
             scratch,
             file: Some(file),
             published: false,
             name,
             id: offer.transfer_id.clone(),
-            next: 0,
-            written: 0,
+            next,
+            written,
             total: offer.total_bytes,
             chunks: offer.chunk_count,
-            chunk_size: offer.chunk_size as u64,
+            chunk_size: cs,
+            hasher,
+            expected_sha256: (!offer.sha256.is_empty()).then(|| offer.sha256.clone()),
+            final_sha256: Vec::new(),
+            resume_token: offer.resume_token.clone(),
         })
+    }
+
+    pub fn sha256(&self) -> &[u8] {
+        &self.final_sha256
+    }
+
+    /// Preserves a chunk-aligned partial file for reconnect resume (never called on explicit cancel).
+    pub fn preserve_partial(&mut self, partials_dir: &Path) -> Option<u64> {
+        if self.published || self.resume_token.len() < 8 || self.resume_token.len() > 32 {
+            return None;
+        }
+        let aligned = (self.written / self.chunk_size) * self.chunk_size;
+        if aligned == 0 || aligned >= self.total {
+            return None;
+        }
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+            let _ = f.set_len(aligned);
+            drop(f);
+        }
+        if std::fs::create_dir_all(partials_dir).is_err() {
+            return None;
+        }
+        prune_partials(partials_dir, MAX_PARTIALS.saturating_sub(1));
+        let stem = hex(&self.resume_token);
+        let part = partials_dir.join(format!("{stem}.part"));
+        let meta = partials_dir.join(format!("{stem}.meta"));
+        let _ = std::fs::remove_file(&part);
+        let moved = std::fs::rename(&self.scratch, &part).is_ok() || {
+            let ok = std::fs::copy(&self.scratch, &part).is_ok();
+            let _ = std::fs::remove_file(&self.scratch);
+            ok
+        };
+        if !moved {
+            return None;
+        }
+        let _ = std::fs::write(&meta, format!("{}\t{}\n", self.total, self.chunk_size));
+        self.published = true; // Drop must not delete the preserved partial
+        Some(aligned)
     }
 
     /// The sanitised name this transfer will land under, for logging before it finishes.
@@ -375,6 +694,7 @@ impl Incoming {
         let file = self.file.as_mut().context("transfer already finished")?;
         file.write_all(&chunk.data)
             .with_context(|| format!("writing {}", self.scratch.display()))?;
+        self.hasher.update(&chunk.data);
         self.next += 1;
         self.written += len;
 
@@ -394,6 +714,14 @@ impl Incoming {
         file.flush().context("flushing the received file")?;
         file.sync_all().context("syncing the received file")?;
         drop(file);
+
+        let digest = self.hasher.clone().finalize().to_vec();
+        if let Some(expected) = &self.expected_sha256 {
+            if expected.as_slice() != digest.as_slice() {
+                bail!("SHA-256 verification failed");
+            }
+        }
+        self.final_sha256 = digest;
 
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             bail!("Cancelled");
@@ -482,6 +810,31 @@ fn move_new(source: &Path, destination: &Path) -> std::io::Result<()> {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+fn prune_partials(partials_dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(partials_dir) else {
+        return;
+    };
+    let mut parts: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("part"))
+        .map(|p| {
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    if parts.len() <= keep {
+        return;
+    }
+    parts.sort_by_key(|(m, _)| *m);
+    for (_, p) in parts.into_iter().take(parts.len().saturating_sub(keep)) {
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("meta"));
     }
 }
 
@@ -588,6 +941,10 @@ mod tests {
             chunk_count: total.div_ceil(4),
             transfer_id: vec![7, 7, 7, 7],
             timestamp_ms: 0,
+            sha256: Vec::new(),
+            relative_path: String::new(),
+            resume_token: Vec::new(),
+            start_offset: 0,
         }
     }
 
@@ -886,6 +1243,94 @@ mod tests {
         assert_eq!(last.data, vec![42; 3]);
         assert_eq!(last.transfer_id, vec![8; 16]);
         assert!(outbound.next_chunk().await?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sha256_verification_passes_and_rejects_corruption() -> Result<()> {
+        let dir = scratch("sha256");
+        let payload = b"hello-conduit";
+        let digest = Sha256::digest(payload).to_vec();
+        let mut good = offer("good.txt", payload.len() as u64);
+        good.chunk_size = 16;
+        good.chunk_count = 1;
+        good.sha256 = digest.clone();
+        let mut rx = Incoming::begin(&good, &dir)?;
+        let path = rx
+            .push(&pb::FileChunk {
+                index: 0,
+                data: payload.to_vec(),
+                transfer_id: good.transfer_id.clone(),
+            })?
+            .unwrap();
+        assert_eq!(std::fs::read(&path)?, payload);
+        assert_eq!(rx.sha256(), digest.as_slice());
+
+        let mut bad = good.clone();
+        bad.name = "bad.txt".into();
+        bad.sha256[0] ^= 0xff;
+        let mut rx_bad = Incoming::begin(&bad, &dir)?;
+        let err = rx_bad
+            .push(&pb::FileChunk {
+                index: 0,
+                data: payload.to_vec(),
+                transfer_id: bad.transfer_id.clone(),
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"));
+        assert!(!dir.join("bad.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn relative_folder_path_sanitises_traversal_and_reserved_names() -> Result<()> {
+        let rel = sanitise_relative_path("../../proj/con/sub/report.pdf").unwrap();
+        assert_eq!(rel, PathBuf::from("proj").join("_con").join("sub"));
+        assert!(sanitise_relative_path("flat.txt").is_none());
+        let dir = scratch("folder-expand");
+        std::fs::create_dir_all(dir.join("root/sub"))?;
+        std::fs::write(dir.join("root/a.txt"), b"a")?;
+        std::fs::write(dir.join("root/sub/b.txt"), b"bb")?;
+        let expanded = expand_outbound_paths(&dir.join("root"))?;
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].1.as_deref(), Some("root/a.txt"));
+        assert_eq!(expanded[1].1.as_deref(), Some("root/sub/b.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_resume_continues_from_verified_chunk_boundary() -> Result<()> {
+        let dir = scratch("resume");
+        let partials = dir.join("partials");
+        let payload = b"12345678";
+        let token = vec![9u8; 16];
+        let mut first = offer("resume.bin", 8);
+        first.sha256 = Sha256::digest(payload).to_vec();
+        first.resume_token = token.clone();
+        let mut rx1 = Incoming::begin_with_partials(&first, &dir, Some(&partials))?;
+        assert!(rx1
+            .push(&pb::FileChunk {
+                index: 0,
+                data: b"1234".to_vec(),
+                transfer_id: first.transfer_id.clone()
+            })?
+            .is_none());
+        assert_eq!(rx1.preserve_partial(&partials), Some(4));
+        let (offset, last_hash) = query_partial(&partials, &token, 8, 4).unwrap();
+        assert_eq!(offset, 4);
+        assert_eq!(last_hash, Sha256::digest(b"1234").to_vec());
+
+        let mut second = first.clone();
+        second.start_offset = 4;
+        let mut rx2 = Incoming::begin_with_partials(&second, &dir, Some(&partials))?;
+        let path = rx2
+            .push(&pb::FileChunk {
+                index: 1,
+                data: b"5678".to_vec(),
+                transfer_id: second.transfer_id.clone(),
+            })?
+            .unwrap();
+        assert_eq!(std::fs::read(path)?, payload);
         Ok(())
     }
 }

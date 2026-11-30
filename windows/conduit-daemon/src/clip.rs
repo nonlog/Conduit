@@ -9,6 +9,8 @@
 use anyhow::{anyhow, Result};
 use clipboard_win::monitor::{Monitor, Shutdown};
 use clipboard_win::{formats, Getter as _, Setter as _};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tokio::sync::broadcast;
@@ -42,6 +44,8 @@ pub enum Clip {
     /// Always PNG. The wire format is PNG in both directions, so a `CF_DIB` is
     /// transcoded on the way out and back on the way in, never sent raw.
     Image(Arc<Vec<u8>>),
+    /// Windows Explorer `Ctrl+C` file list (`CF_HDROP`), opt-in via `clipboard_files=true`.
+    Files(Vec<PathBuf>),
 }
 
 /// Windows puts CRLF on the clipboard; the wire and Android both use LF.
@@ -65,12 +69,14 @@ enum Seen {
     Nothing,
     Text(String),
     Image(usize),
+    Files(Vec<PathBuf>),
 }
 
 pub struct Bridge {
     /// Last content seen in either direction. An update equal to this is our own write
     /// coming back, and dropping it is the whole of ping-pong prevention.
     last: Arc<Mutex<Seen>>,
+    files_enabled: Arc<AtomicBool>,
     tx: broadcast::Sender<Clip>,
     /// Dropping this posts the monitor's close message, which unblocks the thread.
     /// `Mutex` purely for the `Sync` bound `Arc<Bridge>` needs — the raw `HWND` inside
@@ -84,11 +90,13 @@ impl Bridge {
     pub fn start() -> Result<Self> {
         let (tx, _) = broadcast::channel(QUEUE);
         let last = Arc::new(Mutex::new(Seen::Nothing));
+        let files_enabled = Arc::new(AtomicBool::new(false));
 
         // `Monitor` is not Send, so the thread builds it and hands back only the
         // shutdown handle. This channel also carries the construction error out.
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread_last = last.clone();
+        let thread_files = files_enabled.clone();
         let thread_tx = tx.clone();
         let thread = std::thread::Builder::new()
             .name("clipboard".into())
@@ -103,7 +111,7 @@ impl Bridge {
                 if ready_tx.send(Ok(monitor.shutdown_channel())).is_err() {
                     return; // caller gave up; drop the monitor and unwind
                 }
-                pump(&mut monitor, &thread_last, &thread_tx);
+                pump(&mut monitor, &thread_last, &thread_files, &thread_tx);
             })?;
 
         let shutdown = match ready_rx.recv() {
@@ -117,10 +125,16 @@ impl Bridge {
         info!("clipboard listener up");
         Ok(Self {
             last,
+            files_enabled,
             tx,
             shutdown: Mutex::new(Some(shutdown)),
             thread: Some(thread),
         })
+    }
+
+    /// Enables or disables opt-in `Ctrl+C` (`CF_HDROP`) file clipboard bridging.
+    pub fn set_files_enabled(&self, enabled: bool) {
+        self.files_enabled.store(enabled, Ordering::Release);
     }
 
     /// Local clipboard content, already de-duplicated against our own writes. One
@@ -271,10 +285,18 @@ fn has_private_marker_format() -> bool {
     false
 }
 
-fn read_clipboard() -> Option<Clip> {
+fn read_clipboard(files_enabled: bool) -> Option<Clip> {
     if has_private_marker_format() {
         debug!("clipboard marked private by password manager, skipped");
         return None;
+    }
+    if files_enabled {
+        if let Ok(list) = clipboard_win::get_clipboard::<Vec<String>, _>(formats::FileList) {
+            let paths: Vec<PathBuf> = list.into_iter().take(32).map(PathBuf::from).collect();
+            if !paths.is_empty() {
+                return Some(Clip::Files(paths));
+            }
+        }
     }
     // `Getter::read_clipboard` is intentionally low-level in clipboard-win: unlike
     // `get_clipboard_string`, it does not call OpenClipboard for us. The old image path
@@ -348,7 +370,12 @@ fn read_clipboard() -> Option<Clip> {
 
 /// Blocks in `GetMessage` until shutdown. Returning drops the `Monitor`, which
 /// removes the format listener and destroys the window.
-fn pump(monitor: &mut Monitor, last: &Mutex<Seen>, tx: &broadcast::Sender<Clip>) {
+fn pump(
+    monitor: &mut Monitor,
+    last: &Mutex<Seen>,
+    files_enabled: &AtomicBool,
+    tx: &broadcast::Sender<Clip>,
+) {
     loop {
         match monitor.recv() {
             Ok(true) => {}
@@ -358,7 +385,7 @@ fn pump(monitor: &mut Monitor, last: &Mutex<Seen>, tx: &broadcast::Sender<Clip>)
                 return;
             }
         }
-        let Some(clip) = read_clipboard() else {
+        let Some(clip) = read_clipboard(files_enabled.load(Ordering::Acquire)) else {
             debug!("clipboard update carried nothing we sync");
             continue;
         };
@@ -378,6 +405,7 @@ fn pump(monitor: &mut Monitor, last: &Mutex<Seen>, tx: &broadcast::Sender<Clip>)
                 }
                 Seen::Image(png.len())
             }
+            Clip::Files(paths) => Seen::Files(paths.clone()),
         };
         {
             let mut last = last.lock().expect("clipboard mutex poisoned");

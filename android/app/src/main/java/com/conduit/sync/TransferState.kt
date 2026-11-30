@@ -10,7 +10,7 @@ internal fun transferIdBytes(id: String): ByteArray = id.chunked(2).map { it.toI
 internal fun transferIdString(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
 
 enum class TransferPhase(val label: String, val terminal: Boolean = false) {
-    Queued("Queued"), Sending("Sending"), Receiving("Receiving"),
+    Queued("Queued"), Sending("Sending"), Receiving("Receiving"), Paused("Paused"),
     WaitingConfirmation("Waiting for confirmation"), Cancelling("Cancelling"), Completed("Completed", true),
     Failed("Failed", true), Cancelled("Cancelled", true),
     Unconfirmed("Sent · receiver confirmation unavailable", true),
@@ -30,8 +30,20 @@ internal class TransferReceipt(val id: String) {
         return true
     }
 
-    @Synchronized fun sent(confirmable: Boolean): Boolean {
+    @Synchronized fun pause(): Boolean {
         if (phase != TransferPhase.Sending) return false
+        phase = TransferPhase.Paused
+        return true
+    }
+
+    @Synchronized fun resume(): Boolean {
+        if (phase != TransferPhase.Paused) return false
+        phase = TransferPhase.Sending
+        return true
+    }
+
+    @Synchronized fun sent(confirmable: Boolean): Boolean {
+        if (phase != TransferPhase.Sending && phase != TransferPhase.Paused) return false
         allBytesSent = true
         phase = if (confirmable) TransferPhase.WaitingConfirmation else TransferPhase.Unconfirmed
         return true

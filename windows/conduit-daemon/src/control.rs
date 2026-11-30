@@ -37,8 +37,14 @@ const PEER_SELECT_COMMAND: &str = "\0peer-select\0";
 const PEER_FORGET_COMMAND: &str = "\0peer-forget\0";
 const SEND_TO_COMMAND: &str = "\0send-to\0";
 const SHARE_URL_COMMAND: &str = "\0share-url\0";
+const SEND_NO_QUEUE_COMMAND: &str = "\0send-no-queue\0";
 const TRANSFER_CANCEL_COMMAND: &str = "\0transfer-cancel\0";
+const TRANSFER_PAUSE_COMMAND: &str = "\0transfer-pause\0";
+const TRANSFER_RESUME_COMMAND: &str = "\0transfer-resume\0";
 const TRANSFERS_CLEAR_COMMAND: &str = "\0transfers-clear\0";
+const QUEUE_CLEAR_COMMAND: &str = "\0queue-clear\0";
+const QUEUE_REMOVE_COMMAND: &str = "\0queue-remove\0";
+const LOCALSEND_SEND_COMMAND: &str = "\0localsend-send\0";
 const NOTIFICATIONS_CLEAR_COMMAND: &str = "\0notifications-clear\0";
 const NOTIFICATIONS_PRUNE_COMMAND: &str = "\0notifications-prune\0";
 const NOTIFICATIONS_UNDO_COMMAND: &str = "\0notifications-undo\0";
@@ -59,6 +65,9 @@ pub struct SendRequest {
     /// Ephemeral authenticated-session owner used by transfer state.
     pub owner: String,
     pub path: PathBuf,
+    pub relative_path: Option<String>,
+    pub resume_token: Vec<u8>,
+    pub start_offset: u64,
     pub completion: Option<oneshot::Sender<std::result::Result<(), String>>>,
     pub progress: tokio::sync::watch::Sender<TransferProgress>,
 }
@@ -135,7 +144,9 @@ pub async fn serve(
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
+    offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
     history: std::sync::Arc<crate::notification_history::History>,
+    fingerprint: String,
     dir: PathBuf,
 ) -> Result<()> {
     let clients = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
@@ -160,7 +171,9 @@ pub async fn serve(
         let notif_control_tx = notif_control_tx.clone();
         let toasts = toasts.clone();
         let transfers = transfers.clone();
+        let offline_queue = offline_queue.clone();
         let history = history.clone();
+        let fingerprint = fingerprint.clone();
         let dir = dir.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -174,7 +187,9 @@ pub async fn serve(
                 notif_control_tx,
                 toasts,
                 transfers,
+                offline_queue,
                 history,
+                fingerprint,
                 dir,
             )
             .await
@@ -196,7 +211,9 @@ async fn handle(
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
+    offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
     history: std::sync::Arc<crate::notification_history::History>,
+    fingerprint: String,
     dir: PathBuf,
 ) -> Result<()> {
     let request = tokio::time::timeout(LOCAL_RESULT_TIMEOUT, read_request(&mut pipe))
@@ -310,12 +327,44 @@ async fn handle(
     }
     if let Some(id) = request.strip_prefix(TRANSFER_CANCEL_COMMAND) {
         let result = crate::transfer::parse_id(id).and_then(|id| transfers.cancel(&id));
-        let reply = match result {
-            Ok(()) => "OK\n".into(),
-            Err(e) => format!("ERR {e:#}\n"),
-        };
-        pipe.write_all(reply.as_bytes()).await?;
-        let _ = pipe.shutdown().await;
+        reply(&mut pipe, result).await;
+        return Ok(());
+    }
+    if let Some(id) = request.strip_prefix(TRANSFER_PAUSE_COMMAND) {
+        let result = crate::transfer::parse_id(id).and_then(|id| transfers.pause(&id));
+        reply(&mut pipe, result).await;
+        return Ok(());
+    }
+    if let Some(id) = request.strip_prefix(TRANSFER_RESUME_COMMAND) {
+        let result = crate::transfer::parse_id(id).and_then(|id| transfers.resume(&id));
+        reply(&mut pipe, result).await;
+        return Ok(());
+    }
+    if request == QUEUE_CLEAR_COMMAND {
+        let result = offline_queue.clear().map(|_| ());
+        reply(&mut pipe, result).await;
+        return Ok(());
+    }
+    if let Some(id) = request.strip_prefix(QUEUE_REMOVE_COMMAND) {
+        let result = offline_queue.remove(id.trim()).map(|_| ());
+        reply(&mut pipe, result).await;
+        return Ok(());
+    }
+    if let Some(rest) = request.strip_prefix(LOCALSEND_SEND_COMMAND) {
+        let outcome: Result<()> = async {
+            let (target, path) = rest
+                .split_once('\0')
+                .context("localsend send needs <host:port> and <path>")?;
+            crate::localsend::send_file_to_peer(
+                target.trim(),
+                Path::new(path),
+                &crate::advert::hostname(),
+                &fingerprint,
+            )
+            .await
+        }
+        .await;
+        reply(&mut pipe, outcome).await;
         return Ok(());
     }
     if request == RELOAD_COMMAND {
@@ -345,13 +394,21 @@ async fn handle(
             if !scheme.starts_with("http://") && !scheme.starts_with("https://") {
                 bail!("only http and https links can be shared");
             }
-            share_tx
+            let target = (!to.is_empty()).then(|| to.to_owned());
+            if share_tx
                 .send(SharedUrlRequest {
-                    to: (!to.is_empty()).then(|| to.to_owned()),
+                    to: target.clone(),
                     url: url.to_owned(),
                     title: title.to_owned(),
                 })
-                .map_err(|_| anyhow::anyhow!("no live Conduit session is available"))?;
+                .is_err()
+            {
+                let selected = pairing::selected_peer(&dir);
+                let phone = pairing::peer_id(&dir);
+                let peer = target.as_deref().or(selected.as_deref()).or(phone.as_deref());
+                offline_queue.enqueue_url(peer, url.to_owned(), title.to_owned())?;
+                info!(url = %url, peer = peer.unwrap_or("*"), "queued shared URL until peer reconnects");
+            }
             Ok(())
         }
         .await;
@@ -365,43 +422,62 @@ async fn handle(
         return Ok(());
     }
 
-    let (requested_peer, path) = match request.strip_prefix(SEND_TO_COMMAND) {
-        Some(rest) => match rest.split_once('\0') {
-            Some((to, path)) if !to.is_empty() && !path.is_empty() => {
-                (Some(to.to_owned()), path.to_owned())
+    let (requested_peer, path, no_queue) =
+        if let Some(rest) = request.strip_prefix(SEND_NO_QUEUE_COMMAND) {
+            match rest.split_once('\0') {
+                Some((to, path)) if !path.is_empty() => (
+                    (!to.is_empty()).then(|| to.to_owned()),
+                    path.to_owned(),
+                    true,
+                ),
+                _ => {
+                    reply(&mut pipe, Err(anyhow::anyhow!("send path is missing"))).await;
+                    return Ok(());
+                }
             }
-            _ => {
-                reply(
-                    &mut pipe,
-                    Err(anyhow::anyhow!("send --to needs a device id and a path")),
-                )
-                .await;
-                return Ok(());
+        } else if let Some(rest) = request.strip_prefix(SEND_TO_COMMAND) {
+            match rest.split_once('\0') {
+                Some((to, path)) if !to.is_empty() && !path.is_empty() => {
+                    (Some(to.to_owned()), path.to_owned(), false)
+                }
+                _ => {
+                    reply(
+                        &mut pipe,
+                        Err(anyhow::anyhow!("send --to needs a device id and a path")),
+                    )
+                    .await;
+                    return Ok(());
+                }
             }
-        },
-        None if request.starts_with('\0') => {
+        } else if request.starts_with('\0') {
             reply(&mut pipe, Err(anyhow::anyhow!("unknown local command"))).await;
             return Ok(());
-        }
-        None => (None, request),
-    };
+        } else {
+            (None, request, false)
+        };
 
     let selected = pairing::selected_peer(&dir);
     let phone = pairing::peer_id(&dir);
-    let outcome = send_file(
+    let outcome = send_path_or_queue(
         &mut pipe,
         Path::new(&path),
         requested_peer.as_deref(),
         selected.as_deref(),
         phone.as_deref(),
+        no_queue,
         send_tx,
         transfers,
+        offline_queue,
     )
     .await;
     match outcome {
-        Ok(path) => {
+        Ok((path, queued)) => {
             let _ = tokio::time::timeout(Duration::from_secs(2), pipe.write_all(b"OK\n")).await;
-            info!(path = %path.display(), "peer confirmed file publication");
+            if queued {
+                info!(path = %path.display(), "queued offline transfer until peer reconnects");
+            } else {
+                info!(path = %path.display(), "peer confirmed file publication");
+            }
         }
         Err(e) => {
             let reply = format!("ERR {e:#}\n");
@@ -466,34 +542,105 @@ async fn reply(pipe: &mut NamedPipeServer, outcome: Result<()>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_file(
+async fn send_path_or_queue(
     pipe: &mut NamedPipeServer,
     path: &Path,
     requested: Option<&str>,
     selected: Option<&str>,
     phone: Option<&str>,
+    no_queue: bool,
     send_tx: mpsc::Sender<SendRequest>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
-) -> Result<PathBuf> {
-    let mut sessions = transfers.session_changes();
-    let (peer_id, expected_owner) = transfers.route_for(requested, selected, phone)?;
-    let path = tokio::task::spawn_blocking({
+    offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
+) -> Result<(PathBuf, bool)> {
+    let expanded = tokio::task::spawn_blocking({
         let path = path.to_path_buf();
-        move || file::validate_outbound(&path)
+        move || file::expand_outbound_paths(&path)
     })
     .await??;
-    let total = tokio::fs::metadata(&path).await?.len();
-    let (id, owner) = transfers.enqueue(&expected_owner, &path, total)?;
+    let route = transfers.route_for(requested, selected, phone);
+    let (peer_id, expected_owner) = match route {
+        Ok(pair) => pair,
+        Err(err) => {
+            if no_queue {
+                return Err(err);
+            }
+            let target_peer = requested.or(selected).or(phone);
+            for (file_path, rel_path) in &expanded {
+                let meta = tokio::fs::metadata(file_path).await?;
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let token = file::resume_token_for(
+                    target_peer.unwrap_or("*"),
+                    file_path,
+                    meta.len(),
+                    mtime,
+                );
+                offline_queue.enqueue_file(
+                    target_peer,
+                    file_path.clone(),
+                    rel_path.clone(),
+                    Some(token),
+                )?;
+            }
+            return Ok((path.to_path_buf(), true));
+        }
+    };
+    let mut last_path = path.to_path_buf();
+    for (file_path, rel_path) in expanded {
+        last_path = send_single_file(
+            pipe,
+            &file_path,
+            rel_path,
+            &peer_id,
+            &expected_owner,
+            &send_tx,
+            &transfers,
+        )
+        .await?;
+    }
+    Ok((last_path, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_single_file(
+    pipe: &mut NamedPipeServer,
+    path: &Path,
+    relative_path: Option<String>,
+    peer_id: &str,
+    expected_owner: &str,
+    send_tx: &mpsc::Sender<SendRequest>,
+    transfers: &std::sync::Arc<crate::transfer::Transfers>,
+) -> Result<PathBuf> {
+    let mut sessions = transfers.session_changes();
+    let meta = tokio::fs::metadata(path).await?;
+    let total = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let resume_token = file::resume_token_for(peer_id, path, total, mtime);
+    let (id, owner) = transfers.enqueue(expected_owner, path, total)?;
     let (completion, mut done) = oneshot::channel();
     let (progress, mut progress_rx) = tokio::sync::watch::channel(TransferProgress {
         transferred: 0,
         total,
     });
+    let path = path.to_path_buf();
     if let Err(e) = send_tx.try_send(SendRequest {
         id: id.clone(),
-        peer_id,
+        peer_id: peer_id.to_owned(),
         owner: owner.clone(),
         path: path.clone(),
+        relative_path,
+        resume_token,
+        start_offset: 0,
         completion: Some(completion),
         progress,
     }) {
@@ -566,13 +713,32 @@ pub async fn queue_to_progress<F>(to: Option<&str>, path: &Path, on_progress: F)
 where
     F: FnMut(u64, u64),
 {
-    let path = file::validate_outbound(path)?;
+    queue_to_progress_opts(to, path, false, on_progress).await
+}
+
+pub async fn queue_to_progress_opts<F>(
+    to: Option<&str>,
+    path: &Path,
+    no_queue: bool,
+    on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u64, u64),
+{
+    // Validate either regular file or bounded recursive folder before hitting the pipe.
+    let _ = file::expand_outbound_paths(path)?;
+    let path =
+        std::fs::canonicalize(path).with_context(|| format!("opening {}", path.display()))?;
     let text = path
         .to_str()
         .context("the path cannot be represented as UTF-8")?;
-    let request = match to {
-        Some(id) => format!("{SEND_TO_COMMAND}{id}\0{text}"),
-        None => text.to_owned(),
+    let request = if no_queue {
+        format!("{SEND_NO_QUEUE_COMMAND}{}\0{text}", to.unwrap_or_default())
+    } else {
+        match to {
+            Some(id) => format!("{SEND_TO_COMMAND}{id}\0{text}"),
+            None => text.to_owned(),
+        }
     };
     let bytes = request.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_REQUEST {
@@ -641,6 +807,56 @@ pub async fn cancel(id: &str) -> Result<()> {
         "transfer cancellation",
     )
     .await
+}
+
+pub async fn pause(id: &str) -> Result<()> {
+    crate::transfer::parse_id(id)?;
+    simple_command(&format!("{TRANSFER_PAUSE_COMMAND}{id}"), "transfer pause").await
+}
+
+pub async fn resume(id: &str) -> Result<()> {
+    crate::transfer::parse_id(id)?;
+    simple_command(&format!("{TRANSFER_RESUME_COMMAND}{id}"), "transfer resume").await
+}
+
+pub async fn clear_queue() -> Result<()> {
+    simple_command(QUEUE_CLEAR_COMMAND, "offline queue clear").await
+}
+
+pub async fn remove_queue_item(id: &str) -> Result<()> {
+    let cleaned = id.trim();
+    if cleaned.is_empty() {
+        bail!("queue item id is missing");
+    }
+    simple_command(
+        &format!("{QUEUE_REMOVE_COMMAND}{cleaned}"),
+        "offline queue item removal",
+    )
+    .await
+}
+
+pub async fn localsend_send(target: &str, path: &Path) -> Result<()> {
+    let path = file::validate_outbound(path)?;
+    let text = path
+        .to_str()
+        .context("the path cannot be represented as UTF-8")?;
+    let cmd = format!("{LOCALSEND_SEND_COMMAND}{}\0{text}", target.trim());
+    let bytes = cmd.as_bytes();
+    let mut client = open_client().await?;
+    client.write_u32(bytes.len() as u32).await?;
+    client.write_all(bytes).await?;
+    let mut reply = Vec::new();
+    tokio::time::timeout(REMOTE_RESULT_TIMEOUT, client.read_to_end(&mut reply))
+        .await
+        .context("timed out waiting for LocalSend transfer")??;
+    let reply = String::from_utf8(reply).context("control response is not UTF-8")?;
+    if reply == "OK\n" {
+        Ok(())
+    } else if let Some(error) = reply.strip_prefix("ERR ") {
+        bail!("{}", error.trim_end())
+    } else {
+        bail!("unexpected local control response {reply:?}")
+    }
 }
 
 pub async fn pair(action: PairAction) -> Result<()> {

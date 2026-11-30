@@ -226,6 +226,8 @@ struct Ui {
     proxy_mode: String,
     tray_icon: bool,
     auto_copy_otp: bool,
+    clipboard_files: bool,
+    localsend_enabled: bool,
     settings_dirty: bool,
     confirm: Option<String>,
     notice: Option<Notice>,
@@ -274,6 +276,8 @@ impl Ui {
             proxy_mode: snap.settings.proxy_mode.clone(),
             tray_icon: snap.settings.tray_icon,
             auto_copy_otp: snap.settings.auto_copy_otp,
+            clipboard_files: snap.settings.clipboard_files,
+            localsend_enabled: snap.settings.localsend_enabled,
             snap,
             settings_dirty: false,
             confirm: None,
@@ -303,6 +307,8 @@ impl Ui {
             self.proxy_mode = next.settings.proxy_mode.clone();
             self.tray_icon = next.settings.tray_icon;
             self.auto_copy_otp = next.settings.auto_copy_otp;
+            self.clipboard_files = next.settings.clipboard_files;
+            self.localsend_enabled = next.settings.localsend_enabled;
         }
         self.snap = next;
         self.refresh_pairing_qr();
@@ -525,6 +531,8 @@ impl Ui {
             receive_dir: self.receive_dir.text.clone(),
             tray_icon: self.tray_icon,
             auto_copy_otp: self.auto_copy_otp,
+            clipboard_files: self.clipboard_files,
+            localsend_enabled: self.localsend_enabled,
             ..self.snap.settings.clone()
         };
         self.busy = true;
@@ -551,6 +559,27 @@ impl Ui {
 
     fn open_picker(&mut self) {
         self.open_picker_for(None);
+    }
+
+    fn open_folder_picker(&mut self) {
+        let handle = HANDLE.get().cloned();
+        self.operation("Opening folder picker", move || {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Send a folder")
+                .pick_folder()
+            else {
+                return Ok(());
+            };
+            bridge::send_file_to_with_error(&path, None, move |error| {
+                let next = bridge::snapshot();
+                if let Some(handle) = handle {
+                    handle.update(move |ui, _| {
+                        ui.sync(next);
+                        ui.show_notice(&error, NoticeKind::Error);
+                    });
+                }
+            })
+        });
     }
 
     /// Naming a computer is the only send path that bypasses the selected device.
@@ -636,6 +665,66 @@ impl Ui {
                 });
             }
         });
+    }
+
+    fn pause_transfer(&mut self, id: String) {
+        let ticket = self.show_notice("Pausing transfer…", NoticeKind::Progress);
+        let handle = HANDLE.get().cloned();
+        std::thread::spawn(move || {
+            let result = bridge::pause_transfer(&id);
+            let next = bridge::snapshot();
+            if let Some(handle) = handle {
+                handle.update(move |ui, _| {
+                    ui.sync(next);
+                    ui.complete_notice(ticket, result, "Transfer paused");
+                });
+            }
+        });
+    }
+
+    fn resume_transfer(&mut self, id: String) {
+        let ticket = self.show_notice("Resuming transfer…", NoticeKind::Progress);
+        let handle = HANDLE.get().cloned();
+        std::thread::spawn(move || {
+            let result = bridge::resume_transfer(&id);
+            let next = bridge::snapshot();
+            if let Some(handle) = handle {
+                handle.update(move |ui, _| {
+                    ui.sync(next);
+                    ui.complete_notice(ticket, result, "Transfer resumed");
+                });
+            }
+        });
+    }
+
+    fn clear_offline_queue(&mut self) {
+        self.operation_as(
+            "Clearing offline queue",
+            "Offline queue cleared",
+            bridge::clear_offline_queue,
+        );
+    }
+
+    fn remove_offline_item(&mut self, id: String) {
+        self.operation_as("Removing queued item", "Queued item removed", move || {
+            bridge::remove_offline_item(&id)
+        });
+    }
+
+    fn send_localsend(&mut self, target: String) {
+        self.operation_as(
+            "Sending via LocalSend",
+            "File sent via LocalSend",
+            move || {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Send a file via LocalSend")
+                    .pick_file()
+                else {
+                    return Ok(());
+                };
+                bridge::send_localsend_file(&target, &path)
+            },
+        );
     }
 
     fn toggle_connection(&mut self) {
@@ -1431,6 +1520,13 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
         } else {
             format!("{} / {}", direction, byte_size(tr.total))
         }
+    } else if tr.state == "paused" {
+        format!(
+            "Paused  /  {} of {}  /  {}%",
+            byte_size(tr.bytes),
+            byte_size(tr.total),
+            progress
+        )
     } else {
         format!(
             "{} of {}  /  {}%",
@@ -1492,6 +1588,22 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
         )
         .child(details);
     if !tr.terminal {
+        let pause_id = tr.id.clone();
+        let is_paused = tr.state == "paused";
+        body = body.child(button(
+            format!("pause-{}", tr.id),
+            if is_paused { "Resume" } else { "Pause" },
+            paint,
+            false,
+            move |ui| {
+                let id = pause_id.clone();
+                if is_paused {
+                    ui.resume_transfer(id);
+                } else {
+                    ui.pause_transfer(id);
+                }
+            },
+        ));
         let id = tr.id.clone();
         body = body.child(button(
             format!("cancel-{}", tr.id),
@@ -1669,7 +1781,7 @@ fn overview(ui: &Ui, paint: Paint) -> El {
                     .gap(8.0)
                     .child(icon(&icons::SEND, 14.0).color(paint.subdued))
                     .child(
-                        text("Drop files anywhere to send to your phone")
+                        text("Drop files or folders anywhere to send to your phone")
                             .font(rune::TextStyle::new(11.0, 480.0))
                             .color(paint.subdued),
                     ),
@@ -1734,6 +1846,14 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
         ));
     }
     actions = actions.child(action_button(
+        "send-new-folder",
+        "Send folder",
+        Some(&icons::FOLDER),
+        paint,
+        false,
+        |ui| ui.open_folder_picker(),
+    ));
+    actions = actions.child(action_button(
         "send-new-file",
         "Send file",
         Some(&icons::SEND),
@@ -1741,22 +1861,73 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
         true,
         |ui| ui.open_picker(),
     ));
-    card(
-        "transfers",
-        paint,
-        col()
+    let mut body = col().w_full().gap(14.0).child(
+        row()
             .w_full()
-            .gap(14.0)
-            .child(
+            .center_y()
+            .justify_between()
+            .child(transfer_filters(ui, paint))
+            .child(actions),
+    );
+    if !ui.snap.offline_queue.is_empty() {
+        let mut queue_col = col().w_full().gap(8.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(heading(
+                    format!("Waiting to send ({})", ui.snap.offline_queue.len()),
+                    paint,
+                ))
+                .child(button("clear-offline-queue", "Clear", paint, false, |ui| {
+                    ui.clear_offline_queue()
+                })),
+        );
+        for item in &ui.snap.offline_queue {
+            let item_id = item.id.clone();
+            let kind_label = match item.kind.as_str() {
+                "file" => "File",
+                "url" => "Link",
+                "clipboard" => "Clipboard",
+                other => other,
+            };
+            queue_col = queue_col.child(
                 row()
+                    .key(format!("offline-{}", item.id))
                     .w_full()
                     .center_y()
-                    .justify_between()
-                    .child(transfer_filters(ui, paint))
-                    .child(actions),
-            )
-            .child(transfer_list(ui, paint, usize::MAX)),
-    )
+                    .gap(10.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(paint.block)
+                    .child(
+                        text(kind_label)
+                            .font(rune::TextStyle::new(10.0, 600.0))
+                            .color(paint.accent),
+                    )
+                    .child(
+                        text(&item.label)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(rune::TextStyle::new(12.0, 500.0))
+                            .color(paint.t.text)
+                            .truncate(),
+                    )
+                    .child(button(
+                        format!("remove-offline-{}", item.id),
+                        "Remove",
+                        paint,
+                        false,
+                        move |ui| ui.remove_offline_item(item_id.clone()),
+                    )),
+            );
+        }
+        body = body.child(tonal_block(paint, queue_col));
+    }
+    body = body.child(transfer_list(ui, paint, usize::MAX));
+    card("transfers", paint, body)
 }
 
 fn file_glyph(name: &str) -> &'static Icon {
@@ -2881,7 +3052,120 @@ fn settings(ui: &Ui, paint: Paint) -> El {
                             s.settings_dirty = true;
                         },
                     )),
-            )),
+            ))
+            .child(tonal_block(
+                paint,
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        col()
+                            .gap(4.0)
+                            .child(heading("Clipboard file bridge (Ctrl+C)", paint))
+                            .child(muted(
+                                "Send copied Explorer files automatically to your connected phone",
+                                paint,
+                            )),
+                    )
+                    .child(preference_toggle(
+                        "toggle-clipboard-files",
+                        "Toggle clipboard file bridge",
+                        ui.clipboard_files,
+                        paint,
+                        |s| {
+                            s.clipboard_files = !s.clipboard_files;
+                            s.settings_dirty = true;
+                        },
+                    )),
+            ))
+            .child(tonal_block(
+                paint,
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        col()
+                            .gap(4.0)
+                            .child(heading("LocalSend v2.1 LAN interop", paint))
+                            .child(muted(
+                                "Opt-in UDP/HTTP 53317 discovery and transfers with nearby LocalSend devices",
+                                paint,
+                            )),
+                    )
+                    .child(preference_toggle(
+                        "toggle-localsend",
+                        "Toggle LocalSend v2.1 LAN interop",
+                        ui.localsend_enabled,
+                        paint,
+                        |s| {
+                            s.localsend_enabled = !s.localsend_enabled;
+                            s.settings_dirty = true;
+                        },
+                    )),
+            ))
+            .child(if ui.snap.settings.localsend_enabled {
+                let mut ls_col = col().w_full().gap(8.0).child(heading(
+                    format!("LocalSend peers ({})", ui.snap.localsend_peers.len()),
+                    paint,
+                ));
+                if ui.snap.localsend_peers.is_empty() {
+                    ls_col = ls_col.child(muted(
+                        "Listening on local network port 53317 — no nearby LocalSend peers discovered yet",
+                        paint,
+                    ));
+                } else {
+                    for peer in &ui.snap.localsend_peers {
+                        let target = format!("{}:{}", peer.ip, peer.port);
+                        let sub = if peer.device_model.is_empty() {
+                            target.clone()
+                        } else {
+                            format!("{}  /  {}", peer.device_model, target)
+                        };
+                        ls_col = ls_col.child(
+                            row()
+                                .key(format!("ls-peer-{}", peer.fingerprint))
+                                .w_full()
+                                .center_y()
+                                .gap(10.0)
+                                .px(10.0)
+                                .py(6.0)
+                                .radius(10.0)
+                                .continuous_corners()
+                                .fill(paint.block)
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text(&peer.alias)
+                                                .font(rune::TextStyle::new(12.0, 600.0))
+                                                .color(paint.t.text)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(sub)
+                                                .font(rune::TextStyle::new(10.0, 450.0))
+                                                .color(paint.faint)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(button(
+                                    format!("ls-send-{}", peer.fingerprint),
+                                    "Send file",
+                                    paint,
+                                    false,
+                                    move |ui| ui.send_localsend(target.clone()),
+                                )),
+                        );
+                    }
+                }
+                tonal_block(paint, ls_col)
+            } else {
+                el()
+            }),
     );
     col()
         .w_full()

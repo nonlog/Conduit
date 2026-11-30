@@ -26,6 +26,10 @@ pub struct Config {
     pub iroh_enabled: Option<bool>,
     /// Optional custom HTTP/HTTPS iroh relay URLs (semicolon/comma separated).
     pub iroh_relays: Option<String>,
+    /// `None` defaults to `false`: opt-in Windows Ctrl+C (CF_HDROP) file clipboard bridge.
+    pub clipboard_files: Option<bool>,
+    /// `None` defaults to `false`: opt-in LocalSend v2.1 LAN interop (UDP/HTTP 53317).
+    pub localsend_enabled: Option<bool>,
 }
 
 impl Config {
@@ -79,6 +83,16 @@ impl Config {
         if let Some(value) = &self.iroh_relays {
             body.push_str("iroh_relays=");
             body.push_str(value);
+            body.push('\n');
+        }
+        if let Some(value) = self.clipboard_files {
+            body.push_str("clipboard_files=");
+            body.push_str(if value { "true" } else { "false" });
+            body.push('\n');
+        }
+        if let Some(value) = self.localsend_enabled {
+            body.push_str("localsend_enabled=");
+            body.push_str(if value { "true" } else { "false" });
             body.push('\n');
         }
         std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
@@ -151,6 +165,14 @@ impl Config {
         self.iroh_enabled.unwrap_or(true)
     }
 
+    pub fn clipboard_files(&self) -> bool {
+        self.clipboard_files.unwrap_or(false)
+    }
+
+    pub fn localsend_enabled(&self) -> bool {
+        self.localsend_enabled.unwrap_or(false)
+    }
+
     pub fn resolved_iroh_relays(&self) -> Vec<String> {
         let source = std::env::var("CONDUIT_IROH_RELAYS")
             .ok()
@@ -178,10 +200,12 @@ impl Config {
         std::fs::write(
             &temporary,
             format!(
-                "relays={relays}\nrelays_source={source}\nnotification_retention_days={}\nauto_copy_otp={}\niroh_enabled={}\n",
+                "relays={relays}\nrelays_source={source}\nnotification_retention_days={}\nauto_copy_otp={}\niroh_enabled={}\nclipboard_files={}\nlocalsend_enabled={}\n",
                 self.retention_days(),
                 self.auto_copy_otp(),
-                self.iroh_enabled()
+                self.iroh_enabled(),
+                self.clipboard_files(),
+                self.localsend_enabled()
             ),
         )?;
         std::fs::rename(temporary, dir.join("effective-settings.txt"))?;
@@ -330,6 +354,26 @@ fn parse(text: &str) -> Result<Config> {
                 })
             }
             "iroh_relays" => config.iroh_relays = Some(value),
+            "clipboard_files" => {
+                config.clipboard_files = Some(match value.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => bail!(
+                        "invalid clipboard_files value {value:?} on line {}",
+                        index + 1
+                    ),
+                })
+            }
+            "localsend_enabled" => {
+                config.localsend_enabled = Some(match value.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => bail!(
+                        "invalid localsend_enabled value {value:?} on line {}",
+                        index + 1
+                    ),
+                })
+            }
             other => bail!("unknown configuration key {other:?} on line {}", index + 1),
         }
     }

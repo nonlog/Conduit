@@ -127,6 +127,9 @@ fn receive_files(operation: &ShareOperation) -> Result<Vec<PathBuf>, String> {
         if item
             .IsOfType(StorageItemTypes::File)
             .map_err(|error| error.to_string())?
+            || item
+                .IsOfType(StorageItemTypes::Folder)
+                .map_err(|error| error.to_string())?
         {
             let path = item.Path().map_err(|error| error.to_string())?.to_string();
             if !path.is_empty() {

@@ -40,6 +40,7 @@ internal class CompanionLinks(
     private val onRemoveNotification: (NotifRemove) -> Unit = {},
     private val onMuteNotificationApp: (NotifMuteApp) -> Unit = {},
     private val onTaskNotify: (String, TaskNotify) -> Unit = { _, _ -> },
+    private val onPeerConnected: (String, Link) -> Unit = { _, _ -> },
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val peers = LinkedHashMap<String, Peer>()
@@ -144,6 +145,14 @@ internal class CompanionLinks(
         peers.values.forEach { it.link.cancelTransfer(id) }
     }
 
+    fun pauseTransfer(id: String) {
+        peers.values.forEach { it.link.pauseTransfer(id) }
+    }
+
+    fun resumeTransfer(id: String) {
+        peers.values.forEach { it.link.resumeTransfer(id) }
+    }
+
     fun close() {
         closed = true
         peers.values.forEach { it.close() }
@@ -198,6 +207,7 @@ internal class CompanionLinks(
                             retryMs = 5_000L
                             main.removeCallbacks(retry)
                             if (path == "Relay") lanNetwork()?.let(::discover)
+                            onPeerConnected(id, link)
                         } else if (next == LinkState.Idle && Settings.linkWanted && enabled &&
                             networkAvailable()
                         ) {
@@ -231,7 +241,8 @@ internal class CompanionLinks(
                 override fun onWallpaperHash(hash: ByteArray) = onWallpaper(link, hash)
                 override fun onSessionLost() = Unit
             },
-            openIncomingFile = { offer -> Files.Incoming.begin(context.contentResolver, offer) },
+            openIncomingFile = { offer -> Files.Incoming.begin(context.contentResolver, offer, java.io.File(context.cacheDir, "partials")) },
+            partialsDir = java.io.File(context.cacheDir, "partials"),
         ) }
 
         val discovery: Discovery by lazy { Discovery(context,

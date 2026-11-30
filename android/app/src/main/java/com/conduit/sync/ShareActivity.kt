@@ -108,18 +108,9 @@ class ShareActivity : Activity() {
                 it.id == target && it.state == LinkState.Connected
             }
         )
-        if (explicitTarget != null && !targetConnected) {
-            Log.w(TAG, "explicit share target is trusted but offline: ${explicitTarget.take(8)}")
-            toast("That computer is offline")
-            finish()
-            return
-        }
-        if (target == null || !targetConnected) {
-            Log.w(TAG, "share arrived while ${LinkStatus.state}; connecting instead of sending")
-            startForegroundService(
-                Intent(this, SyncService::class.java).setAction(ACTION_CONNECT),
-            )
-            toast("Not linked to $peer yet — connecting, try again in a moment")
+        if (target == null) {
+            Log.w(TAG, "share arrived with no paired desktop")
+            toast("Pair a desktop in Conduit first")
             finish()
             return
         }
@@ -137,7 +128,7 @@ class ShareActivity : Activity() {
                     TAG,
                     "sharing web page instead of ${uris.size} auxiliary URI(s); type=${intent.type}",
                 )
-                toast("Sending link to $peer")
+                toast(if (targetConnected) "Sending link to $peer" else "Queued link for $peer")
             }
             uris.isNotEmpty() -> {
                 val sending = boundedShare(uris)
@@ -148,9 +139,9 @@ class ShareActivity : Activity() {
                     when {
                         !send(sending, target) -> "Can't read what was shared"
                         uris.size > sending.size ->
-                            "Sending ${sending.size} of ${uris.size} files to $peer"
-                        sending.size == 1 -> "Sending file to $peer"
-                        else -> "Sending ${sending.size} files to $peer"
+                            if (targetConnected) "Sending ${sending.size} of ${uris.size} files to $peer" else "Queued ${sending.size} files for $peer"
+                        sending.size == 1 -> if (targetConnected) "Sending file to $peer" else "Queued file for $peer"
+                        else -> if (targetConnected) "Sending ${sending.size} files to $peer" else "Queued ${sending.size} files for $peer"
                     },
                 )
             }
