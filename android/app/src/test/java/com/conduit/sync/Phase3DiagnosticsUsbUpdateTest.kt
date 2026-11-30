@@ -27,9 +27,7 @@ class Phase3DiagnosticsUsbUpdateTest {
     @Test
     fun sha256SumsParsingAndFileVerification() {
         val abcHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        val parsed = UpdateChecker.parseSha256Sums(abcHash + "  conduit-android.apk
-# comment
-")
+        val parsed = UpdateChecker.parseSha256Sums(abcHash + "  conduit-android.apk\n# comment\n")
         assertEquals(1, parsed.size)
         assertEquals("conduit-android.apk", parsed[0].first)
         assertEquals(abcHash, parsed[0].second)
@@ -47,7 +45,13 @@ class Phase3DiagnosticsUsbUpdateTest {
     fun peerUpdateHintRejectsUntrustedUrlAndAcceptsNewerVersion() {
         val bad = UpdateHint.newBuilder().setVersion("9.9.9").setReleaseUrl("https://attacker.example/conduit").build()
         assertNull(UpdateChecker.validatePeerHint("0.1.32", bad))
-        val good = UpdateHint.newBuilder().setVersion("0.1.33").setReleaseUrl("https://github.com/nonlog/Conduit/releases/tag/v0.1.33").setSha256("a".repeat(64)).setNotes("Phase 3 release").setSourcePlatform("windows").build()
+        val good = UpdateHint.newBuilder()
+            .setVersion("0.1.33")
+            .setReleaseUrl("https://github.com/nonlog/Conduit/releases/tag/v0.1.33")
+            .setSha256("a".repeat(64))
+            .setNotes("Phase 3 release")
+            .setSourcePlatform("windows")
+            .build()
         val snap = UpdateChecker.validatePeerHint("0.1.32", good)
         assertNotNull(snap)
         assertTrue(snap!!.updateAvailable)
@@ -57,7 +61,19 @@ class Phase3DiagnosticsUsbUpdateTest {
 
     @Test
     fun connectionDoctorEvaluatesVpnUsbAndPermissions() {
-        val checks = ConnectionDoctor.evaluate(LinkState.Connected, "USB", true, true, false, true, true, true, false, true, ClipboardSyncMode.Background)
+        val checks = ConnectionDoctor.evaluate(
+            LinkState.Connected,
+            "USB",
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+            true,
+            ClipboardSyncMode.Accessibility,
+        )
         val byId = checks.associateBy { it.id }
         assertEquals(DoctorSeverity.Ok, byId["link"]?.severity)
         assertEquals(DoctorSeverity.Warn, byId["network"]?.severity)
