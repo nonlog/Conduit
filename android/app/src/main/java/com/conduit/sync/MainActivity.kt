@@ -1165,6 +1165,163 @@ private fun SettingsTab(
             }
         }
         item {
+            ExpressiveSectionTitle("Diagnostics & updates")
+        }
+        item {
+            val ctx = LocalContext.current
+            var doctorRunning by androidx.compose.runtime.remember { mutableStateOf(false) }
+            var doctorChecks by androidx.compose.runtime.remember { mutableStateOf<List<DoctorCheck>>(emptyList()) }
+            val updateSnap = UpdateState.snapshot
+            ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth()) {
+                    PreferenceRow(
+                        icon = R.drawable.ic_settings,
+                        title = "Connection Doctor",
+                        subtitle =
+                            when {
+                                doctorRunning -> "Checking network, VPN, USB tunnel, and permissions..."
+                                doctorChecks.isEmpty() -> "Tap to run a one-shot connection diagnostic"
+                                else -> {
+                                    val warns = doctorChecks.count { it.severity != DoctorSeverity.Ok }
+                                    if (warns == 0) "All " + doctorChecks.size + " checks passed"
+                                    else (doctorChecks.size - warns).toString() + "/" + doctorChecks.size + " passed · " + warns + " need attention"
+                                }
+                            },
+                        onClick = {
+                            if (!doctorRunning) {
+                                doctorRunning = true
+                                val enabledListeners =
+                                    android.provider.Settings.Secure.getString(
+                                        ctx.contentResolver,
+                                        "enabled_notification_listeners",
+                                    ).orEmpty()
+                                val notifGranted = enabledListeners.contains(ctx.packageName)
+                                ConnectionDoctor.runAsync(
+                                    context = ctx,
+                                    linkState = LinkStatus.state,
+                                    linkPath = LinkStatus.path,
+                                    paired = pairedDeviceId != null || devices.isNotEmpty(),
+                                    batteryOptimizationIgnored = batteryOptimizationIgnored,
+                                    notificationAccessGranted = notifGranted,
+                                    clipboardMode = clipboardMode,
+                                ) { checks ->
+                                    doctorChecks = checks
+                                    doctorRunning = false
+                                }
+                            }
+                        },
+                    )
+                    if (doctorChecks.isNotEmpty()) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            doctorChecks.forEach { check ->
+                                val badge =
+                                    when (check.severity) {
+                                        DoctorSeverity.Ok -> "[OK]"
+                                        DoctorSeverity.Warn -> "[WARN]"
+                                        DoctorSeverity.Fail -> "[FAIL]"
+                                    }
+                                Text(
+                                    text = badge + " " + check.title + ": " + check.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                if (check.hint.isNotBlank()) {
+                                    Text(
+                                        text = check.hint,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    SettingsDivider()
+                    PreferenceRow(
+                        icon = R.drawable.ic_desktop,
+                        title = "Connect via USB ADB tunnel",
+                        subtitle = "Zero-radio direct sync over adb reverse tcp:41112 tcp:41112",
+                        onClick = {
+                            ctx.startForegroundService(Intent(ctx, SyncService::class.java).setAction(ACTION_CONNECT_USB))
+                            Toast.makeText(ctx, "Connecting over USB loopback (127.0.0.1:41112)...", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                    SettingsDivider()
+                    val updSubtitle =
+                        when {
+                            updateSnap.checking -> "Checking GitHub Releases..."
+                            updateSnap.error.isNotBlank() -> "Check failed: " + updateSnap.error
+                            updateSnap.updateAvailable && updateSnap.latestVersion.isNotBlank() -> {
+                                val via = if (updateSnap.source.startsWith("peer")) " (peer hint)" else ""
+                                "Update available: v" + updateSnap.latestVersion + via
+                            }
+                            updateSnap.latestVersion.isNotBlank() -> "Up to date on v" + appVersion
+                            else -> "Tap to check GitHub Releases (current v" + appVersion + ")"
+                        }
+                    PreferenceRow(
+                        icon = R.drawable.ic_brand_sync,
+                        title = "App updates",
+                        subtitle = updSubtitle,
+                        onClick = {
+                            if (!updateSnap.checking) {
+                                UpdateChecker.checkGitHubLatest(appVersion) { snap ->
+                                    if (snap.updateAvailable && UpdateChecker.isValidReleaseUrl(snap.releaseUrl)) {
+                                        runCatching {
+                                            ctx.startService(
+                                                Intent(ctx, SyncService::class.java)
+                                                    .setAction(ACTION_BROADCAST_UPDATE_HINT)
+                                                    .putExtra("version", snap.latestVersion)
+                                                    .putExtra("release_url", snap.releaseUrl)
+                                                    .putExtra("sha256", snap.sha256)
+                                                    .putExtra("notes", snap.notes),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    if (updateSnap.updateAvailable && UpdateChecker.isValidReleaseUrl(updateSnap.releaseUrl)) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (updateSnap.sha256.isNotBlank()) {
+                                Text(
+                                    text = "SHA-256: " + updateSnap.sha256.take(16) + "...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (updateSnap.notes.isNotBlank()) {
+                                Text(
+                                    text = updateSnap.notes,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    runCatching {
+                                        ctx.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(updateSnap.releaseUrl))
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        )
+                                    }
+                                },
+                            ) { Text("Open GitHub release") }
+                        }
+                    }
+                }
+            }
+        }
+        item {
             ExpressiveSectionTitle("About")
         }
         item {

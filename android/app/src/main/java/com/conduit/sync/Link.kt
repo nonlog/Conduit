@@ -27,6 +27,7 @@ import com.conduit.sync.proto.PairRequest
 import com.conduit.sync.proto.PairResponse
 import com.conduit.sync.proto.PeerRoster
 import com.conduit.sync.proto.SharedUrl
+import com.conduit.sync.proto.UpdateHint
 import com.conduit.sync.proto.WallpaperPreview
 import com.google.protobuf.ByteString
 import java.net.Inet4Address
@@ -225,6 +226,9 @@ class Link(
 
         /** The desktop's 64-char hex Ed25519 iroh EndpointId for WAN QUIC connections. */
         fun onPeerIrohId(irohId: String) {}
+
+        /** Optional peer update hint pointing to a newer Conduit GitHub release. */
+        fun onUpdateHint(hint: UpdateHint) {}
 
         /**
          * A session that was actually up has gone. A dial that never completed its
@@ -825,6 +829,25 @@ class Link(
         send(Kind.SHARED_URL, shared.toByteArray(), "shared url")
     }
 
+    fun sendUpdateHint(
+        version: String,
+        releaseUrl: String,
+        sha256: String,
+        notes: String,
+    ) {
+        val hint =
+            UpdateHint
+                .newBuilder()
+                .setVersion(version.take(64))
+                .setReleaseUrl(releaseUrl.take(512))
+                .setSha256(sha256.take(64))
+                .setNotes(notes.take(240))
+                .setSourcePlatform("android")
+                .setTimestampMs(System.currentTimeMillis())
+                .build()
+        send(Kind.UPDATE_HINT, hint.toByteArray(), "update hint")
+    }
+
     /** The phone owns the roster; a desktop only ever receives it on this authenticated channel. */
     fun sendRoster(roster: PeerRoster): Boolean {
         val owner = current?.takeIf { it.authenticated && usable(it) } ?: return false
@@ -936,7 +959,8 @@ class Link(
                 sock.tcpNoDelay = true
                 sock.keepAlive = true
                 sock.soTimeout = initialReadDeadlineMs(rendezvous)
-                sock.connect(target, CONNECT_TIMEOUT_MS)
+                val connectTimeout = if (rendezvous == null && irohPeerId == null && target.address?.isLoopbackAddress == true) 1_200 else CONNECT_TIMEOUT_MS
+                sock.connect(target, connectTimeout)
                 if (rendezvous != null) {
                     sock.getOutputStream().apply {
                         write(relayPreamble(rendezvous))
@@ -1183,6 +1207,10 @@ class Link(
 
             Kind.FILE_RESUME_REPLY -> {
                 Log.d(TAG, "received file resume reply")
+            }
+
+            Kind.UPDATE_HINT -> {
+                events.onUpdateHint(UpdateHint.parseFrom(envelope.payload))
             }
 
             else -> {

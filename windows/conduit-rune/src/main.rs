@@ -727,6 +727,50 @@ impl Ui {
         );
     }
 
+    fn run_doctor(&mut self) {
+        self.operation_as(
+            "Running Connection Doctor",
+            "Connection Doctor finished",
+            || bridge::run_doctor(),
+        );
+    }
+
+    fn refresh_usb_adb(&mut self) {
+        self.operation_as("Checking USB ADB", "USB ADB status refreshed", || {
+            bridge::usb_status()
+        });
+    }
+
+    fn setup_usb_tunnel(&mut self) {
+        self.operation_as(
+            "Setting up USB ADB tunnel",
+            "USB ADB tunnel active on tcp:41112",
+            || bridge::usb_setup(),
+        );
+    }
+
+    fn clear_usb_tunnel(&mut self) {
+        self.operation_as("Removing USB ADB tunnel", "USB ADB tunnel removed", || {
+            bridge::usb_clear()
+        });
+    }
+
+    fn check_updates(&mut self) {
+        self.operation_as("Checking GitHub Releases", "Update check completed", || {
+            bridge::check_updates()
+        });
+    }
+
+    fn open_release_url(&mut self, url: String) {
+        if !url.starts_with("https://github.com/nonlog/Conduit/releases/") {
+            self.show_notice("Ignored untrusted release URL", NoticeKind::Error);
+            return;
+        }
+        if let Err(err) = bridge::open_external(&url) {
+            self.show_notice(err, NoticeKind::Error);
+        }
+    }
+
     fn toggle_connection(&mut self) {
         if self.link_busy {
             return;
@@ -3174,6 +3218,7 @@ fn settings(ui: &Ui, paint: Paint) -> El {
         .child(notification_history_settings(ui, paint))
         .child(card("settings", paint, connection))
         .child(files_card)
+        .child(diagnostics_and_updates_card(ui, paint))
         .child(
             row()
                 .w_full()
@@ -3197,6 +3242,180 @@ fn settings(ui: &Ui, paint: Paint) -> El {
                     |ui| ui.save_settings(),
                 )),
         )
+}
+
+fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
+    let mut doctor_col = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(heading("Connection Doctor", paint))
+                    .child(muted(
+                        "One-shot check for LAN port, Firewall, network profile, VPN/TUN, and USB",
+                        paint,
+                    )),
+            )
+            .child(button("run-doctor", "Run check", paint, false, |ui| {
+                ui.run_doctor()
+            })),
+    );
+    if ui.snap.doctor_checks.is_empty() {
+        doctor_col = doctor_col.child(muted(
+            "No diagnostics run yet. Click Run check whenever LAN or Relay behaves unexpectedly.",
+            paint,
+        ));
+    } else {
+        for check in &ui.snap.doctor_checks {
+            let badge = match check.severity.as_str() {
+                "ok" => "OK",
+                "warn" => "WARN",
+                _ => "FAIL",
+            };
+            let mut item_col = col()
+                .w_full()
+                .gap(2.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(10.0)
+                .continuous_corners()
+                .fill(paint.block)
+                .child(
+                    text(format!("[{badge}] {} — {}", check.title, check.detail))
+                        .font(rune::TextStyle::new(12.0, 550.0))
+                        .color(paint.t.text),
+                );
+            if !check.hint.is_empty() {
+                item_col = item_col.child(
+                    text(&check.hint)
+                        .font(rune::TextStyle::new(10.0, 450.0))
+                        .color(paint.faint),
+                );
+            }
+            doctor_col = doctor_col.child(item_col);
+        }
+    }
+
+    let usb = &ui.snap.usb_adb;
+    let usb_summary = if usb.summary.is_empty() {
+        "Direct zero-radio USB fallback via adb reverse tcp:41112 tcp:41112"
+    } else {
+        usb.summary.as_str()
+    };
+    let usb_block = tonal_block(
+        paint,
+        col().w_full().gap(8.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(heading("USB ADB tunnel", paint))
+                        .child(muted(usb_summary, paint)),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(button("usb-refresh", "Detect", paint, false, |ui| {
+                            ui.refresh_usb_adb()
+                        }))
+                        .child(if usb.reverse_active {
+                            button("usb-clear", "Remove tunnel", paint, false, |ui| {
+                                ui.clear_usb_tunnel()
+                            })
+                        } else {
+                            button("usb-setup", "Setup USB tunnel", paint, true, |ui| {
+                                ui.setup_usb_tunnel()
+                            })
+                        }),
+                ),
+        ),
+    );
+
+    let upd = &ui.snap.update_status;
+    let upd_headline = if !upd.error.is_empty() {
+        format!("v{} — Check failed: {}", upd.current_version, upd.error)
+    } else if upd.update_available && !upd.latest_version.is_empty() {
+        let via = if upd.source.starts_with("peer") {
+            " (peer hint)"
+        } else {
+            ""
+        };
+        format!(
+            "Update available: v{} (current v{}){via}",
+            upd.latest_version, upd.current_version
+        )
+    } else if !upd.latest_version.is_empty() {
+        format!("Up to date on v{}", upd.current_version)
+    } else {
+        format!(
+            "Current version: v{} — on-demand GitHub Releases check",
+            upd.current_version
+        )
+    };
+    let mut upd_col = col().w_full().gap(6.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(heading("Updates", paint))
+                    .child(muted(&upd_headline, paint)),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(button(
+                        "check-updates",
+                        "Check for updates",
+                        paint,
+                        false,
+                        |ui| ui.check_updates(),
+                    ))
+                    .child(if upd.update_available && !upd.release_url.is_empty() {
+                        let url = upd.release_url.clone();
+                        button("open-release", "Open release", paint, true, move |ui| {
+                            ui.open_release_url(url.clone())
+                        })
+                    } else {
+                        el()
+                    }),
+            ),
+    );
+    if !upd.sha256.is_empty() {
+        upd_col = upd_col.child(
+            text(format!("SHA-256: {}", upd.sha256))
+                .font(rune::TextStyle::new(10.0, 450.0))
+                .color(paint.faint)
+                .truncate(),
+        );
+    }
+    if !upd.notes.is_empty() && upd.update_available {
+        upd_col = upd_col.child(muted(&upd.notes, paint));
+    }
+
+    card(
+        "diagnostics-updates",
+        paint,
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(heading("Diagnostics & updates", paint))
+            .child(tonal_block(paint, doctor_col))
+            .child(usb_block)
+            .child(tonal_block(paint, upd_col)),
+    )
 }
 
 fn windows_integration(ui: &Ui, paint: Paint) -> El {

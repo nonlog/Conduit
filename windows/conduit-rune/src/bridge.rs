@@ -119,6 +119,38 @@ pub struct LocalSendPeer {
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
+pub struct DoctorCheck {
+    pub id: String,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub hint: String,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct UsbAdbStatus {
+    pub adb_found: bool,
+    pub device_count: usize,
+    pub active_serial: String,
+    pub active_model: String,
+    pub reverse_active: bool,
+    pub port: u16,
+    pub summary: String,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub sha256: String,
+    pub notes: String,
+    pub source: String,
+    pub error: String,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
     pub connection: Connection,
     pub pairing: Pairing,
@@ -128,6 +160,9 @@ pub struct Snapshot {
     pub transfers: Vec<Transfer>,
     pub offline_queue: Vec<OfflineQueueItem>,
     pub localsend_peers: Vec<LocalSendPeer>,
+    pub doctor_checks: Vec<DoctorCheck>,
+    pub usb_adb: UsbAdbStatus,
+    pub update_status: UpdateStatus,
     pub peers: Vec<PeerDevice>,
     pub daemon_available: bool,
 }
@@ -146,6 +181,9 @@ pub const OBSERVED_FILES: &[&str] = &[
     "transfers.tsv",
     "offline-queue.tsv",
     "localsend-peers.tsv",
+    "doctor.tsv",
+    "usb-adb.txt",
+    "update-status.txt",
     "link-intent.txt",
     "effective-settings.txt",
 ];
@@ -540,6 +578,52 @@ fn parse_offline_queue(line: &str) -> Option<OfflineQueueItem> {
     })
 }
 
+fn parse_doctor_check(line: &str) -> Option<DoctorCheck> {
+    let cols: Vec<_> = line.splitn(5, '\t').collect();
+    if cols.len() < 4 || cols[0].is_empty() {
+        return None;
+    }
+    Some(DoctorCheck {
+        id: cols[0].into(),
+        severity: cols[1].into(),
+        title: cols[2].into(),
+        detail: cols[3].into(),
+        hint: cols.get(4).copied().unwrap_or_default().into(),
+    })
+}
+
+fn parse_usb_adb(map: &BTreeMap<String, String>) -> UsbAdbStatus {
+    UsbAdbStatus {
+        adb_found: get(map, "adb_found") == "true",
+        device_count: get(map, "device_count").parse::<usize>().unwrap_or(0),
+        active_serial: get(map, "active_serial"),
+        active_model: get(map, "active_model"),
+        reverse_active: get(map, "reverse_active") == "true",
+        port: get(map, "port").parse::<u16>().unwrap_or(41112),
+        summary: get(map, "summary"),
+    }
+}
+
+fn parse_update_status(map: &BTreeMap<String, String>) -> UpdateStatus {
+    UpdateStatus {
+        current_version: {
+            let v = get(map, "current_version");
+            if v.is_empty() {
+                env!("CARGO_PKG_VERSION").into()
+            } else {
+                v
+            }
+        },
+        latest_version: get(map, "latest_version"),
+        update_available: get(map, "update_available") == "true",
+        release_url: get(map, "release_url"),
+        sha256: get(map, "sha256"),
+        notes: get(map, "notes"),
+        source: get(map, "source"),
+        error: get(map, "error"),
+    }
+}
+
 fn parse_localsend_peer(line: &str) -> Option<LocalSendPeer> {
     let cols: Vec<_> = line.split('\t').collect();
     if cols.len() < 7 || cols[0].is_empty() || cols[2].is_empty() {
@@ -797,6 +881,13 @@ pub fn snapshot() -> Snapshot {
             .take(32)
             .filter_map(parse_localsend_peer)
             .collect(),
+        doctor_checks: bounded(&dir.join("doctor.tsv"), 128 * 1024)
+            .lines()
+            .take(32)
+            .filter_map(parse_doctor_check)
+            .collect(),
+        usb_adb: parse_usb_adb(&kv(&dir.join("usb-adb.txt"))),
+        update_status: parse_update_status(&kv(&dir.join("update-status.txt"))),
         peers,
         daemon_available: daemon_path().is_some(),
     }
@@ -933,6 +1024,26 @@ pub fn clear_offline_queue() -> Result<(), String> {
 
 pub fn remove_offline_item(id: &str) -> Result<(), String> {
     daemon_command(&["queue", "remove", id]).map(|_| ())
+}
+
+pub fn run_doctor() -> Result<(), String> {
+    daemon_command(&["doctor"]).map(|_| ())
+}
+
+pub fn usb_status() -> Result<(), String> {
+    daemon_command(&["usb", "status"]).map(|_| ())
+}
+
+pub fn usb_setup() -> Result<(), String> {
+    daemon_command(&["usb", "setup"]).map(|_| ())
+}
+
+pub fn usb_clear() -> Result<(), String> {
+    daemon_command(&["usb", "clear"]).map(|_| ())
+}
+
+pub fn check_updates() -> Result<(), String> {
+    daemon_command(&["update", "check"]).map(|_| ())
 }
 
 pub fn send_localsend_file(target: &str, path: &Path) -> Result<(), String> {
@@ -1502,7 +1613,14 @@ mod tests {
         let many = "id\tname\tdesktop\tconnected\tlan\t\t1\t0\t\n".repeat(20);
         assert_eq!(parse_peers(&many).len(), 8);
         assert!(parse_peer("id\tname\ttablet\tconnected\tlan\t\t1\t0\t").is_none());
-        for name in ["peers.tsv", "paired-peers.tsv", "selected-peer.txt"] {
+        for name in [
+            "peers.tsv",
+            "paired-peers.tsv",
+            "selected-peer.txt",
+            "doctor.tsv",
+            "usb-adb.txt",
+            "update-status.txt",
+        ] {
             assert!(OBSERVED_FILES.contains(&name), "{name} is not observed");
         }
     }

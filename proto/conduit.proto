@@ -40,6 +40,7 @@ enum Kind {
   FILE_RESUME_REPLY  = 36;  // receiver reports verified partial offset + boundary hash; transfer_protocol >= 2
   SHARED_URL         = 40;
   WALLPAPER_PREVIEW  = 41;
+  UPDATE_HINT        = 42;  // peer <-> peer validated GitHub release hint
 }
 
 message Envelope {
@@ -307,4 +308,16 @@ message TaskNotify {
 message NotifMuteApp {
   string package = 1;
   bool   muted   = 2;
+}
+
+// Peer -> peer update hint sent only after a user-triggered update check finds a newer
+// Conduit release. Receivers strictly validate release_url against the Conduit GitHub
+// Releases prefix and never auto-download or auto-execute anything.
+message UpdateHint {
+  string version         = 1;
+  string release_url     = 2;
+  string sha256          = 3;
+  string notes           = 4;
+  string source_platform = 5;
+  uint64 timestamp_ms    = 6;
 }

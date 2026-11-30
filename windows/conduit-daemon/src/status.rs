@@ -104,6 +104,8 @@ impl StatusFile {
                 row.state = "connected";
                 row.route = if path.starts_with("relay") {
                     "relay"
+                } else if path == "usb" {
+                    "usb"
                 } else {
                     "lan"
                 };
@@ -180,6 +182,8 @@ impl StatusFile {
                     "paused".into()
                 } else if !entry.online {
                     String::new()
+                } else if entry.route.eq_ignore_ascii_case("usb") {
+                    "usb".into()
                 } else if entry.route.eq_ignore_ascii_case("lan") {
                     "lan".into()
                 } else if entry.route.eq_ignore_ascii_case("relay") {

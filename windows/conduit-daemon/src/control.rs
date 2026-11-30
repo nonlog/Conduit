@@ -51,6 +51,7 @@ const NOTIFICATIONS_UNDO_COMMAND: &str = "\0notifications-undo\0";
 const NOTIF_DISMISS_COMMAND: &str = "\0notif-dismiss\0";
 const NOTIF_MUTE_APP_COMMAND: &str = "\0notif-mute-app\0";
 const TASK_NOTIFY_COMMAND: &str = "\0task-notify\0";
+const UPDATE_HINT_COMMAND: &str = "\0update-hint\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferProgress {
@@ -105,6 +106,15 @@ pub struct PairRequest {
     pub completion: oneshot::Sender<std::result::Result<(), String>>,
 }
 
+/// A validated release update hint broadcast to connected peers.
+#[derive(Clone, Debug)]
+pub struct UpdateHintRequest {
+    pub version: String,
+    pub release_url: String,
+    pub sha256: String,
+    pub notes: String,
+}
+
 /// A user-shared web page for one peer (or the selected peer when `to` is unset).
 #[derive(Clone, Debug)]
 pub struct SharedUrlRequest {
@@ -140,6 +150,7 @@ pub async fn serve(
     reload_tx: mpsc::Sender<ReloadRequest>,
     pair_tx: mpsc::Sender<PairRequest>,
     share_tx: broadcast::Sender<SharedUrlRequest>,
+    update_hint_tx: broadcast::Sender<UpdateHintRequest>,
     task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
@@ -167,6 +178,7 @@ pub async fn serve(
         let reload_tx = reload_tx.clone();
         let pair_tx = pair_tx.clone();
         let share_tx = share_tx.clone();
+        let update_hint_tx = update_hint_tx.clone();
         let task_notify_tx = task_notify_tx.clone();
         let notif_control_tx = notif_control_tx.clone();
         let toasts = toasts.clone();
@@ -183,6 +195,7 @@ pub async fn serve(
                 reload_tx,
                 pair_tx,
                 share_tx,
+                update_hint_tx,
                 task_notify_tx,
                 notif_control_tx,
                 toasts,
@@ -207,6 +220,7 @@ async fn handle(
     reload_tx: mpsc::Sender<ReloadRequest>,
     pair_tx: mpsc::Sender<PairRequest>,
     share_tx: broadcast::Sender<SharedUrlRequest>,
+    update_hint_tx: broadcast::Sender<UpdateHintRequest>,
     task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
@@ -381,6 +395,30 @@ async fn handle(
             }
         }
         .await;
+        reply(&mut pipe, outcome).await;
+        return Ok(());
+    }
+    if let Some(rest) = request.strip_prefix(UPDATE_HINT_COMMAND) {
+        let outcome: Result<()> = (|| {
+            let mut fields = rest.splitn(4, '\t');
+            let version = fields.next().unwrap_or_default().trim();
+            let release_url = fields.next().unwrap_or_default().trim();
+            let sha256 = fields.next().unwrap_or_default().trim();
+            let notes = fields.next().unwrap_or_default().trim();
+            if crate::update::parse_semver(version).is_none() {
+                bail!("invalid release version");
+            }
+            if !crate::update::is_valid_release_url(release_url) {
+                bail!("untrusted release URL");
+            }
+            let _ = update_hint_tx.send(UpdateHintRequest {
+                version: version.to_owned(),
+                release_url: release_url.to_owned(),
+                sha256: sha256.to_owned(),
+                notes: notes.to_owned(),
+            });
+            Ok(())
+        })();
         reply(&mut pipe, outcome).await;
         return Ok(());
     }
@@ -887,6 +925,22 @@ pub async fn pair(action: PairAction) -> Result<()> {
 
 /// `share-url [--to <id>] <url> [title]`. The daemon puts it on the addressed live session, so a
 /// shared page can never be delivered to whichever peer happened to connect first.
+pub async fn broadcast_update_hint(
+    version: &str,
+    release_url: &str,
+    sha256: &str,
+    notes: &str,
+) -> Result<()> {
+    let command = format!(
+        "{UPDATE_HINT_COMMAND}{}\t{}\t{}\t{}",
+        version.replace(['\t', '\n', '\r'], " "),
+        release_url.replace(['\t', '\n', '\r'], " "),
+        sha256.replace(['\t', '\n', '\r'], " "),
+        notes.replace(['\t', '\n', '\r'], " "),
+    );
+    simple_command(&command, "update hint broadcast").await
+}
+
 pub async fn share_url(to: Option<&str>, url: &str, title: &str) -> Result<()> {
     let command = format!(
         "{SHARE_URL_COMMAND}{}\t{}\t{}",

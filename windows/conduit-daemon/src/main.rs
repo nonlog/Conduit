@@ -13,6 +13,7 @@ mod clip;
 mod config;
 mod control;
 mod data_dir;
+mod doctor;
 mod explorer;
 mod file;
 mod image;
@@ -27,6 +28,8 @@ mod status;
 mod toast;
 mod transfer;
 mod tray;
+mod update;
+mod usb_adb;
 mod verification_code;
 mod wallpaper;
 mod wire;
@@ -740,6 +743,82 @@ async fn run() -> Result<()> {
             }
             return Ok(());
         }
+        if command == "doctor" && args.next().is_none() {
+            let dir = config_dir()?;
+            let checks = doctor::run(&dir, PORT, DEFAULT_RELAYS)?;
+            print!("{}", doctor::format_cli_report(&checks));
+            return Ok(());
+        }
+        if command == "usb" {
+            let dir = config_dir()?;
+            let action = args
+                .next()
+                .context("usage: conduit-daemon usb <status|setup [serial]|clear [serial]>")?;
+            let serial = args.next().map(|v| v.to_string_lossy().into_owned());
+            if args.next().is_some() {
+                bail!("usage: conduit-daemon usb <status|setup [serial]|clear [serial]>");
+            }
+            let snap = match action.to_string_lossy().as_ref() {
+                "status" => usb_adb::inspect(&dir, PORT),
+                "setup" => usb_adb::setup(&dir, serial.as_deref(), PORT)?,
+                "clear" => usb_adb::clear(&dir, serial.as_deref(), PORT)?,
+                _ => bail!("usage: conduit-daemon usb <status|setup [serial]|clear [serial]>"),
+            };
+            println!("{}", snap.summary);
+            return Ok(());
+        }
+        if command == "update" {
+            let dir = config_dir()?;
+            let action = args
+                .next()
+                .context("usage: conduit-daemon update <check|verify <file> <sha256>>")?;
+            match action.to_string_lossy().as_ref() {
+                "check" if args.next().is_none() => {
+                    let cfg = config::Config::load(&dir).unwrap_or_default();
+                    let proxy = cfg.resolved_proxy().or_else(|| cfg.resolved_http_proxy());
+                    let status = update::check_github_latest(&dir, proxy.as_deref())?;
+                    if status.update_available {
+                        println!(
+                            "Update available: v{} (current v{}) -> {}",
+                            status.latest_version, status.current_version, status.release_url
+                        );
+                        if !status.sha256.is_empty() {
+                            println!("SHA-256: {}", status.sha256);
+                        }
+                        let _ = control::broadcast_update_hint(
+                            &status.latest_version,
+                            &status.release_url,
+                            &status.sha256,
+                            &status.notes,
+                        )
+                        .await;
+                    } else {
+                        println!(
+                            "Up to date: v{} (latest v{})",
+                            status.current_version, status.latest_version
+                        );
+                    }
+                }
+                "verify" => {
+                    let file_path = args
+                        .next()
+                        .context("usage: conduit-daemon update verify <file> <sha256>")?;
+                    let expected = args
+                        .next()
+                        .context("usage: conduit-daemon update verify <file> <sha256>")?;
+                    if args.next().is_some() {
+                        bail!("usage: conduit-daemon update verify <file> <sha256>");
+                    }
+                    let actual = update::verify_file_sha256(
+                        Path::new(&file_path),
+                        &expected.to_string_lossy(),
+                    )?;
+                    println!("Verified SHA-256: {actual}");
+                }
+                _ => bail!("usage: conduit-daemon update <check|verify <file> <sha256>>"),
+            }
+            return Ok(());
+        }
         if command == "status" && args.next().is_none() {
             let dir = config_dir()?;
             // The daemon itself owns 0.0.0.0:41112. Binding that exact address/port is a
@@ -858,6 +937,8 @@ async fn run() -> Result<()> {
     // it, so a share never lands on whichever peer happened to connect first.
     let (share_tx, _) = broadcast::channel::<control::SharedUrlRequest>(16);
     let control_share_tx = share_tx.clone();
+    let (update_hint_tx, _) = broadcast::channel::<control::UpdateHintRequest>(8);
+    let control_update_hint_tx = update_hint_tx.clone();
     let (task_notify_tx, _) = broadcast::channel::<control::TaskNotifyRequest>(32);
     let control_task_notify_tx = task_notify_tx.clone();
     let (notif_control_tx, _) = broadcast::channel::<control::NotifControlRequest>(32);
@@ -919,6 +1000,7 @@ async fn run() -> Result<()> {
             reload_tx,
             pair_tx,
             control_share_tx,
+            control_update_hint_tx,
             control_task_notify_tx,
             control_notif_control_tx,
             control_toasts,
@@ -1383,7 +1465,8 @@ async fn run() -> Result<()> {
             }
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
-                ConnectionArrival::Socket(stream, peer, "lan", None)
+                let via = if peer.ip().is_loopback() { "usb" } else { "lan" };
+                ConnectionArrival::Socket(stream, peer, via, None)
             }
             Some(arrival) = relay_rx.recv() => {
                 let Ok(peer) = arrival.stream.peer_addr() else { continue; };
@@ -1588,6 +1671,7 @@ async fn run() -> Result<()> {
         let toast_action_tx = toast_action_tx.clone();
         let pair_session_tx = pair_session_tx.clone();
         let share_tx = share_tx.clone();
+        let update_hint_tx = update_hint_tx.clone();
         let task_notify_tx = task_notify_tx.clone();
         let notif_control_tx = notif_control_tx.clone();
         let data_dir = dir.clone();
@@ -1617,6 +1701,7 @@ async fn run() -> Result<()> {
                 &toast_action_tx,
                 &pair_session_tx,
                 &share_tx,
+                &update_hint_tx,
                 &task_notify_tx,
                 &notif_control_tx,
                 &end_tx,
@@ -1911,6 +1996,7 @@ async fn serve(
     toast_action_tx: &broadcast::Sender<pb::NotifAction>,
     pair_session_tx: &broadcast::Sender<control::PairAction>,
     share_tx: &broadcast::Sender<control::SharedUrlRequest>,
+    update_hint_tx: &broadcast::Sender<control::UpdateHintRequest>,
     task_notify_tx: &broadcast::Sender<control::TaskNotifyRequest>,
     notif_control_tx: &broadcast::Sender<control::NotifControlRequest>,
     end_tx: &mpsc::UnboundedSender<DaemonEvent>,
@@ -1958,6 +2044,7 @@ async fn serve(
     let mut pair_actions = pair_session_tx.subscribe();
     // A shared page is addressed to one peer; every other live session ignores it.
     let mut shared_urls = share_tx.subscribe();
+    let mut update_hints = update_hint_tx.subscribe();
     let mut task_notifies = task_notify_tx.subscribe();
     let mut notif_controls = notif_control_tx.subscribe();
     // At most one image in flight, and it dies with the session: a peer that vanishes
@@ -2500,6 +2587,27 @@ async fn serve(
                             bail!("this device was forgotten");
                         }
                     }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+                continue;
+            }
+            hint = update_hints.recv(), if !heartbeat.awaiting_pong() && control_ready => {
+                match hint {
+                    Ok(hint) => {
+                        let msg = pb::UpdateHint {
+                            version: hint.version,
+                            release_url: hint.release_url,
+                            sha256: hint.sha256,
+                            notes: hint.notes,
+                            source_platform: "windows".into(),
+                            timestamp_ms: now_ms(),
+                        };
+                        session
+                            .send(&mut stream, pb::Kind::UpdateHint, &msg.encode_to_vec())
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {}
                 }
                 continue;
@@ -3077,6 +3185,26 @@ async fn serve(
                     sending = Some(transfer::Sending::start(request));
                 }
             }
+            pb::Kind::UpdateHint => {
+                let Ok(hint) = pb::UpdateHint::decode(&envelope.payload[..]) else {
+                    warn!("malformed update hint dropped");
+                    continue;
+                };
+                match update::record_peer_hint(data_dir, &hint) {
+                    Ok(Some(status)) => {
+                        info!(version = %status.latest_version, source = %status.source, "received newer peer update hint");
+                        if let Some(toasts) = toasts {
+                            toasts.post(toast::Cmd::SharedUrl {
+                                url: status.release_url,
+                                title: format!("Conduit v{} available", status.latest_version),
+                                source: "Update".into(),
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => warn!(error = %err, "rejected peer update hint"),
+                }
+            }
             other => warn!(?other, "unhandled kind"),
         }
     }
@@ -3315,12 +3443,17 @@ fn replaces_session(
     if existing_has_active_transfer {
         return false;
     }
-    // LAN always outranks relay, in both directions: a relay candidate never displaces a healthy
-    // LAN session and vice versa.
-    if existing_path != "lan" && candidate_path == "lan" {
+    // USB outranks LAN, which outranks Relay: a lower-ranked candidate never displaces a
+    // healthy higher-ranked session, and a higher-ranked candidate upgrades cleanly.
+    let rank = |p: &str| match p {
+        "usb" => 3u8,
+        "lan" => 2u8,
+        _ => 1u8,
+    };
+    if rank(candidate_path) > rank(existing_path) {
         return true;
     }
-    if existing_path == "lan" && candidate_path != "lan" {
+    if rank(candidate_path) < rank(existing_path) {
         return false;
     }
     if existing_path == candidate_path && existing_initiator != candidate_initiator {

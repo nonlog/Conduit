@@ -8,7 +8,10 @@ import android.app.Service
 import android.app.WallpaperManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -28,6 +31,7 @@ import com.conduit.sync.proto.NotifRemove
 import com.conduit.sync.proto.TaskNotify
 import com.conduit.sync.proto.PeerInfo
 import com.conduit.sync.proto.PeerRoster
+import com.conduit.sync.proto.UpdateHint
 import java.io.File
 import java.io.FileInputStream
 import java.io.FilterInputStream
@@ -239,6 +243,8 @@ internal fun serviceStartMayRedial(
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
 const val ACTION_SET_DEVICE_FEATURE = "com.conduit.sync.SET_DEVICE_FEATURE"
+const val ACTION_CONNECT_USB = "com.conduit.sync.CONNECT_USB"
+const val ACTION_BROADCAST_UPDATE_HINT = "com.conduit.sync.BROADCAST_UPDATE_HINT"
 const val EXTRA_FEATURE = "feature"
 const val FEATURE_NOTIFICATIONS = "notifications"
 const val FEATURE_CLIPBOARD = "clipboard"
@@ -1097,6 +1103,11 @@ class SyncService : Service() {
                         main.post { Settings.setNotificationAppMuted(mute.getPackage(), mute.muted) }
                     }
 
+                    override fun onUpdateHint(hint: UpdateHint) {
+                        val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull().orEmpty()
+                        UpdateChecker.recordPeerHint(version, hint)
+                    }
+
                     override fun onTaskNotify(task: TaskNotify) {
                         main.post {
                             if (!destroyed) {
@@ -1271,8 +1282,37 @@ class SyncService : Service() {
                 .build(),
             physicalLanNetworks,
         )
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbPowerReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED), RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(usbPowerReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED))
+        }
         if (Settings.linkWanted) companions.reconnectAll()
     }
+
+    private val usbPowerReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != Intent.ACTION_POWER_CONNECTED) return
+                if (destroyed || !Settings.linkWanted || knownPeer == null || primaryPaused()) return
+                if (LinkStatus.state == LinkState.Connected && LinkStatus.path == "USB") return
+                queueIo.execute {
+                    if (destroyed) return@execute
+                    if (ConnectionDoctor.probeLoopbackPort(PORT, 350)) {
+                        main.post {
+                            if (!destroyed && Settings.linkWanted && !primaryPaused() && link.disconnectIfTransfersIdle()) {
+                                cancelRetry()
+                                discovery.stop()
+                                clearRelayPlan()
+                                LinkStatus.path = "USB"
+                                link.connect(InetSocketAddress("127.0.0.1", PORT))
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
     override fun onStartCommand(
         intent: Intent?,
@@ -1411,10 +1451,32 @@ class SyncService : Service() {
                 onShare(intent)
             }
 
+            intent?.action == ACTION_CONNECT_USB -> {
+                Settings.linkWanted = true
+                cancelRetry()
+                discovery.stop()
+                clearRelayPlan()
+                link.disconnect()
+                LinkStatus.path = "USB"
+                link.connect(InetSocketAddress("127.0.0.1", PORT))
+            }
+
+            intent?.action == ACTION_BROADCAST_UPDATE_HINT -> {
+                val version = intent.getStringExtra("version").orEmpty()
+                val releaseUrl = intent.getStringExtra("release_url").orEmpty()
+                val sha256 = intent.getStringExtra("sha256").orEmpty()
+                val notes = intent.getStringExtra("notes").orEmpty()
+                if (UpdateChecker.parseSemver(version) != null && UpdateChecker.isValidReleaseUrl(releaseUrl)) {
+                    connectedLinks().forEach { (_, peerLink) ->
+                        peerLink.sendUpdateHint(version, releaseUrl, sha256, notes)
+                    }
+                }
+            }
+
             host != null -> {
                 Settings.linkWanted = true
                 cancelRetry()
-                LinkStatus.path = "Direct"
+                LinkStatus.path = if (host == "127.0.0.1" || host == "localhost") "USB" else "Direct"
                 link.connect(InetSocketAddress(host, intent.getIntExtra("port", PORT)))
             }
 
@@ -1481,6 +1543,7 @@ class SyncService : Service() {
         setSyncObserversActive(false)
         runCatching { connectivity.unregisterNetworkCallback(network) }
         runCatching { connectivity.unregisterNetworkCallback(physicalLanNetworks) }
+        runCatching { unregisterReceiver(usbPowerReceiver) }
         discovery.stop()
         queueIo.shutdownNow()
         link.close()
