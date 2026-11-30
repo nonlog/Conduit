@@ -34,7 +34,7 @@ object ConnectionDoctor {
             }
         }.getOrDefault(false)
 
-    fun evaluate(
+    internal fun evaluate(
         linkState: LinkState,
         linkPath: String?,
         paired: Boolean,
@@ -79,7 +79,7 @@ object ConnectionDoctor {
         return out
     }
 
-    fun runAsync(
+    internal fun runAsync(
         context: Context,
         linkState: LinkState,
         linkPath: String?,

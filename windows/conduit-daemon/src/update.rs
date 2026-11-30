@@ -136,7 +136,9 @@ fn curl_get(url: &str, proxy: Option<&str>, max_bytes: usize) -> Result<String> 
         cmd.args(["--proxy", proxy]);
     }
     cmd.arg(url);
-    let output = cmd.output().context("running curl.exe for GitHub Releases")?;
+    let output = cmd
+        .output()
+        .context("running curl.exe for GitHub Releases")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         bail!(
@@ -613,11 +615,8 @@ mod tests {
 
     #[test]
     fn peer_update_hint_rejects_untrusted_url_and_persists_newer_release() {
-        let dir = std::env::temp_dir().join(format!(
-            "conduit-upd-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("conduit-upd-{}-{}", std::process::id(), now_ms()));
         let bad = pb::UpdateHint {
             version: "9.9.9".into(),
             release_url: "https://attacker.test/conduit".into(),
