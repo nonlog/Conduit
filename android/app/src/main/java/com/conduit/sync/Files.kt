@@ -464,11 +464,14 @@ object Files {
     /** Sanitises a peer-supplied POSIX relative path (including filename) into a safe Downloads subfolder. */
     internal fun sanitiseRelativeDir(raw: String): String {
         if (raw.isBlank()) return ""
-        val parts = raw.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+        val norm = raw.replace('\\', '/')
+        if (norm.startsWith("/") || norm.contains('\u0000')) return ""
+        val parts = norm.split('/').filter { it.isNotEmpty() }
         if (parts.size <= 1) return ""
+        if (parts.any { it == ".." || it == "." || it.contains(':') }) return ""
         val dirs = parts.dropLast(1).mapNotNull { seg ->
             val cleaned = safeName(seg)
-            cleaned.takeIf { it.isNotEmpty() && it != "." && it != ".." && it != "file" || seg == "file" }?.take(80)
+            cleaned.takeIf { it.isNotEmpty() && it != "." && it != ".." && (it != "file" || seg == "file") }?.take(80)
         }.take(8)
         if (dirs.isEmpty()) return ""
         val joined = "Conduit/" + dirs.joinToString("/") + "/"

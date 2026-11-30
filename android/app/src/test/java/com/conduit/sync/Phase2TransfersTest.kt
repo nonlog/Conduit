@@ -75,7 +75,7 @@ class Phase2TransfersTest {
         assertEquals("Conduit/project/src/", Files.sanitiseRelativeDir("project/src/main.rs"))
         assertEquals("", Files.sanitiseRelativeDir("plain.txt"))
         assertEquals("", Files.sanitiseRelativeDir("../../etc/passwd"))
-        assertEquals("Conduit/docs/", Files.sanitiseRelativeDir("docs\report.pdf"))
+        assertEquals("Conduit/docs/", Files.sanitiseRelativeDir("docs\\report.pdf"))
     }
 
     @Test

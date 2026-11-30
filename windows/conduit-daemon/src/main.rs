@@ -3089,9 +3089,9 @@ async fn serve(
             {
                 let _ = offline_queue.enqueue_file(
                     Some(&remote_id),
-                    active.request.path,
-                    active.request.relative_path,
-                    Some(active.request.resume_token),
+                    active.request.path.clone(),
+                    active.request.relative_path.clone(),
+                    Some(active.request.resume_token.clone()),
                 );
             }
         }
