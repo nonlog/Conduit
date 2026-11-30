@@ -161,10 +161,10 @@ object Files {
                 .setTotalBytes(meta.size).setChunkSize(CHUNK).setChunkCount(chunkCount(meta.size))
                 .setTransferId(id).setTimestampMs(System.currentTimeMillis())
                 .apply {
-                    if (sha256.size == 32) setSha256(ByteString.copyFrom(sha256))
-                    if (relativePath.isNotBlank()) setRelativePath(relativePath.take(240))
-                    if (resumeToken.size in 8..32) setResumeToken(ByteString.copyFrom(resumeToken))
-                    if (startOffset > 0L) setStartOffset(startOffset)
+                    if (this@Outgoing.sha256.size == 32) setSha256(ByteString.copyFrom(this@Outgoing.sha256))
+                    if (this@Outgoing.relativePath.isNotBlank()) setRelativePath(this@Outgoing.relativePath.take(240))
+                    if (this@Outgoing.resumeToken.size in 8..32) setResumeToken(ByteString.copyFrom(this@Outgoing.resumeToken))
+                    if (this@Outgoing.startOffset > 0L) setStartOffset(this@Outgoing.startOffset)
                 }.build()
         }
 

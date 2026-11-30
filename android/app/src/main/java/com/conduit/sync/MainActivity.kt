@@ -297,90 +297,6 @@ class MainActivity : ComponentActivity() {
                                 .setAction(ACTION_CLEAR_OFFLINE_QUEUE),
                         )
                     },
-                    onPauseTransfer = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_PAUSE_TRANSFER)
-                                .putExtra(EXTRA_TRANSFER_ID, id),
-                        )
-                    },
-                    onResumeTransfer = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_RESUME_TRANSFER)
-                                .putExtra(EXTRA_TRANSFER_ID, id),
-                        )
-                    },
-                    offlineQueue = OfflineQueueState.items,
-                    onRemoveQueued = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_REMOVE_OFFLINE_ITEM)
-                                .putExtra(EXTRA_OFFLINE_ITEM_ID, id),
-                        )
-                    },
-                    onClearQueued = {
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_CLEAR_OFFLINE_QUEUE),
-                        )
-                    },
-                    onPauseTransfer = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_PAUSE_TRANSFER)
-                                .putExtra(EXTRA_TRANSFER_ID, id),
-                        )
-                    },
-                    onResumeTransfer = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_RESUME_TRANSFER)
-                                .putExtra(EXTRA_TRANSFER_ID, id),
-                        )
-                    },
-                    offlineQueue = OfflineQueueState.items,
-                    onRemoveQueued = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_REMOVE_OFFLINE_ITEM)
-                                .putExtra(EXTRA_OFFLINE_ITEM_ID, id),
-                        )
-                    },
-                    onClearQueued = {
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_CLEAR_OFFLINE_QUEUE),
-                        )
-                    },
-                    onPauseTransfer = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_PAUSE_TRANSFER)
-                                .putExtra(EXTRA_TRANSFER_ID, id),
-                        )
-                    },
-                    onResumeTransfer = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_RESUME_TRANSFER)
-                                .putExtra(EXTRA_TRANSFER_ID, id),
-                        )
-                    },
-                    offlineQueue = OfflineQueueState.items,
-                    onRemoveQueued = { id ->
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_REMOVE_OFFLINE_ITEM)
-                                .putExtra(EXTRA_OFFLINE_ITEM_ID, id),
-                        )
-                    },
-                    onClearQueued = {
-                        startService(
-                            Intent(this, SyncService::class.java)
-                                .setAction(ACTION_CLEAR_OFFLINE_QUEUE),
-                        )
-                    },
                     hideNotifications = Settings.hideNotificationContent,
                     onHideNotifications = { Settings.hideNotificationContent = it },
                     clipboardMode = clipboardMode,
@@ -745,6 +661,11 @@ internal fun ConduitApp(
     onForgetDevice: (String) -> Unit = {},
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    onPauseTransfer: (String) -> Unit = {},
+    onResumeTransfer: (String) -> Unit = {},
+    offlineQueue: List<OfflineItem> = emptyList(),
+    onRemoveQueued: (String) -> Unit = {},
+    onClearQueued: () -> Unit = {},
 ) {
     val selected = resolveActiveDevice(devices, selectedDeviceId, pairedDeviceId)
     val effectivePeer = selected?.name?.ifBlank { "Desktop" } ?: peerName

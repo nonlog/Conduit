@@ -1170,13 +1170,12 @@ class Link(
                 val found = partialsDir?.let { dir ->
                     Files.Incoming.queryPartial(dir, query.resumeToken.toByteArray(), query.totalBytes, query.chunkSize)
                 }
-                val reply = FileResumeReply.newBuilder().setTransferId(query.transferId).apply {
+                val reply = FileResumeReply.newBuilder().setResumeToken(query.resumeToken).apply {
                     if (found != null) {
-                        setAccepted(true)
-                        setResumeOffset(found.first)
+                        setOffset(found.first)
                         setLastChunkSha256(ByteString.copyFrom(found.second))
                     } else {
-                        setAccepted(false)
+                        setOffset(0L)
                     }
                 }.build()
                 control(owner, priority = true) { it.send(Kind.FILE_RESUME_REPLY, reply.toByteArray()) }

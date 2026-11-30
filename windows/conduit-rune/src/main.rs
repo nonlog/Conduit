@@ -1876,7 +1876,7 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
                 .center_y()
                 .justify_between()
                 .child(heading(
-                    format!("Waiting to send ({})", ui.snap.offline_queue.len()),
+                    &format!("Waiting to send ({})", ui.snap.offline_queue.len()),
                     paint,
                 ))
                 .child(button("clear-offline-queue", "Clear", paint, false, |ui| {
@@ -3107,7 +3107,7 @@ fn settings(ui: &Ui, paint: Paint) -> El {
             ))
             .child(if ui.snap.settings.localsend_enabled {
                 let mut ls_col = col().w_full().gap(8.0).child(heading(
-                    format!("LocalSend peers ({})", ui.snap.localsend_peers.len()),
+                    &format!("LocalSend peers ({})", ui.snap.localsend_peers.len()),
                     paint,
                 ));
                 if ui.snap.localsend_peers.is_empty() {

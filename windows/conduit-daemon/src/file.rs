@@ -832,7 +832,8 @@ fn prune_partials(partials_dir: &Path, keep: usize) {
         return;
     }
     parts.sort_by_key(|(m, _)| *m);
-    for (_, p) in parts.into_iter().take(parts.len().saturating_sub(keep)) {
+    let drop_count = parts.len().saturating_sub(keep);
+    for (_, p) in parts.into_iter().take(drop_count) {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("meta"));
     }

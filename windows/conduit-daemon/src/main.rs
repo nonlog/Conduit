@@ -2006,9 +2006,17 @@ async fn serve(
                 }
             }
             offline_queue::QueuedPayload::Url { url, title } => {
-                let share = pb::UrlShare { url, title };
+                let share = pb::SharedUrl {
+                    url,
+                    title,
+                    timestamp_ms: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    source_device: String::new(),
+                };
                 if session
-                    .send(&mut stream, pb::Kind::UrlShare, &share.encode_to_vec())
+                    .send(&mut stream, pb::Kind::SharedUrl, &share.encode_to_vec())
                     .await
                     .is_ok()
                 {
@@ -2084,7 +2092,6 @@ async fn serve(
                 let total = tokio::fs::metadata(&request.path).await.map(|m| m.len()).unwrap_or(0);
                 if resumable && !request.resume_token.is_empty() && total > 65536 && stream.control_ready() {
                     let query = pb::FileResumeQuery {
-                        transfer_id: request.id.clone(),
                         resume_token: request.resume_token.clone(),
                         total_bytes: total,
                         chunk_size: 32 * 1024,
@@ -3032,15 +3039,13 @@ async fn serve(
                 .flatten();
                 let reply = match found {
                     Some((offset, hash)) => pb::FileResumeReply {
-                        transfer_id: query.transfer_id,
-                        accepted: true,
-                        resume_offset: offset,
+                        resume_token: query.resume_token,
+                        offset,
                         last_chunk_sha256: hash,
                     },
                     None => pb::FileResumeReply {
-                        transfer_id: query.transfer_id,
-                        accepted: false,
-                        resume_offset: 0,
+                        resume_token: query.resume_token,
+                        offset: 0,
                         last_chunk_sha256: Vec::new(),
                     },
                 };
@@ -3052,11 +3057,11 @@ async fn serve(
                     warn!("malformed file resume reply dropped");
                     continue;
                 };
-                if pending_resume.as_ref().is_some_and(|(req, _)| req.id == reply.transfer_id) {
+                if pending_resume.as_ref().is_some_and(|(req, _)| req.resume_token == reply.resume_token) {
                     let (mut request, _) = pending_resume.take().unwrap();
-                    if reply.accepted && reply.resume_offset >= 32 * 1024 && reply.resume_offset % (32 * 1024) == 0 && reply.last_chunk_sha256.len() == 32 {
+                    if reply.offset >= 32 * 1024 && reply.offset % (32 * 1024) == 0 && reply.last_chunk_sha256.len() == 32 {
                         let p = request.path.clone();
-                        let off = reply.resume_offset;
+                        let off = reply.offset;
                         let expected = reply.last_chunk_sha256.clone();
                         let verified = tokio::task::spawn_blocking(move || {
                             file::compute_chunk_sha256(&p, off - 32 * 1024, 32 * 1024)
