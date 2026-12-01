@@ -5326,6 +5326,8 @@ fn qa_overview(ui: &mut Ui) {
         charging: false,
         ..Default::default()
     };
+    ui.snap.capabilities = bridge::default_capabilities();
+    ui.snap.plugins = bridge::default_plugin_slots();
     ui.snap.links = vec![bridge::SharedLink {
         id: "qa-link".into(),
         timestamp_ms: 1_793_889_000_000,

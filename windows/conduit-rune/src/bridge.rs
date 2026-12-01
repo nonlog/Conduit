@@ -715,7 +715,7 @@ fn parse_plugin_slot(line: &str) -> Option<PluginSlot> {
     })
 }
 
-fn default_plugin_slots() -> Vec<PluginSlot> {
+pub fn default_plugin_slots() -> Vec<PluginSlot> {
     let ver = env!("CARGO_PKG_VERSION");
     [
         (
@@ -780,7 +780,7 @@ fn parse_capability_item(line: &str) -> Option<CapabilityItem> {
     })
 }
 
-fn default_capabilities() -> Vec<CapabilityItem> {
+pub fn default_capabilities() -> Vec<CapabilityItem> {
     [
         (
             "clipboard.text",
