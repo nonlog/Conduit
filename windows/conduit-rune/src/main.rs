@@ -1761,7 +1761,7 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
                 .center_y()
                 .child(icon(&icons::SHIELD, 12.0).color(paint.accent))
                 .child(
-                    text(ui.snap.elevated.mode_label())
+                    text("Enhanced")
                         .font(rune::TextStyle::new(11.0, 600.0))
                         .color(paint.accent),
                 ),
@@ -4434,14 +4434,14 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
     let elev = &ui.snap.elevated;
     let mut status_pills = row().w_full().gap(8.0).center_y();
     for (label, ok) in [
-        ("Verification codes", elev.sensitive_notifications),
+        ("OTP codes", elev.sensitive_notifications),
         ("Background clipboard", elev.background_clipboard),
-        ("Unrestricted battery", elev.doze_whitelisted),
+        ("Battery sync", elev.doze_whitelisted),
     ] {
         status_pills = status_pills.child(tag(label, paint, ok));
     }
     if elev.shizuku_installed {
-        status_pills = status_pills.child(tag("Shizuku available", paint, true));
+        status_pills = status_pills.child(tag("Shizuku", paint, true));
     }
 
     let wireless_panel = if !ui.wireless_open {
@@ -4612,7 +4612,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .child(section_heading(
                         &icons::SHIELD,
                         "Enhanced phone access",
-                        "Copy verification codes and sync clipboard in the background without root",
+                        "Copy verification codes and sync clipboard in the background",
                         paint,
                     ))
                     .child(tag(elev.mode_label(), paint, elev.is_active())),
@@ -4676,13 +4676,18 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
             let installed = slot.installed;
             let state_label = if running {
                 "Active"
+            } else if installed && enabled && slot.peer_ready {
+                "Ready"
             } else if installed && enabled {
                 "Installed"
             } else if enabled {
                 "Enabled"
+            } else if slot.peer_ready {
+                "Phone ready"
             } else {
                 "Off"
             };
+            let state_good = running || enabled || slot.peer_ready;
             let clean_summary = if slot.summary.contains("ALPN")
                 || slot.summary.contains("sidecar")
                 || slot.summary.contains("store-clean")
@@ -4741,57 +4746,43 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                 .child(
                     row()
                         .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .min_w(0.0)
+                        .child(
+                            el().size(36.0, 36.0)
+                                .radius(10.0)
+                                .continuous_corners()
+                                .fill(if enabled {
+                                    paint.accent.alpha(0.15)
+                                } else {
+                                    paint.inset
+                                })
+                                .center()
+                                .child(icon(glyph, 18.0).color(if enabled {
+                                    paint.accent
+                                } else {
+                                    paint.subdued
+                                })),
+                        )
+                        .child(
+                            text(&slot.name)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .font(rune::TextStyle::new(13.5, 620.0))
+                                .color(paint.t.text)
+                                .truncate(),
+                        ),
+                )
+                .child(muted(clean_summary, paint).max_lines(2))
+                .child(
+                    row()
+                        .w_full()
                         .justify_between()
                         .center_y()
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .center_y()
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .child(
-                                    el().size(38.0, 38.0)
-                                        .radius(11.0)
-                                        .continuous_corners()
-                                        .fill(if enabled {
-                                            paint.accent.alpha(0.15)
-                                        } else {
-                                            paint.inset
-                                        })
-                                        .center()
-                                        .child(icon(glyph, 18.0).color(if enabled {
-                                            paint.accent
-                                        } else {
-                                            paint.subdued
-                                        })),
-                                )
-                                .child(
-                                    col()
-                                        .min_w(0.0)
-                                        .grow(1.0)
-                                        .gap(3.0)
-                                        .child(
-                                            text(&slot.name)
-                                                .font(rune::TextStyle::new(13.5, 620.0))
-                                                .color(paint.t.text)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            row()
-                                                .gap(6.0)
-                                                .center_y()
-                                                .child(tag(state_label, paint, running || enabled))
-                                                .child(if slot.peer_ready {
-                                                    tag("Ready on phone", paint, true)
-                                                } else {
-                                                    el()
-                                                }),
-                                        ),
-                                ),
-                        )
+                        .child(tag(state_label, paint, state_good))
                         .child(actions),
-                )
-                .child(muted(clean_summary, paint).max_lines(2));
+                );
             line = line.child(card_tile);
         }
         if !compact && chunk.len() == 1 {
