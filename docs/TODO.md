@@ -205,12 +205,12 @@ Tracked here so nothing approved in the product roadmap is dropped. Every item m
 - [x] **USB ADB tunnel direct transport:** Zero-radio high-bandwidth USB fallback reusing Conduit's Noise XX TCP listener via `adb reverse tcp:41112 tcp:41112` (`usb_adb.rs`, `conduit-daemon usb <status|setup|clear>`, `usb > lan > relay` session precedence, Android fast 1200ms loopback connect, event-driven `ACTION_POWER_CONNECTED` one-shot probe, Settings action). *Bluetooth offline fallback evaluation:* rejected for resident core because BLE GATT throughput is unsuitable for file transfer and maintaining BLE scan/advertising adds Android radio wakeups plus `BLUETOOTH_SCAN`/`BLUETOOTH_CONNECT` permissions; USB ADB loopback covers offline direct sync with zero radio cost.
 - [x] **In-app GitHub Releases update check:** Strictly on-demand GitHub Releases checker with strict URL allowlist (`https://github.com/nonlog/Conduit/releases/`), `SHA256SUMS` parsing & local SHA-256 file verification, and bidirectional `Kind.UPDATE_HINT = 42` peer signaling (`update.rs`, `UpdateChecker.kt`, Named Pipe `UPDATE_HINT_COMMAND`, Rune & Android Settings UI).
 
-### Phase 4 — Zero-idle-cost utilities
+### Phase 4 - Zero-idle-cost utilities (CI verified on `codex/phase4-utilities-and-surfaces`)
 
-- [ ] **Passive battery reporting & low/full alerts:** Event-driven Android battery/charging state reporting (threshold-based, zero polling).
-- [ ] **Find My Device (`device.ring`):** Ring phone/desktop even in silent mode.
-- [ ] **Richer Handoff:** Maps (`geo:`) and video URLs with playback timestamp.
-- [ ] **On-demand desktop surfaces in `conduit-rune`:** Command Palette (`Ctrl+Alt+Space`), slide-out Shelf (`Ctrl+Alt+S`), and unified searchable Timeline.
+- [x] **Passive battery reporting & low/full alerts:** Event-driven Android `ACTION_BATTERY_CHANGED` reporting (`Kind.DEVICE_BATTERY = 43`, `BatteryReporter.kt` threshold-gated >=5% / charging / <=20% / 100% / connect, zero polling), Windows `battery.rs` (atomic `battery.txt`, hysteresis low/full toasts, CLI `conduit-daemon battery`), and `conduit-rune` Overview battery pill.
+- [x] **Find My Device (`device.ring`):** Bidirectional `Kind.DEVICE_RING = 44` audible ringer bypassing silent/vibrate mode on Android via `AudioAttributes.USAGE_ALARM` (5-60s bounded duration, lazy main `Handler` init for plain JVM unit tests, Stop ringing notification action, Settings Find My PC entry in `DeviceRinger.kt` / `MainActivity.kt`) and Windows audible alert (`ring.rs`, CLI `conduit-daemon ring`, Rune Ring phone button & Command Palette).
+- [x] **Richer Handoff:** Bidirectional `SHARED_URL` support with `geo:` map coordinates (native Maps intent on Android, Google Maps web URL on Windows) and playback timestamp enrichment (`url --at <mm:ss|secs>`, YouTube/Bilibili/Twitch/Vimeo timestamp titles in `handoff.rs` & `HandoffLinks.kt`).
+- [x] **On-demand desktop surfaces in `conduit-rune`:** Zero-polling Win32 `RegisterHotKey` surfaces (`window_chrome.rs` + `surfaces.rs`): searchable Command Palette (`Ctrl+Alt+Space`), drag-and-drop Slide-out Shelf with batch Send all (`Ctrl+Alt+S`), and unified searchable `Page::Timeline` (`Ctrl+8`) with category filter pills.
 
 ### Phase 5 — Non-root Elevated mode & out-of-process plugin architecture
 
