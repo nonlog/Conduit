@@ -6402,10 +6402,9 @@ mod tests {
         let mut rt = Runtime::new(overview_ui, view, (1020.0, 605.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.find("phone-elevated").is_some());
-        rt.key(KeyEvent {
-            key: Key::Command('9'),
-            mods: rune::Mods::default(),
-        });
+        let (nx, ny) = rt.find("nav-Extensions").expect("extensions nav");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.page, Page::Extensions);
     }
