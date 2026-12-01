@@ -31,7 +31,7 @@ internal object DeviceRinger {
     private const val CHANNEL_ID = "conduit_find_device"
     private const val NOTIFICATION_ID = 29_901
 
-    private val main = Handler(Looper.getMainLooper())
+    private val main by lazy { Handler(Looper.getMainLooper()) }
     private val lock = Any()
     private var activeRingtone: Ringtone? = null
     private var stopTask: Runnable? = null
