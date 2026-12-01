@@ -27,6 +27,8 @@ import com.conduit.sync.proto.PairRequest
 import com.conduit.sync.proto.PairResponse
 import com.conduit.sync.proto.PeerRoster
 import com.conduit.sync.proto.SharedUrl
+import com.conduit.sync.proto.DeviceBattery
+import com.conduit.sync.proto.DeviceRing
 import com.conduit.sync.proto.UpdateHint
 import com.conduit.sync.proto.WallpaperPreview
 import com.google.protobuf.ByteString
@@ -229,6 +231,12 @@ class Link(
 
         /** Optional peer update hint pointing to a newer Conduit GitHub release. */
         fun onUpdateHint(hint: UpdateHint) {}
+
+        /** Incoming handoff page/map/timestamped video from paired desktop. */
+        fun onSharedUrl(shared: SharedUrl) {}
+
+        /** Incoming Find My Phone ring / stop request from paired desktop. */
+        fun onDeviceRing(ring: DeviceRing) {}
 
         /**
          * A session that was actually up has gone. A dial that never completed its
@@ -848,6 +856,42 @@ class Link(
         send(Kind.UPDATE_HINT, hint.toByteArray(), "update hint")
     }
 
+    fun sendDeviceBattery(
+        level: Int,
+        charging: Boolean,
+        plugged: String,
+        temperatureTenthsC: Int,
+    ) {
+        val msg =
+            DeviceBattery
+                .newBuilder()
+                .setLevel(level.coerceIn(0, 100))
+                .setCharging(charging)
+                .setPlugged(plugged)
+                .setTemperatureTenthsC(temperatureTenthsC)
+                .setTimestampMs(System.currentTimeMillis())
+                .build()
+        send(Kind.DEVICE_BATTERY, msg.toByteArray(), "device battery")
+    }
+
+    fun sendDeviceRing(
+        stop: Boolean,
+        durationSecs: Int,
+        reason: String,
+        sourceName: String,
+    ) {
+        val msg =
+            DeviceRing
+                .newBuilder()
+                .setStop(stop)
+                .setDurationSecs(durationSecs.coerceIn(0, 60))
+                .setReason(reason.take(200))
+                .setSourceName(sourceName.take(64))
+                .setTimestampMs(System.currentTimeMillis())
+                .build()
+        send(Kind.DEVICE_RING, msg.toByteArray(), "device ring")
+    }
+
     /** The phone owns the roster; a desktop only ever receives it on this authenticated channel. */
     fun sendRoster(roster: PeerRoster): Boolean {
         val owner = current?.takeIf { it.authenticated && usable(it) } ?: return false
@@ -1209,8 +1253,16 @@ class Link(
                 Log.d(TAG, "received file resume reply")
             }
 
+            Kind.SHARED_URL -> {
+                events.onSharedUrl(SharedUrl.parseFrom(envelope.payload))
+            }
+
             Kind.UPDATE_HINT -> {
                 events.onUpdateHint(UpdateHint.parseFrom(envelope.payload))
+            }
+
+            Kind.DEVICE_RING -> {
+                events.onDeviceRing(DeviceRing.parseFrom(envelope.payload))
             }
 
             else -> {

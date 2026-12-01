@@ -6,6 +6,7 @@ mod notices;
 mod notification_time;
 mod pairing_qr;
 mod smooth_scroll;
+mod surfaces;
 mod window_chrome;
 #[cfg(windows)]
 mod window_icon;
@@ -23,6 +24,7 @@ use rune::{Env, Runtime};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use surfaces::{PaletteAction, ShelfItem, TimelineFilter, TimelineKind};
 
 const PREVIEW_TITLE: &str = "Conduit Rune Preview";
 const STABLE_TITLE: &str = "Conduit — Rune";
@@ -134,6 +136,7 @@ enum Page {
     Transfers,
     Notifications,
     Links,
+    Timeline,
     Pairing,
     Settings,
     About,
@@ -141,11 +144,12 @@ enum Page {
 
 impl Page {
     #[cfg(test)]
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 8] = [
         Page::Overview,
         Page::Transfers,
         Page::Notifications,
         Page::Links,
+        Page::Timeline,
         Page::Pairing,
         Page::Settings,
         Page::About,
@@ -157,6 +161,7 @@ impl Page {
             Page::Transfers => "Transfers",
             Page::Notifications => "Notifications",
             Page::Links => "Shared links",
+            Page::Timeline => "Timeline",
             Page::Pairing => "Pairing",
             Page::Settings => "Settings",
             Page::About => "About",
@@ -169,6 +174,7 @@ impl Page {
             Page::Transfers => &icons::TRANSFER,
             Page::Notifications => &icons::BELL,
             Page::Links => &icons::LINK,
+            Page::Timeline => &icons::FILE_TEXT,
             Page::Pairing => &icons::QR_CODE,
             Page::Settings => &icons::SETTINGS,
             Page::About => &icons::INFO,
@@ -235,6 +241,12 @@ struct Ui {
     busy: bool,
     link_busy: bool,
     drop_over: bool,
+    palette_open: bool,
+    palette_query: TextEdit,
+    shelf_open: bool,
+    shelf_items: Vec<ShelfItem>,
+    shelf_link: TextEdit,
+    timeline_filter: TimelineFilter,
 }
 
 impl Ui {
@@ -286,6 +298,12 @@ impl Ui {
             busy: false,
             link_busy: false,
             drop_over: false,
+            palette_open: false,
+            palette_query: TextEdit::new(""),
+            shelf_open: false,
+            shelf_items: Vec::new(),
+            shelf_link: TextEdit::new(""),
+            timeline_filter: TimelineFilter::All,
         }
     }
 
@@ -833,6 +851,10 @@ impl Ui {
     }
 
     fn send_dropped(&mut self, files: &[PathBuf]) {
+        if self.shelf_open {
+            self.stage_shelf_files(files);
+            return;
+        }
         let files = files.to_vec();
         if files.is_empty() {
             return;
@@ -860,6 +882,176 @@ impl Ui {
                 Err(failures.join("; "))
             }
         });
+    }
+
+    fn toggle_palette(&mut self) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.palette_query.replace_text("");
+        }
+    }
+
+    fn toggle_shelf(&mut self) {
+        self.shelf_open = !self.shelf_open;
+    }
+
+    fn stage_shelf_files(&mut self, files: &[PathBuf]) {
+        let added = surfaces::stage_files(&mut self.shelf_items, files);
+        if added > 0 {
+            self.show_notice(
+                format!(
+                    "Staged {added} item{} on the Shelf",
+                    if added == 1 { "" } else { "s" }
+                ),
+                NoticeKind::Success,
+            );
+        }
+    }
+
+    fn stage_shelf_link(&mut self) {
+        let raw = self.shelf_link.text.trim().to_owned();
+        match surfaces::stage_link(&mut self.shelf_items, &raw) {
+            Ok(true) => {
+                self.shelf_link.replace_text("");
+                self.show_notice("Link staged on the Shelf", NoticeKind::Success);
+            }
+            Ok(false) => {
+                self.show_notice("Link is already on the Shelf", NoticeKind::Error);
+            }
+            Err(err) => {
+                self.show_notice(err, NoticeKind::Error);
+            }
+        }
+    }
+
+    fn remove_shelf_item(&mut self, index: usize) {
+        if index < self.shelf_items.len() {
+            self.shelf_items.remove(index);
+        }
+    }
+
+    fn clear_shelf(&mut self) {
+        self.shelf_items.clear();
+    }
+
+    fn pick_shelf_files(&mut self) {
+        let handle = HANDLE.get().cloned();
+        std::thread::spawn(move || {
+            let Some(paths) = rfd::FileDialog::new()
+                .set_title("Stage files on Shelf")
+                .pick_files()
+            else {
+                return;
+            };
+            if let Some(handle) = handle {
+                handle.update(move |ui, tx| {
+                    ui.stage_shelf_files(&paths);
+                    tx.instant();
+                });
+            }
+        });
+    }
+
+    fn pick_shelf_folder(&mut self) {
+        let handle = HANDLE.get().cloned();
+        std::thread::spawn(move || {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Stage folder on Shelf")
+                .pick_folder()
+            else {
+                return;
+            };
+            if let Some(handle) = handle {
+                handle.update(move |ui, tx| {
+                    ui.stage_shelf_files(&[path]);
+                    tx.instant();
+                });
+            }
+        });
+    }
+
+    fn send_shelf_all(&mut self) {
+        if self.shelf_items.is_empty() {
+            self.show_notice("Shelf is empty", NoticeKind::Error);
+            return;
+        }
+        let items = std::mem::take(&mut self.shelf_items);
+        self.operation_as("Sending Shelf items", "Shelf items queued", move || {
+            let mut failures = Vec::new();
+            for item in items {
+                match item {
+                    ShelfItem::File(path) => {
+                        let handle = HANDLE.get().cloned();
+                        if let Err(err) =
+                            bridge::send_file_to_with_error(&path, None, move |error| {
+                                let next = bridge::snapshot();
+                                if let Some(handle) = handle {
+                                    handle.update(move |ui, _| {
+                                        ui.sync(next);
+                                        ui.show_notice(&error, NoticeKind::Error);
+                                    });
+                                }
+                            })
+                        {
+                            failures.push(err);
+                        }
+                    }
+                    ShelfItem::Link(url) => {
+                        if let Err(err) = bridge::share_url(&url, None) {
+                            failures.push(err);
+                        }
+                    }
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; "))
+            }
+        });
+    }
+
+    fn ring_phone(&mut self, stop: bool) {
+        let title = if stop {
+            "Stopping phone ring"
+        } else {
+            "Ringing paired phone"
+        };
+        let done = if stop {
+            "Stop ring signal sent"
+        } else {
+            "Ring signal sent to phone"
+        };
+        self.operation_as(title, done, move || bridge::ring_phone(stop, 15));
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction) {
+        self.palette_open = false;
+        match action {
+            PaletteAction::Navigate("overview") => self.navigate(Page::Overview),
+            PaletteAction::Navigate("transfers") => self.navigate(Page::Transfers),
+            PaletteAction::Navigate("notifications") => self.navigate(Page::Notifications),
+            PaletteAction::Navigate("links") => self.navigate(Page::Links),
+            PaletteAction::Navigate("timeline") => self.navigate(Page::Timeline),
+            PaletteAction::Navigate("pairing") => self.navigate(Page::Pairing),
+            PaletteAction::Navigate("settings") => self.navigate(Page::Settings),
+            PaletteAction::Navigate("about") => self.navigate(Page::About),
+            PaletteAction::Navigate(_) => self.navigate(Page::Overview),
+            PaletteAction::SendFile => self.open_picker(),
+            PaletteAction::SendFolder => self.open_folder_picker(),
+            PaletteAction::RingPhone => self.ring_phone(false),
+            PaletteAction::StopRingPhone => self.ring_phone(true),
+            PaletteAction::ToggleShelf => self.toggle_shelf(),
+            PaletteAction::OpenReceivedFolder => {
+                self.operation("Opening downloads", || bridge::open_folder("received"))
+            }
+            PaletteAction::ToggleConnection => self.toggle_connection(),
+            PaletteAction::RunDoctor => self.run_doctor(),
+            PaletteAction::CheckUpdates => self.check_updates(),
+            PaletteAction::OpenUrl(url) => {
+                self.operation("Opening link", move || bridge::open_external(&url))
+            }
+        }
     }
 
     fn confirm_action(&mut self, what: &str) -> bool {
@@ -1356,6 +1548,7 @@ fn sidebar(ui: &Ui, paint: Paint, compact: bool) -> El {
         Page::Transfers,
         Page::Notifications,
         Page::Links,
+        Page::Timeline,
     ] {
         menu = menu.child(nav(page, ui.page == page, collapsed, paint));
     }
@@ -1433,6 +1626,77 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
     } else {
         "Pair a phone or reconnect your device".into()
     };
+    let battery_pill = surfaces::battery_badge_text(&ui.snap.battery).map(|label| {
+        let low = surfaces::battery_is_low(&ui.snap.battery);
+        let tint = if low {
+            paint.danger
+        } else if ui.snap.battery.charging || ui.snap.battery.level >= 100 {
+            paint.green
+        } else {
+            paint.subdued
+        };
+        row()
+            .key("phone-battery")
+            .h(24.0)
+            .px(9.0)
+            .radius(8.0)
+            .continuous_corners()
+            .fill(if low || ui.snap.battery.charging {
+                tint.alpha(0.14)
+            } else {
+                paint.inset
+            })
+            .center_y()
+            .child(
+                text(label)
+                    .font(rune::TextStyle::new(11.0, 600.0))
+                    .color(tint),
+            )
+    });
+    let mut route_row =
+        row()
+            .key("connection-route")
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(
+                row()
+                    .h(24.0)
+                    .px(9.0)
+                    .gap(6.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(if conn.linked {
+                        paint.green.alpha(0.14)
+                    } else {
+                        paint.inset
+                    })
+                    .center_y()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(if conn.linked {
+                        paint.green
+                    } else {
+                        paint.faint
+                    }))
+                    .child(text(route).font(rune::TextStyle::new(11.0, 600.0)).color(
+                        if conn.linked {
+                            paint.green
+                        } else {
+                            paint.subdued
+                        },
+                    )),
+            );
+    if let Some(pill) = battery_pill {
+        route_row = route_row.child(pill);
+    }
+    route_row = route_row.child(
+        text(endpoint)
+            .grow(1.0)
+            .min_w(0.0)
+            .font(rune::TextStyle::new(11.0, 450.0))
+            .color(paint.faint)
+            .truncate_middle(),
+    );
     card(
         "connection",
         paint,
@@ -1452,50 +1716,7 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
                             .color(paint.t.text)
                             .truncate(),
                     )
-                    .child(
-                        row()
-                            .key("connection-route")
-                            .w_full()
-                            .min_w(0.0)
-                            .center_y()
-                            .gap(8.0)
-                            .child(
-                                row()
-                                    .h(24.0)
-                                    .px(9.0)
-                                    .gap(6.0)
-                                    .radius(8.0)
-                                    .continuous_corners()
-                                    .fill(if conn.linked {
-                                        paint.green.alpha(0.14)
-                                    } else {
-                                        paint.inset
-                                    })
-                                    .center_y()
-                                    .child(el().size(6.0, 6.0).radius(3.0).fill(if conn.linked {
-                                        paint.green
-                                    } else {
-                                        paint.faint
-                                    }))
-                                    .child(
-                                        text(route).font(rune::TextStyle::new(11.0, 600.0)).color(
-                                            if conn.linked {
-                                                paint.green
-                                            } else {
-                                                paint.subdued
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                text(endpoint)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .font(rune::TextStyle::new(11.0, 450.0))
-                                    .color(paint.faint)
-                                    .truncate_middle(),
-                            ),
-                    ),
+                    .child(route_row),
             )
             .child(
                 col()
@@ -1511,6 +1732,14 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .child(
                         row()
                             .gap(6.0)
+                            .child(action_button(
+                                "connection-ring",
+                                "Ring phone",
+                                Some(&icons::BELL),
+                                paint,
+                                false,
+                                |ui| ui.ring_phone(false),
+                            ))
                             .child(button("connection-pair", "Pairing", paint, false, |ui| {
                                 ui.navigate(Page::Pairing)
                             }))
@@ -3722,6 +3951,377 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
     )
 }
 
+fn timeline(ui: &Ui, paint: Paint) -> El {
+    let mut filter_bar = row().key("timeline-filters").gap(6.0).center_y();
+    for filter in TimelineFilter::ALL {
+        let active = ui.timeline_filter == filter;
+        filter_bar = filter_bar.child(button(
+            filter.key(),
+            filter.label(),
+            paint,
+            active,
+            move |ui| {
+                ui.timeline_filter = filter;
+            },
+        ));
+    }
+    let entries = surfaces::timeline_entries(&ui.snap, ui.timeline_filter, &ui.search.text);
+    let mut list = col().gap(8.0);
+    if entries.is_empty() {
+        list = list.child(empty_state(
+            if ui.search.text.trim().is_empty() {
+                "Timeline is empty"
+            } else {
+                "No matching timeline entries"
+            },
+            if ui.search.text.trim().is_empty() {
+                "Notifications, file transfers, and shared links will appear here together."
+            } else {
+                "Try another search term or switch the category filter."
+            },
+            &icons::FILE_TEXT,
+            paint,
+        ));
+    } else {
+        for entry in entries.into_iter().take(80) {
+            let glyph = match entry.kind {
+                TimelineKind::Notification => &icons::BELL,
+                TimelineKind::Transfer => &icons::TRANSFER,
+                TimelineKind::Link => &icons::LINK,
+            };
+            let stamp = if entry.kind != TimelineKind::Transfer && entry.timestamp_ms > 0 {
+                notification_time::format(entry.timestamp_ms).full
+            } else {
+                String::new()
+            };
+            let mut item_row = row()
+                .key(format!("timeline-{}", entry.id))
+                .w_full()
+                .padding(13.0)
+                .gap(12.0)
+                .center_y()
+                .radius(12.0)
+                .continuous_corners()
+                .fill(paint.block)
+                .hover(paint.hover_wash)
+                .child(
+                    el().size(34.0, 34.0)
+                        .radius(10.0)
+                        .continuous_corners()
+                        .fill(paint.inset)
+                        .center()
+                        .child(icon(glyph, 17.0).color(paint.subdued)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(entry.title)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .font(rune::TextStyle::new(13.0, 590.0))
+                                        .color(paint.t.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(if stamp.is_empty() {
+                                        entry.badge
+                                    } else {
+                                        format!("{} · {}", entry.badge, stamp)
+                                    })
+                                    .font(rune::TextStyle::new(11.0, 500.0))
+                                    .color(paint.faint),
+                                ),
+                        )
+                        .child(muted(entry.subtitle, paint).truncate()),
+                );
+            if let Some(url) = entry.url {
+                item_row = item_row.child(action_button(
+                    format!("timeline-open-{}", entry.id),
+                    "Open",
+                    Some(&icons::ARROW_UP_RIGHT),
+                    paint,
+                    false,
+                    move |ui| {
+                        let target = url.clone();
+                        ui.operation("Opening link", move || bridge::open_external(&target));
+                    },
+                ));
+            } else if entry.transfer_done
+                && let Some(name) = entry.transfer_name
+            {
+                item_row = item_row.child(button(
+                    format!("timeline-file-{}", entry.id),
+                    "Open file",
+                    paint,
+                    false,
+                    move |ui| {
+                        let target = name.clone();
+                        ui.operation("Opening file", move || bridge::open_received_file(&target));
+                    },
+                ));
+            }
+            list = list.child(item_row);
+        }
+    }
+    card(
+        "timeline",
+        paint,
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(section_heading(
+                        &icons::FILE_TEXT,
+                        "Unified timeline",
+                        "Search notifications, transfers, and handoff links in one stream",
+                        paint,
+                    ))
+                    .child(filter_bar),
+            )
+            .child(list),
+    )
+}
+
+fn command_palette_panel(ui: &Ui, paint: Paint) -> El {
+    let commands = surfaces::palette_items(&ui.palette_query.text, &ui.snap);
+    let mut list = col().w_full().gap(4.0);
+    if commands.is_empty() {
+        list = list.child(muted("No matching commands or links.", paint));
+    } else {
+        for item in commands {
+            let action = item.action.clone();
+            let mut entry = row()
+                .key(item.id)
+                .role("button")
+                .label(item.title.clone())
+                .focusable(true)
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(10.0)
+                .center_y()
+                .radius(10.0)
+                .continuous_corners()
+                .fill(paint.block)
+                .hover(paint.hover_wash)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(item.title)
+                                .font(rune::TextStyle::new(13.0, 590.0))
+                                .color(paint.t.text)
+                                .truncate(),
+                        )
+                        .child(muted(item.subtitle, paint).truncate()),
+                )
+                .on_press(move |ui: &mut Ui| ui.execute_palette_action(action.clone()));
+            if !item.shortcut.is_empty() {
+                entry = entry.child(
+                    row()
+                        .h(22.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .fill(paint.inset)
+                        .center_y()
+                        .child(
+                            text(item.shortcut)
+                                .font(rune::TextStyle::new(10.5, 560.0))
+                                .color(paint.subdued),
+                        ),
+                );
+            }
+            list = list.child(entry);
+        }
+    }
+    card(
+        "command-palette",
+        paint,
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .key("palette-input-box")
+                            .role("textbox")
+                            .grow(1.0)
+                            .h(36.0)
+                            .px(12.0)
+                            .center_y()
+                            .radius(10.0)
+                            .continuous_corners()
+                            .fill(paint.inset)
+                            .child(
+                                text_input(&ui.palette_query, type_::BODY)
+                                    .key("palette-input")
+                                    .w_full()
+                                    .single_line()
+                                    .placeholder(
+                                        "Type a command, page, or link (Ctrl+Alt+Space)...",
+                                        paint.t.text_secondary,
+                                    )
+                                    .color(paint.t.text)
+                                    .caret(paint.accent, paint.accent.alpha(0.22))
+                                    .on_edit(|ui: &mut Ui| &mut ui.palette_query),
+                            ),
+                    )
+                    .child(button("palette-close", "Close", paint, false, |ui| {
+                        ui.palette_open = false;
+                    })),
+            )
+            .child(list),
+    )
+}
+
+fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
+    let mut list = col().w_full().gap(6.0);
+    if ui.shelf_items.is_empty() {
+        list = list.child(tonal_block(paint, col().w_full().gap(6.0).child(heading("Stage items here", paint)).child(muted("Drop files anywhere while the Shelf is open, or add files, folders, and links below.", paint).max_lines(3))));
+    } else {
+        for (index, item) in ui.shelf_items.iter().enumerate() {
+            let glyph = match item {
+                ShelfItem::Link(_) => &icons::LINK,
+                ShelfItem::File(path) if path.is_dir() => &icons::FOLDER,
+                ShelfItem::File(path) => file_glyph(&path.to_string_lossy()),
+            };
+            list = list.child(
+                row()
+                    .key(format!("shelf-item-{index}"))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(9.0)
+                    .center_y()
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(paint.block)
+                    .child(icon(glyph, 16.0).color(paint.subdued))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(item.label())
+                                    .font(rune::TextStyle::new(12.5, 580.0))
+                                    .color(paint.t.text)
+                                    .truncate(),
+                            )
+                            .child(muted(item.subtitle(), paint).truncate_middle()),
+                    )
+                    .child(button(
+                        format!("shelf-remove-{index}"),
+                        "Remove",
+                        paint,
+                        false,
+                        move |ui| ui.remove_shelf_item(index),
+                    )),
+            );
+        }
+    }
+    col()
+        .key("shelf-drawer")
+        .w(300.0)
+        .h_full()
+        .padding(16.0)
+        .gap(12.0)
+        .fill(paint.card)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(heading(&format!("Shelf ({})", ui.shelf_items.len()), paint))
+                .child(button("shelf-close", "Close", paint, false, |ui| {
+                    ui.shelf_open = false;
+                })),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(button("shelf-add-files", "+ Files", paint, false, |ui| {
+                    ui.pick_shelf_files();
+                }))
+                .child(button("shelf-add-folder", "+ Folder", paint, false, |ui| {
+                    ui.pick_shelf_folder();
+                })),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    row()
+                        .role("textbox")
+                        .grow(1.0)
+                        .h(34.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(9.0)
+                        .continuous_corners()
+                        .fill(paint.inset)
+                        .child(
+                            text_input(&ui.shelf_link, type_::BODY)
+                                .key("shelf-link-input")
+                                .w_full()
+                                .single_line()
+                                .placeholder("https:// or geo:...", paint.t.text_secondary)
+                                .color(paint.t.text)
+                                .caret(paint.accent, paint.accent.alpha(0.22))
+                                .on_edit(|ui: &mut Ui| &mut ui.shelf_link),
+                        ),
+                )
+                .child(button("shelf-add-link", "Add", paint, false, |ui| {
+                    ui.stage_shelf_link();
+                })),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(action_button(
+                    "shelf-send-all",
+                    "Send all",
+                    Some(&icons::SEND),
+                    paint,
+                    true,
+                    |ui| ui.send_shelf_all(),
+                ))
+                .child(button("shelf-clear", "Clear", paint, false, |ui| {
+                    ui.clear_shelf();
+                })),
+        )
+}
+
 fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
     let mut body = col().key("page-content").w_full().min_w(0.0).gap(18.0);
     if ui.page == Page::Overview {
@@ -3735,6 +4335,7 @@ fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
             Page::Transfers => transfers(ui, paint),
             Page::Notifications => notifications(ui, paint),
             Page::Links => links(ui, paint),
+            Page::Timeline => timeline(ui, paint),
             Page::Pairing => pairing(ui, paint),
             Page::Settings => settings(ui, paint),
             Page::About => about(ui, paint),
@@ -3835,7 +4436,10 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         _ => window_material::effective_dark("system"),
     };
     let paint = Paint::new(dark).with_backdrop(ui.backdrop_active, ui.transparency);
-    let searchable = matches!(ui.page, Page::Transfers | Page::Notifications | Page::Links);
+    let searchable = matches!(
+        ui.page,
+        Page::Transfers | Page::Notifications | Page::Links | Page::Timeline
+    );
     let header_online = ui
         .snap
         .peers
@@ -3879,6 +4483,26 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 ),
         );
     }
+    let shelf_label = if ui.shelf_items.is_empty() {
+        "Shelf".to_owned()
+    } else {
+        format!("Shelf ({})", ui.shelf_items.len())
+    };
+    right = right
+        .child(button(
+            "header-palette",
+            "Palette",
+            paint,
+            ui.palette_open,
+            |ui| ui.toggle_palette(),
+        ))
+        .child(button(
+            "header-shelf",
+            shelf_label,
+            paint,
+            ui.shelf_open,
+            |ui| ui.toggle_shelf(),
+        ));
     let mut body = col()
         .key("main")
         .grow(1.0)
@@ -3902,6 +4526,9 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     if ui.page == Page::Notifications {
         body = body.child(notification_toolbar(ui, paint));
+    }
+    if ui.palette_open {
+        body = body.child(command_palette_panel(ui, paint));
     }
     if let Some(notice) = &ui.notice {
         let tint = if notice.kind == NoticeKind::Error {
@@ -3971,12 +4598,15 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             ui.motion_allowed,
         ),
     );
-    let shell_body = row()
+    let mut shell_body = row()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(sidebar(ui, paint, compact))
         .child(body);
+    if ui.shelf_open {
+        shell_body = shell_body.child(shelf_drawer(ui, paint));
+    }
     let mut root = col()
         .key("window")
         .role("window")
@@ -3995,8 +4625,18 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
 fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
     match event.key {
         Key::Escape => {
-            ui.confirm = None;
-            ui.dismiss_notice();
+            if ui.palette_open {
+                ui.palette_open = false;
+            } else if ui.shelf_open {
+                ui.shelf_open = false;
+            } else {
+                ui.confirm = None;
+                ui.dismiss_notice();
+            }
+            true
+        }
+        Key::Command('k') | Key::Command('K') => {
+            ui.toggle_palette();
             true
         }
         Key::Command('1') => {
@@ -4027,6 +4667,10 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
             ui.navigate(Page::About);
             true
         }
+        Key::Command('8') => {
+            ui.navigate(Page::Timeline);
+            true
+        }
         _ => false,
     }
 }
@@ -4041,11 +4685,29 @@ fn refresh_native_preferences(ui: &mut Ui, focused: bool, tx: &mut Tx) {
     }
 }
 
+#[cfg(windows)]
+fn on_global_hotkey(action: window_chrome::HotkeyAction) {
+    if let Some(handle) = HANDLE.get() {
+        handle.update(move |ui, tx| {
+            match action {
+                window_chrome::HotkeyAction::CommandPalette => {
+                    ui.palette_open = true;
+                    ui.palette_query.replace_text("");
+                }
+                window_chrome::HotkeyAction::Shelf => {
+                    ui.shelf_open = !ui.shelf_open;
+                }
+            }
+            tx.instant();
+        });
+    }
+}
+
 fn setup_native_window(window: &rune::WindowHandle) {
     #[cfg(windows)]
     let _ = window_icon::install(window);
     #[cfg(windows)]
-    if let Err(error) = window_chrome::install(window) {
+    if let Err(error) = window_chrome::install(window, on_global_hotkey) {
         eprintln!("Conduit native caption: {error}");
     }
     let active = window_material::install(
@@ -4151,8 +4813,15 @@ fn qa_overview(ui: &mut Ui) {
         title: "Project update".into(),
         body: "The review notes are ready to read.".into(),
     }];
+    ui.snap.battery = bridge::BatteryStatus {
+        known: true,
+        level: 84,
+        charging: false,
+        ..Default::default()
+    };
     ui.snap.links = vec![bridge::SharedLink {
         id: "qa-link".into(),
+        timestamp_ms: 1_793_889_000_000,
         title: "Conduit source code".into(),
         url: "https://github.com/nonlog/Conduit".into(),
         source: "Android phone".into(),
@@ -5134,5 +5803,33 @@ mod tests {
         assert!(!TransferFilter::Active.accepts(&t));
         assert_eq!(file_glyph("PHOTO.JPG").name, icons::FILE_IMAGE.name);
         assert_eq!(file_glyph("song.mp3").name, icons::FILE_AUDIO.name);
+    }
+
+    #[test]
+    fn phase4_surfaces_render_battery_palette_shelf_and_timeline() {
+        let mut ui = Ui::init();
+        qa_overview(&mut ui);
+        let mut rt = Runtime::new(ui, view, (1120.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("phone-battery").is_some());
+        assert!(rt.find("connection-ring").is_some());
+
+        let (px, py) = rt.find("header-palette").expect("palette button");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("command-palette").is_some());
+
+        let (sx, sy) = rt.find("header-shelf").expect("shelf button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("shelf-drawer").is_some());
+
+        let (tx, ty) = rt.find("nav-Timeline").expect("timeline nav");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("timeline").is_some());
     }
 }

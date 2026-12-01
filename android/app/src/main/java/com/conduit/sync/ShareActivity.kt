@@ -22,14 +22,7 @@ internal const val MAX_SHARE_FILES = 16
 internal fun <T> boundedShare(items: List<T>): List<T> = items.distinct().take(MAX_SHARE_FILES)
 
 /** A deliberate web-page share, not arbitrary clipboard text. */
-internal fun sharedWebUrl(text: String): String? {
-    val candidate = text.trim()
-    if (candidate.isEmpty() || candidate.length > 4096 || candidate.any { it.code < 0x20 }) return null
-    val uri = runCatching { URI(candidate) }.getOrNull() ?: return null
-    val scheme = uri.scheme?.lowercase()
-    if ((scheme != "http" && scheme != "https") || uri.rawAuthority.isNullOrBlank()) return null
-    return candidate
-}
+internal fun sharedWebUrl(text: String): String? = HandoffLinks.validateUrl(text)
 /**
  * Chrome can attach a preview image to an otherwise normal page share. That preview is auxiliary:
  * when the intent also carries a real http(s) URL plus page metadata, the URL is the user's payload.

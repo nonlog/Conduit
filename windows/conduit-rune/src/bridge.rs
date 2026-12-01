@@ -66,6 +66,7 @@ pub struct Notification {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct SharedLink {
     pub id: String,
+    pub timestamp_ms: u64,
     pub title: String,
     pub url: String,
     pub source: String,
@@ -151,6 +152,16 @@ pub struct UpdateStatus {
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
+pub struct BatteryStatus {
+    pub known: bool,
+    pub level: u32,
+    pub charging: bool,
+    pub plugged: String,
+    pub temperature_tenths_c: i32,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
     pub connection: Connection,
     pub pairing: Pairing,
@@ -163,6 +174,7 @@ pub struct Snapshot {
     pub doctor_checks: Vec<DoctorCheck>,
     pub usb_adb: UsbAdbStatus,
     pub update_status: UpdateStatus,
+    pub battery: BatteryStatus,
     pub peers: Vec<PeerDevice>,
     pub daemon_available: bool,
 }
@@ -592,6 +604,20 @@ fn parse_doctor_check(line: &str) -> Option<DoctorCheck> {
     })
 }
 
+fn parse_battery(map: &BTreeMap<String, String>) -> BatteryStatus {
+    let Some(level) = get(map, "level").parse::<u32>().ok() else {
+        return BatteryStatus::default();
+    };
+    BatteryStatus {
+        known: true,
+        level: level.min(100),
+        charging: get(map, "charging") == "true",
+        plugged: get(map, "plugged"),
+        temperature_tenths_c: get(map, "temperature_tenths_c").parse::<i32>().unwrap_or(0),
+        updated_at_ms: get(map, "updated_at_ms").parse::<u64>().unwrap_or(0),
+    }
+}
+
 fn parse_usb_adb(map: &BTreeMap<String, String>) -> UsbAdbStatus {
     UsbAdbStatus {
         adb_found: get(map, "adb_found") == "true",
@@ -855,6 +881,7 @@ pub fn snapshot() -> Snapshot {
                 }
                 Some(SharedLink {
                     id: format!("{timestamp}-{i}"),
+                    timestamp_ms: timestamp,
                     url: url.into(),
                     title: parts
                         .get(2)
@@ -888,6 +915,7 @@ pub fn snapshot() -> Snapshot {
             .collect(),
         usb_adb: parse_usb_adb(&kv(&dir.join("usb-adb.txt"))),
         update_status: parse_update_status(&kv(&dir.join("update-status.txt"))),
+        battery: parse_battery(&kv(&dir.join("battery.txt"))),
         peers,
         daemon_available: daemon_path().is_some(),
     }
@@ -991,8 +1019,12 @@ pub fn share_url(raw_url: &str, peer_id: Option<&str>) -> Result<(), String> {
     if url.is_empty() || url.len() > 2048 {
         return Err("Enter a web address to share".into());
     }
-    if !url::Url::parse(url).is_ok_and(|parsed| ["http", "https"].contains(&parsed.scheme())) {
-        return Err("Share a http or https web address".into());
+    let lower = url.to_ascii_lowercase();
+    let is_geo = lower.starts_with("geo:") && !url.chars().any(char::is_control);
+    if !is_geo
+        && !url::Url::parse(url).is_ok_and(|parsed| ["http", "https"].contains(&parsed.scheme()))
+    {
+        return Err("Share a http, https, or geo: address".into());
     }
     match peer_id {
         Some(id) => daemon_command(&["share-url", "--to", id, url]).map(|_| ()),
@@ -1044,6 +1076,39 @@ pub fn usb_clear() -> Result<(), String> {
 
 pub fn check_updates() -> Result<(), String> {
     daemon_command(&["update", "check"]).map(|_| ())
+}
+
+pub fn ring_phone(stop: bool, duration_secs: u32) -> Result<(), String> {
+    if stop {
+        daemon_command(&["ring", "--stop"]).map(|_| ())
+    } else {
+        let secs = duration_secs.clamp(5, 60).to_string();
+        daemon_command(&["ring", "--duration", &secs]).map(|_| ())
+    }
+}
+
+pub fn desktop_open_handoff(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("geo:") {
+        let rest = &trimmed[4..];
+        if let Some((coords, query)) = rest.split_once('?') {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.eq_ignore_ascii_case("q") && !v.trim().is_empty() {
+                        return format!(
+                            "https://www.google.com/maps/search/?api=1&query={}",
+                            v.trim()
+                        );
+                    }
+                }
+            }
+            let clean = coords.split(';').next().unwrap_or(coords).trim();
+            return format!("https://www.google.com/maps/search/?api=1&query={clean}");
+        }
+        let clean = rest.split(';').next().unwrap_or(rest).trim();
+        return format!("https://www.google.com/maps/search/?api=1&query={clean}");
+    }
+    trimmed.to_owned()
 }
 
 pub fn send_localsend_file(target: &str, path: &Path) -> Result<(), String> {
@@ -1241,8 +1306,10 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
 }
 
 pub fn open_external(url: &str) -> Result<(), String> {
-    if url.len() > 2048
-        || !url::Url::parse(url).is_ok_and(|parsed| ["http", "https"].contains(&parsed.scheme()))
+    let target = desktop_open_handoff(url);
+    if target.len() > 2048
+        || !url::Url::parse(&target)
+            .is_ok_and(|parsed| ["http", "https"].contains(&parsed.scheme()))
     {
         return Err("Invalid web link".into());
     }
@@ -1253,7 +1320,7 @@ pub fn open_external(url: &str) -> Result<(), String> {
         command.creation_flags(0x0800_0000);
     }
     command
-        .arg(url)
+        .arg(&target)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -1658,11 +1725,11 @@ mod tests {
         );
         assert_eq!(
             share_url("not a url", None).unwrap_err(),
-            "Share a http or https web address"
+            "Share a http, https, or geo: address"
         );
         assert_eq!(
             share_url("file:///C:/secret", None).unwrap_err(),
-            "Share a http or https web address"
+            "Share a http, https, or geo: address"
         );
         assert!(share_url(&format!("https://example.org/{}", "a".repeat(2048)), None).is_err());
     }

@@ -40,7 +40,9 @@ pub fn record(dir: &Path, url: &str, title: &str, source: &str, timestamp_ms: u6
     if url.is_empty()
         || url.len() > 4096
         || url.chars().any(char::is_control)
-        || (!lower.starts_with("http://") && !lower.starts_with("https://"))
+        || (!lower.starts_with("http://")
+            && !lower.starts_with("https://")
+            && !lower.starts_with("geo:"))
     {
         anyhow::bail!("refusing non-web or unbounded shared URL");
     }

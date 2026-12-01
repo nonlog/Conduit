@@ -41,6 +41,8 @@ enum Kind {
   SHARED_URL         = 40;
   WALLPAPER_PREVIEW  = 41;
   UPDATE_HINT        = 42;  // peer <-> peer validated GitHub release hint
+  DEVICE_BATTERY     = 43;  // phone -> desktop event-driven battery/charging state
+  DEVICE_RING        = 44;  // peer <-> peer Find My Device audible ring / stop
 }
 
 message Envelope {
@@ -320,4 +322,22 @@ message UpdateHint {
   string notes           = 4;
   string source_platform = 5;
   uint64 timestamp_ms    = 6;
+}
+// Phone -> desktop passive, threshold-gated battery snapshot. Never polled on a timer.
+message DeviceBattery {
+  uint32 level                = 1;  // 0..=100
+  bool   charging             = 2;
+  string plugged              = 3;  // "none", "ac", "usb", "wireless", "dock"
+  int32  temperature_tenths_c = 4;  // e.g. 315 for 31.5 C; 0 when unavailable
+  uint64 timestamp_ms         = 5;
+}
+
+// Peer <-> peer Find My Device ring request. Rings audibly even in silent mode (Android
+// USAGE_ALARM) for a bounded duration, or stops immediately when stop=true.
+message DeviceRing {
+  bool   stop          = 1;
+  uint32 duration_secs = 2;  // bounded by receiver (e.g. 5..=60 on Android, 3..=20 on Windows)
+  string reason        = 3;
+  string source_name   = 4;
+  uint64 timestamp_ms  = 5;
 }

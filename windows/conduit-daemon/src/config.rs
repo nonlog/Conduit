@@ -30,6 +30,12 @@ pub struct Config {
     pub clipboard_files: Option<bool>,
     /// `None` defaults to `false`: opt-in LocalSend v2.1 LAN interop (UDP/HTTP 53317).
     pub localsend_enabled: Option<bool>,
+    /// `None` defaults to `true`: show passive low/full phone battery alerts on Windows.
+    pub battery_alerts: Option<bool>,
+    /// Low battery alert threshold percentage (default 15, clamped 5..=50).
+    pub battery_low_threshold: Option<u32>,
+    /// `None` defaults to `true`: notify once when phone reaches 100% while charging.
+    pub battery_full_alert: Option<bool>,
 }
 
 impl Config {
@@ -92,6 +98,19 @@ impl Config {
         }
         if let Some(value) = self.localsend_enabled {
             body.push_str("localsend_enabled=");
+            body.push_str(if value { "true" } else { "false" });
+            body.push('\n');
+        }
+        if let Some(value) = self.battery_alerts {
+            body.push_str("battery_alerts=");
+            body.push_str(if value { "true" } else { "false" });
+            body.push('\n');
+        }
+        if let Some(value) = self.battery_low_threshold {
+            body.push_str(&format!("battery_low_threshold={value}\n"));
+        }
+        if let Some(value) = self.battery_full_alert {
+            body.push_str("battery_full_alert=");
             body.push_str(if value { "true" } else { "false" });
             body.push('\n');
         }
@@ -167,6 +186,20 @@ impl Config {
 
     pub fn clipboard_files(&self) -> bool {
         self.clipboard_files.unwrap_or(false)
+    }
+
+    pub fn battery_alerts(&self) -> bool {
+        self.battery_alerts.unwrap_or(true)
+    }
+
+    pub fn battery_low_threshold(&self) -> u32 {
+        self.battery_low_threshold
+            .unwrap_or(crate::battery::DEFAULT_LOW_THRESHOLD)
+            .clamp(5, 50)
+    }
+
+    pub fn battery_full_alert(&self) -> bool {
+        self.battery_full_alert.unwrap_or(true)
     }
 
     pub fn localsend_enabled(&self) -> bool {
@@ -370,6 +403,35 @@ fn parse(text: &str) -> Result<Config> {
                     "false" | "0" | "no" | "off" => false,
                     _ => bail!(
                         "invalid localsend_enabled value {value:?} on line {}",
+                        index + 1
+                    ),
+                })
+            }
+            "battery_alerts" => {
+                config.battery_alerts = Some(match value.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => bail!(
+                        "invalid battery_alerts value {value:?} on line {}",
+                        index + 1
+                    ),
+                })
+            }
+            "battery_low_threshold" => {
+                let parsed: u32 = value.parse().with_context(|| {
+                    format!(
+                        "invalid battery_low_threshold value {value:?} on line {}",
+                        index + 1
+                    )
+                })?;
+                config.battery_low_threshold = Some(parsed.clamp(5, 50));
+            }
+            "battery_full_alert" => {
+                config.battery_full_alert = Some(match value.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => bail!(
+                        "invalid battery_full_alert value {value:?} on line {}",
                         index + 1
                     ),
                 })

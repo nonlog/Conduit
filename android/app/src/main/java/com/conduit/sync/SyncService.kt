@@ -31,6 +31,8 @@ import com.conduit.sync.proto.NotifRemove
 import com.conduit.sync.proto.TaskNotify
 import com.conduit.sync.proto.PeerInfo
 import com.conduit.sync.proto.PeerRoster
+import com.conduit.sync.proto.DeviceRing
+import com.conduit.sync.proto.SharedUrl
 import com.conduit.sync.proto.UpdateHint
 import java.io.File
 import java.io.FileInputStream
@@ -245,6 +247,8 @@ const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
 const val ACTION_SET_DEVICE_FEATURE = "com.conduit.sync.SET_DEVICE_FEATURE"
 const val ACTION_CONNECT_USB = "com.conduit.sync.CONNECT_USB"
 const val ACTION_BROADCAST_UPDATE_HINT = "com.conduit.sync.BROADCAST_UPDATE_HINT"
+const val ACTION_RING_DESKTOP = "com.conduit.sync.RING_DESKTOP"
+const val ACTION_STOP_RING = "com.conduit.sync.STOP_RING"
 const val EXTRA_FEATURE = "feature"
 const val FEATURE_NOTIFICATIONS = "notifications"
 const val FEATURE_CLIPBOARD = "clipboard"
@@ -864,6 +868,7 @@ class SyncService : Service() {
                                     showLinkedNotification()
                                     maybeRecheckLanAfterRelay()
                                     knownPeer?.let { flushOfflineQueue(it, link) }
+                                    sendBatterySnapshot(link, force = true)
                                 }
                             }
 
@@ -1108,6 +1113,26 @@ class SyncService : Service() {
                         UpdateChecker.recordPeerHint(version, hint)
                     }
 
+                    override fun onSharedUrl(shared: SharedUrl) {
+                        val valid = HandoffLinks.validateUrl(shared.url) ?: return
+                        val source = shared.sourceDevice.ifBlank { desktopNameFor(knownPeer) ?: "Desktop" }
+                        val enriched = HandoffLinks.enrichTitle(valid, shared.title)
+                        main.post {
+                            if (!destroyed) {
+                                HandoffLinks.showIncomingHandoff(this@SyncService, valid, enriched, source)
+                            }
+                        }
+                    }
+
+                    override fun onDeviceRing(ring: DeviceRing) {
+                        if (ring.stop) {
+                            DeviceRinger.stop(this@SyncService)
+                        } else {
+                            val caller = ring.sourceName.ifBlank { desktopNameFor(knownPeer) ?: "Desktop" }
+                            DeviceRinger.start(this@SyncService, ring.durationSecs, ring.reason, caller)
+                        }
+                    }
+
                     override fun onTaskNotify(task: TaskNotify) {
                         main.post {
                             if (!destroyed) {
@@ -1266,7 +1291,7 @@ class SyncService : Service() {
                         if (!destroyed) DesktopAlerts.show(this, task, desktopNameFor(peerId))
                     }
                 },
-                onPeerConnected = { peerId, peerLink -> flushOfflineQueue(peerId, peerLink) },
+                onPeerConnected = { peerId, peerLink -> flushOfflineQueue(peerId, peerLink); sendBatterySnapshot(peerLink, force = true) },
             )
         companions.reconcile(knownPeer)
 
@@ -1284,12 +1309,39 @@ class SyncService : Service() {
         )
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(usbPowerReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED), RECEIVER_NOT_EXPORTED)
+            registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(usbPowerReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED))
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         }
         if (Settings.linkWanted) companions.reconnectAll()
     }
+
+    @Volatile private var lastReportedBattery: BatterySnapshot? = null
+
+    private fun sendBatterySnapshot(destination: Link, force: Boolean) {
+        val snap = BatteryReporter.readSticky(this) ?: return
+        if (!force && !BatteryReporter.shouldReport(lastReportedBattery, snap)) return
+        lastReportedBattery = snap
+        destination.sendDeviceBattery(snap.level, snap.charging, snap.plugged, snap.temperatureTenthsC)
+    }
+
+    private val batteryReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (destroyed || !Settings.linkWanted) return
+                val snap = BatteryReporter.parseIntent(intent) ?: return
+                if (!BatteryReporter.shouldReport(lastReportedBattery, snap)) return
+                val live = connectedLinks()
+                if (live.isEmpty()) return
+                lastReportedBattery = snap
+                live.forEach { (_, peerLink) ->
+                    peerLink.sendDeviceBattery(snap.level, snap.charging, snap.plugged, snap.temperatureTenthsC)
+                }
+            }
+        }
 
     private val usbPowerReceiver =
         object : BroadcastReceiver() {
@@ -1461,6 +1513,18 @@ class SyncService : Service() {
                 link.connect(InetSocketAddress("127.0.0.1", PORT))
             }
 
+            intent?.action == ACTION_RING_DESKTOP -> {
+                val stop = intent.getBooleanExtra("stop", false)
+                val duration = intent.getIntExtra("duration_secs", 12)
+                connectedLinks().forEach { (_, peerLink) ->
+                    peerLink.sendDeviceRing(stop, duration, "Find My PC", localDeviceName)
+                }
+            }
+
+            intent?.action == ACTION_STOP_RING -> {
+                DeviceRinger.stop(this)
+            }
+
             intent?.action == ACTION_BROADCAST_UPDATE_HINT -> {
                 val version = intent.getStringExtra("version").orEmpty()
                 val releaseUrl = intent.getStringExtra("release_url").orEmpty()
@@ -1544,6 +1608,8 @@ class SyncService : Service() {
         runCatching { connectivity.unregisterNetworkCallback(network) }
         runCatching { connectivity.unregisterNetworkCallback(physicalLanNetworks) }
         runCatching { unregisterReceiver(usbPowerReceiver) }
+        runCatching { unregisterReceiver(batteryReceiver) }
+        DeviceRinger.stop(this)
         discovery.stop()
         queueIo.shutdownNow()
         link.close()

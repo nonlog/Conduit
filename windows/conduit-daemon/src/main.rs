@@ -9,6 +9,7 @@
 mod admission;
 mod advert;
 mod autostart;
+mod battery;
 mod clip;
 mod config;
 mod control;
@@ -16,12 +17,14 @@ mod data_dir;
 mod doctor;
 mod explorer;
 mod file;
+mod handoff;
 mod image;
 mod link_intent;
 mod localsend;
 mod notification_history;
 mod offline_queue;
 mod pairing;
+mod ring;
 mod shared_links;
 mod shutdown;
 mod status;
@@ -263,27 +266,95 @@ async fn run() -> Result<()> {
             }
             return Ok(());
         }
-        if command == "share-url" {
+        if command == "share-url" || command == "url" {
+            let usage = "usage: conduit-daemon share-url [--to <id>] [--title <title>] [--at <mm:ss|secs>] <url> [title]";
             let mut to = None;
             let mut url = None;
             let mut title = String::new();
+            let mut at = None;
             while let Some(arg) = args.next() {
-                if arg == "--to" {
-                    let id = args
-                        .next()
-                        .context("usage: conduit-daemon share-url [--to <id>] <url> [title]")?;
-                    to = Some(id.to_string_lossy().into_owned());
+                let s = arg.to_string_lossy();
+                if s == "--to" {
+                    to = Some(args.next().context(usage)?.to_string_lossy().into_owned());
+                } else if s == "--title" {
+                    title = args.next().context(usage)?.to_string_lossy().into_owned();
+                } else if s == "--at" {
+                    at = Some(args.next().context(usage)?.to_string_lossy().into_owned());
                 } else if url.is_none() {
-                    url = Some(arg.to_string_lossy().into_owned());
+                    url = Some(s.into_owned());
                 } else if title.is_empty() {
-                    title = arg.to_string_lossy().into_owned();
+                    title = s.into_owned();
                 } else {
-                    bail!("usage: conduit-daemon share-url [--to <id>] <url> [title]");
+                    bail!(usage);
                 }
             }
-            let url = url.context("usage: conduit-daemon share-url [--to <id>] <url> [title]")?;
-            control::share_url(to.as_deref(), &url, &title).await?;
-            println!("Shared {url}");
+            let raw_url = url.context(usage)?;
+            let final_url = if let Some(ref ts) = at {
+                handoff::attach_timestamp(&raw_url, ts)?
+            } else {
+                handoff::validate_url(&raw_url)?
+            };
+            let enriched_title = handoff::enrich_title(&final_url, &title);
+            control::share_url(to.as_deref(), &final_url, &enriched_title).await?;
+            println!("Shared {final_url}");
+            return Ok(());
+        }
+        if command == "ring" {
+            let usage = "usage: conduit-daemon ring [--to <id>] [--stop] [--duration <secs>] [--reason <text>]";
+            let mut to = None;
+            let mut stop = false;
+            let mut duration_secs: u32 = 30;
+            let mut reason = String::new();
+            while let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                if s == "--to" {
+                    to = Some(args.next().context(usage)?.to_string_lossy().into_owned());
+                } else if s == "--stop" {
+                    stop = true;
+                } else if s == "--duration" {
+                    duration_secs = args
+                        .next()
+                        .context(usage)?
+                        .to_string_lossy()
+                        .parse()
+                        .context("duration must be a positive integer")?;
+                } else if s == "--reason" {
+                    reason = args.next().context(usage)?.to_string_lossy().into_owned();
+                } else {
+                    bail!(usage);
+                }
+            }
+            control::ring_device(to.as_deref(), stop, duration_secs, &reason).await?;
+            if stop {
+                println!("Sent stop-ring signal");
+            } else {
+                println!("Ringing peer for {duration_secs}s");
+            }
+            return Ok(());
+        }
+        if command == "battery" {
+            let dir = config_dir()?;
+            match battery::read(&dir) {
+                Some(snap) => {
+                    let temp = if snap.temperature_tenths_c > 0 {
+                        format!(" ({:.1} C)", snap.temperature_tenths_c as f32 / 10.0)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "Phone battery: {}% {} (plugged={}){}",
+                        snap.level,
+                        if snap.charging {
+                            "charging"
+                        } else {
+                            "discharging"
+                        },
+                        snap.plugged,
+                        temp,
+                    );
+                }
+                None => println!("Phone battery: unknown (waiting for phone snapshot)"),
+            }
             return Ok(());
         }
         if command == "notify" {
@@ -939,6 +1010,10 @@ async fn run() -> Result<()> {
     let control_share_tx = share_tx.clone();
     let (update_hint_tx, _) = broadcast::channel::<control::UpdateHintRequest>(8);
     let control_update_hint_tx = update_hint_tx.clone();
+    let (device_ring_tx, _) = broadcast::channel::<control::DeviceRingRequest>(8);
+    let control_device_ring_tx = device_ring_tx.clone();
+    let battery_tracker = Arc::new(std::sync::Mutex::new(battery::AlertTracker::default()));
+    let desktop_ringer = ring::DesktopRinger::default();
     let (task_notify_tx, _) = broadcast::channel::<control::TaskNotifyRequest>(32);
     let control_task_notify_tx = task_notify_tx.clone();
     let (notif_control_tx, _) = broadcast::channel::<control::NotifControlRequest>(32);
@@ -1001,6 +1076,7 @@ async fn run() -> Result<()> {
             pair_tx,
             control_share_tx,
             control_update_hint_tx,
+            control_device_ring_tx,
             control_task_notify_tx,
             control_notif_control_tx,
             control_toasts,
@@ -1672,6 +1748,9 @@ async fn run() -> Result<()> {
         let pair_session_tx = pair_session_tx.clone();
         let share_tx = share_tx.clone();
         let update_hint_tx = update_hint_tx.clone();
+        let device_ring_tx = device_ring_tx.clone();
+        let battery_tracker = battery_tracker.clone();
+        let desktop_ringer = desktop_ringer.clone();
         let task_notify_tx = task_notify_tx.clone();
         let notif_control_tx = notif_control_tx.clone();
         let data_dir = dir.clone();
@@ -1702,6 +1781,9 @@ async fn run() -> Result<()> {
                 &pair_session_tx,
                 &share_tx,
                 &update_hint_tx,
+                &device_ring_tx,
+                &battery_tracker,
+                &desktop_ringer,
                 &task_notify_tx,
                 &notif_control_tx,
                 &end_tx,
@@ -1997,6 +2079,9 @@ async fn serve(
     pair_session_tx: &broadcast::Sender<control::PairAction>,
     share_tx: &broadcast::Sender<control::SharedUrlRequest>,
     update_hint_tx: &broadcast::Sender<control::UpdateHintRequest>,
+    device_ring_tx: &broadcast::Sender<control::DeviceRingRequest>,
+    battery_tracker: &Arc<std::sync::Mutex<battery::AlertTracker>>,
+    desktop_ringer: &ring::DesktopRinger,
     task_notify_tx: &broadcast::Sender<control::TaskNotifyRequest>,
     notif_control_tx: &broadcast::Sender<control::NotifControlRequest>,
     end_tx: &mpsc::UnboundedSender<DaemonEvent>,
@@ -2045,6 +2130,7 @@ async fn serve(
     // A shared page is addressed to one peer; every other live session ignores it.
     let mut shared_urls = share_tx.subscribe();
     let mut update_hints = update_hint_tx.subscribe();
+    let mut device_rings = device_ring_tx.subscribe();
     let mut task_notifies = task_notify_tx.subscribe();
     let mut notif_controls = notif_control_tx.subscribe();
     // At most one image in flight, and it dies with the session: a peer that vanishes
@@ -2612,6 +2698,27 @@ async fn serve(
                 }
                 continue;
             }
+            ring_req = device_rings.recv(), if !heartbeat.awaiting_pong() && control_ready => {
+                match ring_req {
+                    Ok(req) if req.to.as_deref().is_none_or(|id| id == remote_id) => {
+                        let msg = pb::DeviceRing {
+                            stop: req.stop,
+                            duration_secs: req.duration_secs,
+                            reason: req.reason,
+                            source_name: advert::hostname(),
+                            timestamp_ms: now_ms(),
+                        };
+                        session
+                            .send(&mut stream, pb::Kind::DeviceRing, &msg.encode_to_vec())
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+                continue;
+            }
             request = shared_urls.recv(), if !heartbeat.awaiting_pong() && control_ready => {
                 match request {
                     Ok(request)
@@ -2741,16 +2848,16 @@ async fn serve(
                     warn!("malformed shared URL dropped");
                     continue;
                 };
-                let scheme = shared.url.to_ascii_lowercase();
-                if !scheme.starts_with("http://") && !scheme.starts_with("https://") {
-                    warn!(url = %shared.url, "refused non-web shared URL");
+                let Ok(valid_url) = handoff::validate_url(&shared.url) else {
+                    warn!(url = %shared.url, "refused unsupported shared handoff URL");
                     continue;
-                }
-                info!(url = %shared.url, source = %shared.source_device, "shared URL in");
+                };
+                let enriched_title = handoff::enrich_title(&valid_url, &shared.title);
+                info!(url = %valid_url, source = %shared.source_device, "shared URL in");
                 if let Err(e) = shared_links::record(
                     data_dir,
-                    &shared.url,
-                    &shared.title,
+                    &valid_url,
+                    &enriched_title,
                     &shared.source_device,
                     shared.timestamp_ms,
                 ) {
@@ -2759,8 +2866,8 @@ async fn serve(
                 }
                 if let Some(toasts) = toasts {
                     toasts.post(toast::Cmd::SharedUrl {
-                        url: shared.url,
-                        title: shared.title,
+                        url: valid_url,
+                        title: enriched_title,
                         source: shared.source_device,
                     });
                 }
@@ -3203,6 +3310,92 @@ async fn serve(
                     }
                     Ok(None) => {}
                     Err(err) => warn!(error = %err, "rejected peer update hint"),
+                }
+            }
+            pb::Kind::DeviceBattery if !phone => {
+                warn!("battery snapshot from a non-phone peer dropped");
+            }
+            pb::Kind::DeviceBattery => {
+                let Ok(bat) = pb::DeviceBattery::decode(&envelope.payload[..]) else {
+                    warn!("malformed battery snapshot dropped");
+                    continue;
+                };
+                let snap = battery::Snapshot {
+                    level: bat.level.min(100),
+                    charging: bat.charging,
+                    plugged: battery::sanitize_plugged(&bat.plugged).to_owned(),
+                    temperature_tenths_c: bat.temperature_tenths_c,
+                    updated_at_ms: if bat.timestamp_ms == 0 {
+                        now_ms()
+                    } else {
+                        bat.timestamp_ms
+                    },
+                };
+                if let Err(err) = battery::write(data_dir, &snap) {
+                    warn!(error = %err, "could not write battery snapshot");
+                }
+                let cfg = config::Config::load(data_dir).unwrap_or_default();
+                let alert = battery_tracker.lock().ok().and_then(|mut t| {
+                    t.evaluate(
+                        &snap,
+                        cfg.battery_alerts(),
+                        cfg.battery_low_threshold(),
+                        cfg.battery_full_alert(),
+                    )
+                });
+                if let (Some(alert), Some(toasts)) = (alert, toasts) {
+                    let phone_name = if peer_hello.device_name.trim().is_empty() {
+                        "Phone"
+                    } else {
+                        peer_hello.device_name.trim()
+                    };
+                    match alert {
+                        battery::BatteryAlert::Low { level } => toasts.post(toast::Cmd::Notice {
+                            tag: "conduit-battery-low".into(),
+                            title: format!("{phone_name} battery low ({level}%)"),
+                            body: "Plug in your phone soon to stay connected.".into(),
+                        }),
+                        battery::BatteryAlert::Full => toasts.post(toast::Cmd::Notice {
+                            tag: "conduit-battery-full".into(),
+                            title: format!("{phone_name} fully charged (100%)"),
+                            body: "You can unplug your phone now.".into(),
+                        }),
+                    }
+                }
+            }
+            pb::Kind::DeviceRing => {
+                let Ok(ring_msg) = pb::DeviceRing::decode(&envelope.payload[..]) else {
+                    warn!("malformed device ring dropped");
+                    continue;
+                };
+                if ring_msg.stop {
+                    info!("stopping desktop ring");
+                    desktop_ringer.stop();
+                } else {
+                    let caller = if ring_msg.source_name.trim().is_empty() {
+                        if peer_hello.device_name.trim().is_empty() {
+                            "Phone"
+                        } else {
+                            peer_hello.device_name.trim()
+                        }
+                    } else {
+                        ring_msg.source_name.trim()
+                    };
+                    info!(caller, duration = ring_msg.duration_secs, "ringing desktop");
+                    desktop_ringer.start(ring_msg.duration_secs);
+                    if let Some(toasts) = toasts {
+                        let reason = ring_msg.reason.trim();
+                        let body = if reason.is_empty() {
+                            format!("{caller} is ringing this PC.")
+                        } else {
+                            format!("{caller}: {reason}")
+                        };
+                        toasts.post(toast::Cmd::Notice {
+                            tag: "conduit-ring".into(),
+                            title: "Find My PC".into(),
+                            body,
+                        });
+                    }
                 }
             }
             other => warn!(?other, "unhandled kind"),

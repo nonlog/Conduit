@@ -1251,6 +1251,16 @@ private fun SettingsTab(
                         },
                     )
                     SettingsDivider()
+                    PreferenceRow(
+                        icon = R.drawable.ic_notifications,
+                        title = "Find My PC (Ring desktop)",
+                        subtitle = "Play an audible chime and toast on your connected Windows PC",
+                        onClick = {
+                            ctx.startForegroundService(Intent(ctx, SyncService::class.java).setAction(ACTION_RING_DESKTOP))
+                            Toast.makeText(ctx, "Ringing paired desktop...", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                    SettingsDivider()
                     val updSubtitle =
                         when {
                             updateSnap.checking -> "Checking GitHub Releases..."

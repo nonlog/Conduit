@@ -5,6 +5,23 @@
 pub const CAPTION_HEIGHT: f32 = 36.0;
 pub const BUTTON_WIDTH: f32 = 46.0;
 
+pub const HOTKEY_PALETTE_ID: i32 = 1;
+pub const HOTKEY_SHELF_ID: i32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyAction {
+    CommandPalette,
+    Shelf,
+}
+
+pub fn hotkey_action_for(id: usize) -> Option<HotkeyAction> {
+    match id {
+        1 => Some(HotkeyAction::CommandPalette),
+        2 => Some(HotkeyAction::Shelf),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Client,
@@ -67,7 +84,19 @@ mod native {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static HOTKEY_CB: std::sync::OnceLock<fn(HotkeyAction)> = std::sync::OnceLock::new();
     const SUBCLASS: usize = 0x4344_4348;
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_SPACE: u32 = 0x20;
+    const VK_S: u32 = 0x53;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterHotKey(hwnd: HWND, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
+    }
 
     fn window() -> HWND {
         WINDOW.load(Ordering::Acquire) as HWND
@@ -173,7 +202,21 @@ mod native {
                     toggle_maximize();
                     return 0;
                 }
+                WM_HOTKEY => {
+                    if let Some(action) = hotkey_action_for(wp) {
+                        if IsIconic(hwnd) != 0 {
+                            ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        if let Some(cb) = HOTKEY_CB.get() {
+                            cb(action);
+                        }
+                        return 0;
+                    }
+                }
                 WM_NCDESTROY => {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_PALETTE_ID);
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHELF_ID);
                     RemoveWindowSubclass(hwnd, Some(procedure), id);
                     let _ = WINDOW.compare_exchange(
                         hwnd as isize,
@@ -194,7 +237,8 @@ mod native {
         }
     }
 
-    pub fn install(handle: &rune::WindowHandle) -> Result<(), String> {
+    pub fn install(handle: &rune::WindowHandle, on_hotkey: fn(HotkeyAction)) -> Result<(), String> {
+        let _ = HOTKEY_CB.set(on_hotkey);
         handle
             .with_raw_handle(|raw| {
                 let RawWindowHandle::Win32(raw) = raw.as_raw() else {
@@ -216,6 +260,11 @@ mod native {
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CAPTION as isize));
                     WINDOW.store(hwnd as isize, Ordering::Release);
+                    // Register on-demand global hotkeys (Ctrl+Alt+Space Palette, Ctrl+Alt+S Shelf).
+                    // Best-effort: if another app holds the combo, in-window shortcuts still work.
+                    let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+                    let _ = RegisterHotKey(hwnd, HOTKEY_PALETTE_ID, mods, VK_SPACE);
+                    let _ = RegisterHotKey(hwnd, HOTKEY_SHELF_ID, mods, VK_S);
                     SetWindowPos(
                         hwnd,
                         std::ptr::null_mut(),
@@ -310,5 +359,12 @@ mod tests {
                 Hit::Caption
             );
         }
+    }
+
+    #[test]
+    fn hotkey_id_mapping_is_stable() {
+        assert_eq!(hotkey_action_for(1), Some(HotkeyAction::CommandPalette));
+        assert_eq!(hotkey_action_for(2), Some(HotkeyAction::Shelf));
+        assert_eq!(hotkey_action_for(99), None);
     }
 }

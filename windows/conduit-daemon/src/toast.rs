@@ -235,6 +235,12 @@ pub enum Cmd {
         title: String,
         source: String,
     },
+    /// Generic local notice (battery low/full alert, Find My PC ring alert).
+    Notice {
+        tag: String,
+        title: String,
+        body: String,
+    },
 }
 
 /// The on-disk icon cache.
@@ -719,6 +725,7 @@ fn pump(
             Cmd::SharedUrl { url, title, source } => {
                 show_shared_url(notifier, &url, &title, &source)
             }
+            Cmd::Notice { tag, title, body } => show_notice(notifier, &tag, &title, &body),
         };
         if let Err(e) = result {
             warn!(error = %e, "toast failed");
@@ -1034,16 +1041,18 @@ fn safe_web_url(url: &str) -> bool {
 }
 
 fn shared_url_xml(url: &str, title: &str, source: &str) -> Result<String> {
-    if !safe_web_url(url) {
+    let open_url = crate::handoff::desktop_open_url(url)?;
+    if !safe_web_url(&open_url) {
         bail!("shared URL is not a bounded http/https URL");
     }
-    let url = escape(url);
+    let enriched = crate::handoff::enrich_title(url, title);
+    let url = escape(&open_url);
     let source = escape(if source.trim().is_empty() {
         "phone"
     } else {
         source.trim()
     });
-    let title = escape(title.trim());
+    let title = escape(enriched.trim());
     let detail = if title.is_empty() {
         format!(r#"<text>{url}</text>"#)
     } else {
@@ -1070,6 +1079,27 @@ fn show_shared_url(notifier: &ToastNotifier, url: &str, title: &str, source: &st
     toast.SetGroup(&HSTRING::from(GROUP))?;
     notifier.Show(&toast)?;
     info!(%url, source, "shared URL toast shown");
+    Ok(())
+}
+
+fn show_notice(notifier: &ToastNotifier, tag: &str, title: &str, body: &str) -> Result<()> {
+    let title_esc = escape(title.trim());
+    let body_esc = escape(body.trim());
+    let xml_str = format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{title_esc}</text><text>{body_esc}</text></binding></visual></toast>"#
+    );
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(xml_str))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    let clean_tag = if tag.trim().is_empty() {
+        tag_for(title)
+    } else {
+        tag_for(tag)
+    };
+    toast.SetTag(&HSTRING::from(clean_tag))?;
+    toast.SetGroup(&HSTRING::from(GROUP))?;
+    notifier.Show(&toast)?;
+    info!(%title, "notice toast shown");
     Ok(())
 }
 

@@ -52,6 +52,7 @@ const NOTIF_DISMISS_COMMAND: &str = "\0notif-dismiss\0";
 const NOTIF_MUTE_APP_COMMAND: &str = "\0notif-mute-app\0";
 const TASK_NOTIFY_COMMAND: &str = "\0task-notify\0";
 const UPDATE_HINT_COMMAND: &str = "\0update-hint\0";
+const DEVICE_RING_COMMAND: &str = "\0device-ring\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferProgress {
@@ -115,6 +116,14 @@ pub struct UpdateHintRequest {
     pub notes: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct DeviceRingRequest {
+    pub to: Option<String>,
+    pub stop: bool,
+    pub duration_secs: u32,
+    pub reason: String,
+}
+
 /// A user-shared web page for one peer (or the selected peer when `to` is unset).
 #[derive(Clone, Debug)]
 pub struct SharedUrlRequest {
@@ -151,6 +160,7 @@ pub async fn serve(
     pair_tx: mpsc::Sender<PairRequest>,
     share_tx: broadcast::Sender<SharedUrlRequest>,
     update_hint_tx: broadcast::Sender<UpdateHintRequest>,
+    device_ring_tx: broadcast::Sender<DeviceRingRequest>,
     task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
@@ -179,6 +189,7 @@ pub async fn serve(
         let pair_tx = pair_tx.clone();
         let share_tx = share_tx.clone();
         let update_hint_tx = update_hint_tx.clone();
+        let device_ring_tx = device_ring_tx.clone();
         let task_notify_tx = task_notify_tx.clone();
         let notif_control_tx = notif_control_tx.clone();
         let toasts = toasts.clone();
@@ -196,6 +207,7 @@ pub async fn serve(
                 pair_tx,
                 share_tx,
                 update_hint_tx,
+                device_ring_tx,
                 task_notify_tx,
                 notif_control_tx,
                 toasts,
@@ -221,6 +233,7 @@ async fn handle(
     pair_tx: mpsc::Sender<PairRequest>,
     share_tx: broadcast::Sender<SharedUrlRequest>,
     update_hint_tx: broadcast::Sender<UpdateHintRequest>,
+    device_ring_tx: broadcast::Sender<DeviceRingRequest>,
     task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
@@ -422,16 +435,36 @@ async fn handle(
         reply(&mut pipe, outcome).await;
         return Ok(());
     }
+    if let Some(rest) = request.strip_prefix(DEVICE_RING_COMMAND) {
+        let outcome: Result<()> = (|| {
+            let mut fields = rest.splitn(4, '\t');
+            let to = fields.next().unwrap_or_default().trim();
+            let stop = matches!(fields.next().unwrap_or_default().trim(), "1" | "true");
+            let duration_secs: u32 = fields
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .unwrap_or(30);
+            let reason = fields.next().unwrap_or_default().trim();
+            let _ = device_ring_tx.send(DeviceRingRequest {
+                to: (!to.is_empty()).then(|| to.to_owned()),
+                stop,
+                duration_secs,
+                reason: reason.to_owned(),
+            });
+            Ok(())
+        })();
+        reply(&mut pipe, outcome).await;
+        return Ok(());
+    }
     if let Some(rest) = request.strip_prefix(SHARE_URL_COMMAND) {
         let outcome: Result<()> = async {
             let mut fields = rest.splitn(3, '\t');
             let to = fields.next().unwrap_or_default();
             let url = fields.next().context("shared URL is missing")?;
             let title = fields.next().unwrap_or_default();
-            let scheme = url.to_ascii_lowercase();
-            if !scheme.starts_with("http://") && !scheme.starts_with("https://") {
-                bail!("only http and https links can be shared");
-            }
+            crate::handoff::validate_url(url)?;
             let target = (!to.is_empty()).then(|| to.to_owned());
             if share_tx
                 .send(SharedUrlRequest {
@@ -939,6 +972,22 @@ pub async fn broadcast_update_hint(
         notes.replace(['\t', '\n', '\r'], " "),
     );
     simple_command(&command, "update hint broadcast").await
+}
+
+pub async fn ring_device(
+    to: Option<&str>,
+    stop: bool,
+    duration_secs: u32,
+    reason: &str,
+) -> Result<()> {
+    let command = format!(
+        "{DEVICE_RING_COMMAND}{}\t{}\t{}\t{}",
+        to.unwrap_or_default(),
+        if stop { "1" } else { "0" },
+        duration_secs,
+        reason.replace(['\t', '\n', '\r'], " "),
+    );
+    simple_command(&command, "device ring").await
 }
 
 pub async fn share_url(to: Option<&str>, url: &str, title: &str) -> Result<()> {
