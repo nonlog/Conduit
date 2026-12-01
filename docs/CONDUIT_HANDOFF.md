@@ -1,5 +1,14 @@
 # Conduit handoff
 
+## v0.1.34 release & dual-device installation (Phases 4–5 complete, 26/26 Expressive UI green) - 2026-12-01
+- [v0.1.34](https://github.com/nonlog/Conduit/releases/tag/v0.1.34) is tagged at `5de1700` (`master`, `Codex <codex@openai.com>`). GitHub Actions `Build` run [`46670960336`](https://github.com/nonlog/Conduit/actions/runs/46670960336) and `Android Expressive` run [`46670953344`](https://github.com/nonlog/Conduit/actions/runs/46670953344) passed across `Relay Linux x64`, `Windows x64`, `Android` (signed APK + `cargo-ndk` + 26/26 emulator tests), and `GitHub Release`:
+  - `Conduit-0.1.34-windows-x64.zip` (`10,335,650` bytes, SHA-256 `78d78dc01d8611c3e18a8179d0f3c599183e7c6a4df64d338517d22a5600ab22`)
+  - `Conduit-0.1.34-android.apk` (`19,808,491` bytes, SHA-256 `e3e8bc624daba066c1a89b9969148c4385f259ea1c7908118427b13df24369f3`)
+  - `Conduit-0.1.34-relay-linux-x64` (`951,224` bytes, SHA-256 `122060c78f575f6964de0300c4dd872e805c28319d691c14e81141bea649b84b`)
+- **Dual-device installation & live E2E verification**:
+  - Updated `nonlog/scoop-www` (`bucket/conduit.json`) to `0.1.34` (commit `4a51f9c`) and upgraded Windows host `Log` via `scoop update conduit` (`0.1.32 -> 0.1.34`): `D:\Programs\Scoop\apps\conduit\current` points to `0.1.34`, Share Target (`0.1.34.0`) and LAN firewall rules are registered, persisted `data` preserved, and `conduit-daemon.exe` + `conduit-rune.exe` are running.
+  - Installed `Conduit-0.1.34-android.apk` in-place onto OnePlus 12 (`192.168.31.128:5555`, `CPH2573`, SHA-256 verified, `versionName=0.1.34`, `versionCode=36`), granted non-root Elevated permissions (`conduit-daemon elevated grant 192.168.31.128:5555` -> `mode=wireless_adb`, `sensitive_notifications=true`, `accessibility_enabled=true`, `doze_whitelisted=true`), launched `MainActivity` with zero crashes, and verified live Direct LAN Noise XX session (`state=linked`, `path=lan`), passive battery sync (`36% discharging, 27.9 C`), and negotiated `capabilities.tsv` + `plugins.tsv`.
+
 ## Phase 5 (CI green on branch `codex/phase5-elevated-and-plugins`): Non-root Elevated mode, out-of-process add-on boundary, Capability Matrix & M3E dark surface contrast fix - 2026-12-01
 - **Branch & HEAD**: `codex/phase5-elevated-and-plugins` (code verified at `f8c8d82`, branched from `codex/phase4-utilities-and-surfaces` `90cc26b`). Zero new Cargo/Gradle dependencies (`--locked` intact); zero local builds run.
 - **CI verification (100% green across all 3 GitHub Actions workflows, including 26/26 Android 16 emulator visual tests)**:
