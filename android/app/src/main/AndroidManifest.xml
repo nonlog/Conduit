@@ -35,6 +35,19 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!-- Signature-only host permission enforcing same-signer isolation for optional add-on APKs. -->
+    <permission
+        android:name="com.conduit.sync.permission.PLUGIN_HOST"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.conduit.sync.permission.PLUGIN_HOST" />
+
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <intent>
+            <action android:name="com.conduit.sync.action.BIND_ADDON" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

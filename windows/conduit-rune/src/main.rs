@@ -137,6 +137,7 @@ enum Page {
     Notifications,
     Links,
     Timeline,
+    Extensions,
     Pairing,
     Settings,
     About,
@@ -144,12 +145,13 @@ enum Page {
 
 impl Page {
     #[cfg(test)]
-    const ALL: [Page; 8] = [
+    const ALL: [Page; 9] = [
         Page::Overview,
         Page::Transfers,
         Page::Notifications,
         Page::Links,
         Page::Timeline,
+        Page::Extensions,
         Page::Pairing,
         Page::Settings,
         Page::About,
@@ -162,6 +164,7 @@ impl Page {
             Page::Notifications => "Notifications",
             Page::Links => "Shared links",
             Page::Timeline => "Timeline",
+            Page::Extensions => "Extensions",
             Page::Pairing => "Pairing",
             Page::Settings => "Settings",
             Page::About => "About",
@@ -175,6 +178,7 @@ impl Page {
             Page::Notifications => &icons::BELL,
             Page::Links => &icons::LINK,
             Page::Timeline => &icons::FILE_TEXT,
+            Page::Extensions => &icons::BLOCKS,
             Page::Pairing => &icons::QR_CODE,
             Page::Settings => &icons::SETTINGS,
             Page::About => &icons::INFO,
@@ -247,6 +251,8 @@ struct Ui {
     shelf_items: Vec<ShelfItem>,
     shelf_link: TextEdit,
     timeline_filter: TimelineFilter,
+    wireless_endpoint: TextEdit,
+    wireless_code: TextEdit,
 }
 
 impl Ui {
@@ -304,6 +310,8 @@ impl Ui {
             shelf_items: Vec::new(),
             shelf_link: TextEdit::new(""),
             timeline_filter: TimelineFilter::All,
+            wireless_endpoint: TextEdit::new(""),
+            wireless_code: TextEdit::new(""),
         }
     }
 
@@ -1025,6 +1033,51 @@ impl Ui {
         self.operation_as(title, done, move || bridge::ring_phone(stop, 15));
     }
 
+    fn refresh_elevated(&mut self) {
+        self.operation_as(
+            "Checking Elevated permissions",
+            "Elevated permission status refreshed",
+            bridge::elevated_status,
+        );
+    }
+
+    fn grant_elevated(&mut self) {
+        self.operation_as(
+            "Granting non-root Elevated permissions",
+            "Elevated permissions granted via ADB",
+            bridge::elevated_grant,
+        );
+    }
+
+    fn pair_wireless_adb(&mut self) {
+        let ep = self.wireless_endpoint.text.trim().to_owned();
+        let code = self.wireless_code.text.trim().to_owned();
+        self.operation_as(
+            "Pairing Wireless Debugging",
+            "Wireless Debugging paired",
+            move || bridge::elevated_wireless_pair(&ep, &code),
+        );
+    }
+
+    fn connect_wireless_adb(&mut self) {
+        let ep = self.wireless_endpoint.text.trim().to_owned();
+        self.operation_as(
+            "Connecting Wireless Debugging",
+            "Wireless Debugging connected",
+            move || bridge::elevated_wireless_connect(&ep),
+        );
+    }
+
+    fn run_plugin_action(&mut self, action: &'static str, id: String) {
+        let (msg, done) = match action {
+            "enable" => ("Enabling add-on", "Add-on slot enabled"),
+            "disable" => ("Disabling add-on", "Add-on slot disabled"),
+            "start" => ("Starting add-on sidecar", "Add-on sidecar started"),
+            _ => ("Stopping add-on sidecar", "Add-on sidecar stopped"),
+        };
+        self.operation_as(msg, done, move || bridge::plugin_action(action, &id));
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         self.palette_open = false;
         match action {
@@ -1033,6 +1086,7 @@ impl Ui {
             PaletteAction::Navigate("notifications") => self.navigate(Page::Notifications),
             PaletteAction::Navigate("links") => self.navigate(Page::Links),
             PaletteAction::Navigate("timeline") => self.navigate(Page::Timeline),
+            PaletteAction::Navigate("extensions") => self.navigate(Page::Extensions),
             PaletteAction::Navigate("pairing") => self.navigate(Page::Pairing),
             PaletteAction::Navigate("settings") => self.navigate(Page::Settings),
             PaletteAction::Navigate("about") => self.navigate(Page::About),
@@ -1041,6 +1095,7 @@ impl Ui {
             PaletteAction::SendFolder => self.open_folder_picker(),
             PaletteAction::RingPhone => self.ring_phone(false),
             PaletteAction::StopRingPhone => self.ring_phone(true),
+            PaletteAction::GrantElevated => self.grant_elevated(),
             PaletteAction::ToggleShelf => self.toggle_shelf(),
             PaletteAction::OpenReceivedFolder => {
                 self.operation("Opening downloads", || bridge::open_folder("received"))
@@ -1377,13 +1432,14 @@ fn section_heading(glyph: &'static Icon, label: &str, subtitle: &str, paint: Pai
         )
 }
 
-fn nav(page: Page, selected: bool, collapsed: bool, paint: Paint) -> El {
+fn nav(page: Page, selected: bool, collapsed: bool, compact: bool, paint: Paint) -> El {
+    let item_h = if collapsed || compact { 32.0 } else { 34.0 };
     let item = row()
         .key(format!("nav-{}", page.name()))
         .role("button")
         .label(page.name())
         .w_full()
-        .h(36.0)
+        .h(item_h)
         .center_y()
         .radius(10.0)
         .continuous_corners()
@@ -1475,7 +1531,7 @@ fn sidebar_device(ui: &Ui, paint: Paint, collapsed: bool) -> El {
         .role("button")
         .label("Manage device pairing")
         .w_full()
-        .h(46.0)
+        .h(44.0)
         .center_y()
         .radius(11.0)
         .continuous_corners()
@@ -1542,19 +1598,20 @@ fn sidebar_device(ui: &Ui, paint: Paint, collapsed: bool) -> El {
 fn sidebar(ui: &Ui, paint: Paint, compact: bool) -> El {
     // A narrow window folds to the rail; a manual toggle overrides that guess.
     let collapsed = ui.sidebar_collapsed.unwrap_or(compact);
-    let mut menu = col().key("side-navigation").w_full().gap(4.0);
+    let mut menu = col().key("side-navigation").w_full().gap(3.0);
     for page in [
         Page::Overview,
         Page::Transfers,
         Page::Notifications,
         Page::Links,
         Page::Timeline,
+        Page::Extensions,
     ] {
-        menu = menu.child(nav(page, ui.page == page, collapsed, paint));
+        menu = menu.child(nav(page, ui.page == page, collapsed, compact, paint));
     }
-    menu = menu.child(el().h(14.0));
+    menu = menu.child(el().h(8.0));
     for page in [Page::Pairing, Page::Settings, Page::About] {
-        menu = menu.child(nav(page, ui.page == page, collapsed, paint));
+        menu = menu.child(nav(page, ui.page == page, collapsed, compact, paint));
     }
     col()
         .key("sidebar")
@@ -1566,8 +1623,8 @@ fn sidebar(ui: &Ui, paint: Paint, compact: bool) -> El {
             192.0
         })
         .h_full()
-        .padding(12.0)
-        .gap(18.0)
+        .padding(10.0)
+        .gap(12.0)
         .fill(Color::TRANSPARENT)
         .child(sidebar_brand(collapsed, paint))
         .child(menu)
@@ -1688,6 +1745,25 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
             );
     if let Some(pill) = battery_pill {
         route_row = route_row.child(pill);
+    }
+    if ui.snap.elevated.is_active() {
+        route_row = route_row.child(
+            row()
+                .key("phone-elevated")
+                .h(24.0)
+                .px(9.0)
+                .gap(5.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(paint.accent.alpha(0.14))
+                .center_y()
+                .child(icon(&icons::SHIELD, 12.0).color(paint.accent))
+                .child(
+                    text(ui.snap.elevated.mode_label())
+                        .font(rune::TextStyle::new(11.0, 600.0))
+                        .color(paint.accent),
+                ),
+        );
     }
     route_row = route_row.child(
         text(endpoint)
@@ -4322,6 +4398,432 @@ fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
         )
 }
 
+fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
+    let elev = &ui.snap.elevated;
+    let elev_summary = if elev.summary.is_empty() {
+        "Connect your phone over USB or Wireless Debugging once to unlock background clipboard and Android 15+ sensitive OTP notifications without root."
+    } else {
+        elev.summary.as_str()
+    };
+
+    let mut status_pills = row().w_full().gap(8.0).center_y();
+    for (label, ok) in [
+        ("Sensitive OTP AppOp", elev.sensitive_notifications),
+        ("Background Clipboard", elev.background_clipboard),
+        ("Doze Exempt", elev.doze_whitelisted),
+        ("Shizuku Ready", elev.shizuku_installed),
+    ] {
+        status_pills = status_pills.child(tag(label, paint, ok));
+    }
+
+    let wireless_row = if compact {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .role("textbox")
+                    .w_full()
+                    .h(36.0)
+                    .px(11.0)
+                    .center_y()
+                    .radius(9.0)
+                    .continuous_corners()
+                    .fill(paint.inset)
+                    .child(
+                        text_input(&ui.wireless_endpoint, type_::BODY)
+                            .key("wireless-endpoint-input")
+                            .w_full()
+                            .single_line()
+                            .placeholder("Wireless IP:Port (192.168.1.25:38945)", paint.subdued)
+                            .color(paint.t.text)
+                            .caret(paint.accent, paint.accent.alpha(0.22))
+                            .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .role("textbox")
+                            .grow(1.0)
+                            .h(36.0)
+                            .px(11.0)
+                            .center_y()
+                            .radius(9.0)
+                            .continuous_corners()
+                            .fill(paint.inset)
+                            .child(
+                                text_input(&ui.wireless_code, type_::BODY)
+                                    .key("wireless-code-input")
+                                    .w_full()
+                                    .single_line()
+                                    .placeholder("6-digit pair code", paint.subdued)
+                                    .color(paint.t.text)
+                                    .caret(paint.accent, paint.accent.alpha(0.22))
+                                    .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
+                            ),
+                    )
+                    .child(button(
+                        "elevated-wireless-pair",
+                        "Pair",
+                        paint,
+                        false,
+                        |ui| ui.pair_wireless_adb(),
+                    ))
+                    .child(button(
+                        "elevated-wireless-connect",
+                        "Connect",
+                        paint,
+                        false,
+                        |ui| ui.connect_wireless_adb(),
+                    )),
+            )
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                row()
+                    .role("textbox")
+                    .grow(1.2)
+                    .min_w(0.0)
+                    .h(36.0)
+                    .px(11.0)
+                    .center_y()
+                    .radius(9.0)
+                    .continuous_corners()
+                    .fill(paint.inset)
+                    .child(
+                        text_input(&ui.wireless_endpoint, type_::BODY)
+                            .key("wireless-endpoint-input")
+                            .w_full()
+                            .single_line()
+                            .placeholder("Wireless IP:Port (192.168.1.25:38945)", paint.subdued)
+                            .color(paint.t.text)
+                            .caret(paint.accent, paint.accent.alpha(0.22))
+                            .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
+                    ),
+            )
+            .child(
+                row()
+                    .role("textbox")
+                    .w(148.0)
+                    .h(36.0)
+                    .px(11.0)
+                    .center_y()
+                    .radius(9.0)
+                    .continuous_corners()
+                    .fill(paint.inset)
+                    .child(
+                        text_input(&ui.wireless_code, type_::BODY)
+                            .key("wireless-code-input")
+                            .w_full()
+                            .single_line()
+                            .placeholder("6-digit code", paint.subdued)
+                            .color(paint.t.text)
+                            .caret(paint.accent, paint.accent.alpha(0.22))
+                            .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
+                    ),
+            )
+            .child(button(
+                "elevated-wireless-pair",
+                "Pair wireless",
+                paint,
+                false,
+                |ui| ui.pair_wireless_adb(),
+            ))
+            .child(button(
+                "elevated-wireless-connect",
+                "Connect wireless",
+                paint,
+                false,
+                |ui| ui.connect_wireless_adb(),
+            ))
+    };
+
+    let elevated_card = card(
+        "extensions-elevated",
+        paint,
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(section_heading(
+                        &icons::SHIELD,
+                        "Non-root Elevated mode",
+                        "One-shot USB ADB, Wireless Debugging, or Shizuku unlock with zero background polling",
+                        paint,
+                    ))
+                    .child(tag(elev.mode_label(), paint, elev.is_active())),
+            )
+            .child(tonal_block(
+                paint,
+                col()
+                    .w_full()
+                    .gap(10.0)
+                    .child(muted(elev_summary, paint).max_lines(2))
+                    .child(if compact { el() } else { status_pills })
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(action_button(
+                                "elevated-grant",
+                                "Grant via ADB",
+                                Some(&icons::SHIELD),
+                                paint,
+                                true,
+                                |ui| ui.grant_elevated(),
+                            ))
+                            .child(button(
+                                "elevated-refresh",
+                                "Refresh status",
+                                paint,
+                                false,
+                                |ui| ui.refresh_elevated(),
+                            )),
+                    ),
+            ))
+            .child(tonal_block(
+                paint,
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(eyebrow("WIRELESS DEBUGGING (ANDROID 11+)", paint))
+                    .child(wireless_row),
+            )),
+    );
+
+    let ready_caps = ui
+        .snap
+        .capabilities
+        .iter()
+        .filter(|c| c.local_ready && c.peer_ready)
+        .count();
+    let total_caps = ui.snap.capabilities.len();
+    let mut cap_rows = col().key("capability-list").w_full().gap(8.0);
+    for chunk in ui.snap.capabilities.chunks(if compact { 1 } else { 2 }) {
+        let mut line = row().w_full().gap(8.0);
+        for item in chunk {
+            let active = item.local_ready && item.peer_ready;
+            let badge_label = if active {
+                "Ready"
+            } else if item.local_ready {
+                "PC ready"
+            } else {
+                "Optional"
+            };
+            line = line.child(
+                row()
+                    .key(format!("cap-{}", item.id))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(11.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(11.0)
+                    .continuous_corners()
+                    .fill(paint.block)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(&item.title)
+                                    .font(rune::TextStyle::new(12.5, 590.0))
+                                    .color(paint.t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!("{} · {}", item.category, item.id))
+                                    .font(rune::TextStyle::new(10.5, 450.0))
+                                    .color(paint.faint)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(tag(badge_label, paint, active)),
+            );
+        }
+        if !compact && chunk.len() == 1 {
+            line = line.child(el().grow(1.0));
+        }
+        cap_rows = cap_rows.child(line);
+    }
+
+    let capabilities_card = card(
+        "extensions-capabilities",
+        paint,
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(section_heading(
+                        &icons::ZAP,
+                        "Capability matrix",
+                        "Cryptographically authenticated feature set across desktop and phone",
+                        paint,
+                    ))
+                    .child(tag(
+                        format!("{ready_caps} / {total_caps} active"),
+                        paint,
+                        ready_caps > 0,
+                    )),
+            )
+            .child(cap_rows),
+    );
+
+    let mut plugin_list = col().key("plugin-list").w_full().gap(10.0);
+    for slot in &ui.snap.plugins {
+        let id = slot.id.clone();
+        let run_id = slot.id.clone();
+        let enabled = slot.enabled;
+        let running = slot.running;
+        let installed = slot.installed;
+        let state_label = if running {
+            "Sidecar running"
+        } else if installed && enabled {
+            "Ready on PC"
+        } else if enabled {
+            "Negotiation enabled"
+        } else {
+            "Standby · 0 MB"
+        };
+        let mut actions = row().gap(6.0).center_y();
+        actions = actions.child(button(
+            format!("plugin-toggle-{}", slot.id),
+            if enabled { "Disable" } else { "Enable" },
+            paint,
+            !enabled,
+            move |ui| {
+                let target = id.clone();
+                let verb = if enabled { "disable" } else { "enable" };
+                ui.run_plugin_action(verb, target);
+            },
+        ));
+        if installed || running {
+            actions = actions.child(button(
+                format!("plugin-run-{}", slot.id),
+                if running { "Stop" } else { "Start" },
+                paint,
+                running,
+                move |ui| {
+                    let target = run_id.clone();
+                    let verb = if running { "stop" } else { "start" };
+                    ui.run_plugin_action(verb, target);
+                },
+            ));
+        }
+        plugin_list = plugin_list.child(tonal_block(
+            paint,
+            row()
+                .key(format!("plugin-row-{}", slot.id))
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    el().size(38.0, 38.0)
+                        .radius(11.0)
+                        .continuous_corners()
+                        .fill(paint.inset)
+                        .center()
+                        .child(icon(&icons::BLOCKS, 18.0).color(if enabled {
+                            paint.accent
+                        } else {
+                            paint.subdued
+                        })),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(&slot.name)
+                                        .font(rune::TextStyle::new(13.5, 610.0))
+                                        .color(paint.t.text)
+                                        .truncate(),
+                                )
+                                .child(tag(state_label, paint, running || enabled))
+                                .child(if slot.peer_ready {
+                                    tag("Phone add-on ready", paint, true)
+                                } else {
+                                    el()
+                                }),
+                        )
+                        .child(muted(&slot.summary, paint).truncate())
+                        .child(
+                            text(format!("ALPN {}  ·  {}", slot.alpn, slot.pipe_name))
+                                .font(rune::TextStyle::new(10.5, 450.0))
+                                .color(paint.faint)
+                                .truncate(),
+                        ),
+                )
+                .child(actions),
+        ));
+    }
+
+    let plugins_card = card(
+        "extensions-plugins",
+        paint,
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(section_heading(
+                        &icons::BLOCKS,
+                        "Out-of-process add-ons",
+                        "Isolated Named Pipe + iroh QUIC sidecars keep the core daemon tiny",
+                        paint,
+                    ))
+                    .child(action_button(
+                        "plugins-open-folder",
+                        "Add-ons folder",
+                        Some(&icons::FOLDER),
+                        paint,
+                        false,
+                        |ui| {
+                            ui.operation_as(
+                                "Opening add-ons folder",
+                                "Add-ons folder opened",
+                                || bridge::open_folder("plugins"),
+                            );
+                        },
+                    )),
+            )
+            .child(plugin_list),
+    );
+
+    col()
+        .key("extensions")
+        .w_full()
+        .gap(16.0)
+        .child(elevated_card)
+        .child(capabilities_card)
+        .child(plugins_card)
+}
+
 fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
     let mut body = col().key("page-content").w_full().min_w(0.0).gap(18.0);
     if ui.page == Page::Overview {
@@ -4336,6 +4838,7 @@ fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
             Page::Notifications => notifications(ui, paint),
             Page::Links => links(ui, paint),
             Page::Timeline => timeline(ui, paint),
+            Page::Extensions => extensions(ui, paint, compact),
             Page::Pairing => pairing(ui, paint),
             Page::Settings => settings(ui, paint),
             Page::About => about(ui, paint),
@@ -4671,6 +5174,10 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
             ui.navigate(Page::Timeline);
             true
         }
+        Key::Command('9') => {
+            ui.navigate(Page::Extensions);
+            true
+        }
         _ => false,
     }
 }
@@ -4881,6 +5388,29 @@ fn qa_offline(ui: &mut Ui) {
     ui.snap.connection = bridge::Connection::default();
     ui.snap.transfers.clear();
 }
+fn qa_extensions(ui: &mut Ui) {
+    qa_overview(ui);
+    ui.page = Page::Extensions;
+    ui.snap.elevated = bridge::ElevatedStatus {
+        adb_found: true,
+        target_serial: "192.168.1.25:38945".into(),
+        target_model: "OnePlus 13".into(),
+        mode: "wireless_adb".into(),
+        sensitive_notifications: true,
+        background_clipboard: true,
+        accessibility_enabled: true,
+        doze_whitelisted: true,
+        shizuku_installed: true,
+        summary:
+            "Elevated permissions active on OnePlus 13 (OTP=allow, Clipboard=allow, Doze=exempt)"
+                .into(),
+    };
+    if let Some(first) = ui.snap.plugins.first_mut() {
+        first.installed = true;
+        first.enabled = true;
+        first.peer_ready = true;
+    }
+}
 /// A phone plus two computers: one selected over direct LAN, one still connecting over Relay.
 fn qa_multipeer(ui: &mut Ui) {
     qa_overview(ui);
@@ -5087,6 +5617,7 @@ fn main() {
             ("qa-links", qa_links),
             ("qa-pairing", qa_pairing),
             ("qa-settings", qa_settings),
+            ("qa-extensions", qa_extensions),
             ("qa-multipeer", qa_multipeer),
             ("qa-offline", qa_offline),
         ],
@@ -5831,5 +6362,39 @@ mod tests {
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("timeline").is_some());
+    }
+
+    #[test]
+    fn phase5_extensions_page_renders_elevated_capabilities_and_addons() {
+        for size in [(760.0, 510.0), (1020.0, 605.0)] {
+            let mut ui = Ui::init();
+            qa_extensions(&mut ui);
+            let mut rt = Runtime::new(ui, view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            for key in [
+                "extensions",
+                "extensions-elevated",
+                "elevated-grant",
+                "elevated-refresh",
+                "wireless-endpoint-input",
+                "extensions-capabilities",
+                "extensions-plugins",
+                "plugin-row-screen-mirror",
+            ] {
+                assert!(rt.find(key).is_some(), "missing {key} at {size:?}");
+            }
+        }
+        let mut overview_ui = Ui::init();
+        qa_extensions(&mut overview_ui);
+        overview_ui.page = Page::Overview;
+        let mut rt = Runtime::new(overview_ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("phone-elevated").is_some());
+        rt.key(KeyEvent {
+            key: Key::Command('9'),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.page, Page::Extensions);
     }
 }

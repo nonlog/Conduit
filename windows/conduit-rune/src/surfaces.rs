@@ -100,6 +100,7 @@ pub enum PaletteAction {
     SendFolder,
     RingPhone,
     StopRingPhone,
+    GrantElevated,
     ToggleShelf,
     OpenReceivedFolder,
     ToggleConnection,
@@ -332,6 +333,20 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             subtitle: "Stage files, folders, and links for batch send".into(),
             shortcut: "Ctrl+Alt+S",
             action: PaletteAction::ToggleShelf,
+        },
+        PaletteItem {
+            id: "cmd-nav-extensions".into(),
+            title: "Go to Extensions & Elevated mode".into(),
+            subtitle: "Non-root ADB/Shizuku unlock, capability matrix, and QUIC add-ons".into(),
+            shortcut: "Ctrl+9",
+            action: PaletteAction::Navigate("extensions"),
+        },
+        PaletteItem {
+            id: "cmd-grant-elevated".into(),
+            title: "Grant Elevated permissions via ADB".into(),
+            subtitle: "Unlock Android 15+ sensitive OTP & background clipboard without root".into(),
+            shortcut: "",
+            action: PaletteAction::GrantElevated,
         },
         PaletteItem {
             id: "cmd-nav-timeline".into(),

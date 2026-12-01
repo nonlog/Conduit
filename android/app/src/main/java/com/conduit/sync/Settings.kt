@@ -34,7 +34,9 @@ object Settings {
     private const val THEME_MODE = "theme_mode"
     private const val WALLPAPER_ACCENT = "wallpaper_accent"
     private const val MUTED_NOTIF_APPS = "muted_notif_apps"
+    private const val ENABLED_ADDONS = "enabled_addons"
     internal const val MAX_MUTED_NOTIF_APPS = 256
+    internal const val MAX_ENABLED_ADDONS = 16
 
     /**
      * Whether a mirrored notification arrives on the desktop with its text removed.
@@ -136,6 +138,46 @@ object Settings {
     private var glass by mutableStateOf(true)
     private var mutedAppsState by mutableStateOf<Set<String>>(emptySet())
     @Volatile private var mutedAppsFast: Set<String> = emptySet()
+    private var enabledAddonsState by mutableStateOf<Set<String>>(emptySet())
+    @Volatile private var enabledAddonsFast: Set<String> = emptySet()
+
+    var enabledAddons: Set<String>
+        get() = enabledAddonsState
+        private set(value) {
+            enabledAddonsState = value
+            enabledAddonsFast = value
+        }
+
+    fun isAddonEnabled(id: String): Boolean = id.isNotEmpty() && enabledAddonsFast.contains(id)
+
+    @Synchronized
+    fun setAddonEnabled(id: String, enabled: Boolean) {
+        val cleaned = sanitizeAddonId(id) ?: return
+        val current = enabledAddonsFast
+        val next =
+            if (enabled) {
+                if (cleaned in current || current.size >= MAX_ENABLED_ADDONS) return
+                current + cleaned
+            } else {
+                if (cleaned !in current) return
+                current - cleaned
+            }
+        enabledAddons = next
+        save()
+    }
+
+    internal fun parseEnabledAddons(raw: String?): Set<String> =
+        raw.orEmpty()
+            .split(',', ';')
+            .mapNotNull(::sanitizeAddonId)
+            .take(MAX_ENABLED_ADDONS)
+            .toSet()
+
+    private fun sanitizeAddonId(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 48) return null
+        return trimmed.takeIf { s -> s.all { it in 'a'..'z' || it in '0'..'9' || it == '-' } }
+    }
 
     /**
      * Volatile rather than snapshot state: nothing recomposes on it, but [SyncService] reads
@@ -167,6 +209,7 @@ object Settings {
         appearanceMode = stored[THEME_MODE]?.takeIf { it in setOf("system", "light", "dark") } ?: "system"
         wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
         mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
+        enabledAddons = parseEnabledAddons(stored[ENABLED_ADDONS])
         // Says what was restored, because a setting that silently fails to persist looks
         // exactly like one that was never toggled.
         Log.i(TAG, "settings loaded, hide=$hidden wanted=$wanted muted=${mutedAppsFast.size}")
@@ -187,6 +230,7 @@ object Settings {
         appearanceMode = stored[THEME_MODE]?.takeIf { it in setOf("system", "light", "dark") } ?: "system"
         wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
         mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
+        enabledAddons = parseEnabledAddons(stored[ENABLED_ADDONS])
     }
 
     /**
@@ -202,8 +246,9 @@ object Settings {
         }
         runCatching {
             val muted = mutedAppsFast.sorted().joinToString(",")
+            val addons = enabledAddonsFast.sorted().joinToString(",")
             File(files, FILE).writeText(
-                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$WALLPAPER_ACCENT=$wallpaperColors\n$MUTED_NOTIF_APPS=$muted\n",
+                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$WALLPAPER_ACCENT=$wallpaperColors\n$MUTED_NOTIF_APPS=$muted\n$ENABLED_ADDONS=$addons\n",
             )
         }.onFailure { Log.w(TAG, "could not save settings", it) }
     }

@@ -1099,12 +1099,16 @@ private fun SettingsTab(
                                         }
                                     }
 
+                                    ClipboardSyncMode.Elevated -> {
+                                        "Elevated (ADB / Shizuku) · Background read unlocked"
+                                    }
+
                                     ClipboardSyncMode.Accessibility -> {
                                         "Accessibility · Non-root compatibility"
                                     }
 
                                     ClipboardSyncMode.Unavailable -> {
-                                        "Unavailable · Enable Accessibility service"
+                                        "Unavailable · Grant via ADB or enable Accessibility"
                                     }
                                 },
                             onClick = onOpenClipboardAccessibility,
@@ -1162,6 +1166,11 @@ private fun SettingsTab(
                     onRequestBatteryOptimization = onRequestBatteryOptimization,
                     onOpenOplusFreezeSettings = onOpenOplusFreezeSettings,
                 )
+            }
+        }
+        item {
+            MotionSettingsSection("Elevated mode & extensions") {
+                ElevatedModeAndExtensionsCard()
             }
         }
         item {
@@ -1386,6 +1395,237 @@ internal fun BackgroundDeliverySettingsCard(
                         },
                     onClick = onOpenOplusFreezeSettings,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ElevatedModeAndExtensionsCard() {
+    val ctx = LocalContext.current
+    val c = MaterialTheme.colorScheme
+    var refreshTick by androidx.compose.runtime.remember { mutableStateOf(0) }
+    var showGuide by rememberSaveable { mutableStateOf(false) }
+    val elev =
+        androidx.compose.runtime.remember(refreshTick, Settings.enabledAddons) {
+            ElevatedMode.inspect(ctx)
+        }
+    val peerCaps = PeerCapabilities.snapshot
+    val slots =
+        androidx.compose.runtime.remember(refreshTick, Settings.enabledAddons, peerCaps) {
+            PluginBoundary.inspectSlots(ctx)
+        }
+
+    MotionAlertDialog(
+        visible = showGuide,
+        onDismissRequest = { showGuide = false },
+        title = { Text("Non-root Elevated unlock") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Connect over USB or Wireless Debugging once, then click \"Grant via ADB\" in Conduit on Windows or run:",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                ExpressiveBlock(modifier = Modifier.fillMaxWidth(), corner = 14.dp) {
+                    Text(
+                        ElevatedMode.PC_UNLOCK_COMMAND,
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = c.primary,
+                    )
+                }
+                Text(
+                    "This grants RECEIVE_SENSITIVE_NOTIFICATIONS (Android 15+ OTP codes), READ_CLIPBOARD_IN_BACKGROUND, and Doze exemption without root, with zero background polling.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                            cm?.setPrimaryClip(
+                                android.content.ClipData.newPlainText(
+                                    "Conduit ADB command",
+                                    ElevatedMode.adbShellCommand(ctx.packageName),
+                                ),
+                            )
+                            Toast.makeText(ctx, "Copied ADB shell command", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Copy ADB shell")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showGuide = false
+                            ElevatedMode.openDeveloperOptions(ctx)
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Dev options")
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        showGuide = false
+                        ElevatedMode.openShizuku(ctx)
+                    },
+                ) {
+                    Text(if (elev.shizukuInstalled) "Open Shizuku app" else "Learn about Shizuku")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                    cm?.setPrimaryClip(
+                        android.content.ClipData.newPlainText(
+                            "Conduit PC unlock",
+                            ElevatedMode.PC_UNLOCK_COMMAND,
+                        ),
+                    )
+                    Toast.makeText(ctx, "Copied `conduit-daemon elevated grant`", Toast.LENGTH_SHORT).show()
+                    showGuide = false
+                },
+            ) {
+                Text("Copy PC command")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { showGuide = false }) { Text("Close") }
+        },
+    )
+
+    ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth()) {
+            PreferenceRow(
+                icon = R.drawable.ic_brand_sync,
+                title = "Elevated permissions",
+                subtitle =
+                    when {
+                        elev.isElevated ->
+                            "${elev.tier.label} · OTP=${if (elev.sensitiveNotificationsAllowed) "allow" else "std"} · Clip=${if (elev.backgroundClipboardAllowed) "allow" else "std"}"
+                        elev.shizukuInstalled ->
+                            "Shizuku detected · Tap for one-shot ADB / Wireless unlock guide"
+                        else ->
+                            "Standard non-root · Tap to unlock Android 15+ OTP & background clipboard"
+                    },
+                onClick = { showGuide = true },
+                trailing = {
+                    StatusPill(
+                        label = if (elev.isElevated) "Active" else "Guide",
+                        active = elev.isElevated,
+                    )
+                },
+            )
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                ExpressiveBlock(modifier = Modifier.fillMaxWidth(), corner = 16.dp) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Capability matrix",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.onSurface,
+                            )
+                            Text(
+                                if (peerCaps.capabilities.isNotEmpty()) {
+                                    "${peerCaps.capabilities.size} desktop caps synced"
+                                } else {
+                                    "${PluginBoundary.CORE_CAPABILITIES.size} core caps ready"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.primary,
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StatusPill(
+                                label = if (elev.sensitiveNotificationsAllowed) "OTP allow" else "OTP std",
+                                active = elev.sensitiveNotificationsAllowed,
+                            )
+                            StatusPill(
+                                label = if (elev.backgroundClipboardAllowed) "Bg Clip" else "Fg Clip",
+                                active = elev.backgroundClipboardAllowed,
+                            )
+                            StatusPill(
+                                label = if (elev.batteryOptimizationIgnored) "Doze exempt" else "Doze std",
+                                active = elev.batteryOptimizationIgnored,
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = { showGuide = true },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Unlock guide")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    refreshTick++
+                                    runCatching {
+                                        ctx.startService(
+                                            Intent(ctx, SyncService::class.java)
+                                                .setAction(ACTION_REFRESH_CAPABILITIES),
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text("Refresh")
+                            }
+                        }
+                    }
+                }
+            }
+            SettingsDivider()
+            slots.forEachIndexed { index, slot ->
+                val stateTag =
+                    when {
+                        slot.running -> "Running · Verified"
+                        slot.installed && slot.desktopReady -> "Installed · PC ready"
+                        slot.installed -> "Installed · Same signer"
+                        slot.desktopReady -> "PC ready · Optional APK"
+                        else -> "Optional sidecar · 0 MB idle"
+                    }
+                SwitchPreferenceRow(
+                    icon = R.drawable.ic_desktop,
+                    title = slot.spec.name,
+                    subtitle = "$stateTag · ${slot.spec.summary}",
+                    checked = slot.enabled,
+                    onCheckedChange = { next ->
+                        Settings.setAddonEnabled(slot.spec.id, next)
+                        refreshTick++
+                        runCatching {
+                            ctx.startService(
+                                Intent(ctx, SyncService::class.java)
+                                    .setAction(ACTION_REFRESH_CAPABILITIES),
+                            )
+                        }
+                    },
+                )
+                if (index < slots.lastIndex) {
+                    SettingsDivider()
+                }
             }
         }
     }

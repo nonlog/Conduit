@@ -15,6 +15,7 @@ mod config;
 mod control;
 mod data_dir;
 mod doctor;
+mod elevated;
 mod explorer;
 mod file;
 mod handoff;
@@ -24,6 +25,7 @@ mod localsend;
 mod notification_history;
 mod offline_queue;
 mod pairing;
+mod plugins;
 mod ring;
 mod shared_links;
 mod shutdown;
@@ -838,6 +840,89 @@ async fn run() -> Result<()> {
             println!("{}", snap.summary);
             return Ok(());
         }
+        if command == "elevated" {
+            let dir = config_dir()?;
+            let usage = "usage: conduit-daemon elevated <status|grant [serial]|wireless-pair <host:port> <code>|wireless-connect <host:port>>";
+            let action = args.next().context(usage)?.to_string_lossy().into_owned();
+            match action.as_str() {
+                "status" if args.next().is_none() => {
+                    let snap = elevated::inspect(&dir);
+                    let _ = control::plugin_action("refresh", "").await;
+                    println!("{}", snap.summary);
+                }
+                "grant" => {
+                    let serial = args.next().map(|v| v.to_string_lossy().into_owned());
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    let snap = elevated::grant(&dir, serial.as_deref())?;
+                    let _ = control::plugin_action("refresh", "").await;
+                    println!("{}", snap.summary);
+                }
+                "wireless-pair" => {
+                    let endpoint = args.next().context(usage)?.to_string_lossy().into_owned();
+                    let code = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    let msg = elevated::wireless_pair(&dir, &endpoint, &code)?;
+                    let _ = control::plugin_action("refresh", "").await;
+                    println!("{msg}");
+                }
+                "wireless-connect" => {
+                    let endpoint = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    let snap = elevated::wireless_connect(&dir, &endpoint)?;
+                    let _ = control::plugin_action("refresh", "").await;
+                    println!("{}", snap.summary);
+                }
+                _ => bail!("{usage}"),
+            }
+            return Ok(());
+        }
+        if command == "plugins" {
+            let dir = config_dir()?;
+            let usage = "usage: conduit-daemon plugins <list|enable <id>|disable <id>|start <id>|stop <id>>";
+            let action = args.next().context(usage)?.to_string_lossy().into_owned();
+            match action.as_str() {
+                "list" if args.next().is_none() => {
+                    for row in plugins::offline_list(&dir) {
+                        println!(
+                            "{}\t{}\tenabled={}\trunning={}\tinstalled={}\tpeer_ready={}\t{}",
+                            row.id,
+                            row.name,
+                            row.enabled,
+                            row.running,
+                            row.installed,
+                            row.peer_ready,
+                            row.alpn,
+                        );
+                    }
+                }
+                "enable" | "disable" | "start" | "stop" => {
+                    let id = args.next().context(usage)?.to_string_lossy().into_owned();
+                    if args.next().is_some() {
+                        bail!("{usage}");
+                    }
+                    let slot = plugins::validate_plugin_id(&id)?;
+                    match control::plugin_action(&action, slot.id).await {
+                        Ok(()) => println!("Add-on {}: {}", slot.id, action),
+                        Err(err) if matches!(action.as_str(), "enable" | "disable") => {
+                            let cfg = config::Config::load(&dir).unwrap_or_default();
+                            let mgr =
+                                plugins::PluginManager::new(&dir, &cfg.resolved_enabled_plugins());
+                            mgr.set_plugin_enabled(&dir, slot.id, action == "enable")?;
+                            println!("Add-on {} {}d (saved for next start)", slot.id, action);
+                        }
+                        Err(err) => bail!("{err:#}"),
+                    }
+                }
+                _ => bail!("{usage}"),
+            }
+            return Ok(());
+        }
         if command == "update" {
             let dir = config_dir()?;
             let action = args
@@ -1018,6 +1103,15 @@ async fn run() -> Result<()> {
     let control_task_notify_tx = task_notify_tx.clone();
     let (notif_control_tx, _) = broadcast::channel::<control::NotifControlRequest>(32);
     let control_notif_control_tx = notif_control_tx.clone();
+    let (manifest_refresh_tx, _) = broadcast::channel::<()>(8);
+    let control_manifest_refresh_tx = manifest_refresh_tx.clone();
+    let (plugin_control_tx, _) = broadcast::channel::<control::PluginControlSignal>(8);
+    let control_plugin_control_tx = plugin_control_tx.clone();
+    let plugin_manager = Arc::new(plugins::PluginManager::new(
+        &dir,
+        &user_config.resolved_enabled_plugins(),
+    ));
+    let control_plugin_manager = plugin_manager.clone();
     // Likewise one toast thread. A failure here is not fatal: clipboard sync is still
     // worth having on a machine where the notification platform will not cooperate.
     let toasts = match toast::Notifier::start(
@@ -1079,6 +1173,9 @@ async fn run() -> Result<()> {
             control_device_ring_tx,
             control_task_notify_tx,
             control_notif_control_tx,
+            control_manifest_refresh_tx,
+            control_plugin_control_tx,
+            control_plugin_manager,
             control_toasts,
             control_transfers,
             control_offline_queue,
@@ -1237,6 +1334,12 @@ async fn run() -> Result<()> {
                         if let Err(error) = new_config.publish_effective(&dir, DEFAULT_RELAYS) {
                             apply_error = Some(format!("publishing effective settings: {error:#}"));
                         }
+                        if let Err(error) = plugin_manager
+                            .set_enabled_list(&dir, &new_config.resolved_enabled_plugins())
+                        {
+                            apply_error = Some(format!("updating add-on registry: {error:#}"));
+                        }
+                        let _ = manifest_refresh_tx.send(());
 
                         if wanted_tray != tray.is_some() {
                             if wanted_tray {
@@ -1753,6 +1856,9 @@ async fn run() -> Result<()> {
         let desktop_ringer = desktop_ringer.clone();
         let task_notify_tx = task_notify_tx.clone();
         let notif_control_tx = notif_control_tx.clone();
+        let manifest_refresh_tx = manifest_refresh_tx.clone();
+        let plugin_control_tx = plugin_control_tx.clone();
+        let plugin_manager = plugin_manager.clone();
         let data_dir = dir.clone();
         let history = history.clone();
         let offline_queue = offline_queue.clone();
@@ -1786,6 +1892,9 @@ async fn run() -> Result<()> {
                 &desktop_ringer,
                 &task_notify_tx,
                 &notif_control_tx,
+                &manifest_refresh_tx,
+                &plugin_control_tx,
+                &plugin_manager,
                 &end_tx,
                 &data_dir,
                 &history,
@@ -1825,6 +1934,7 @@ async fn run() -> Result<()> {
     history_task.abort();
     let _ = control_task.await;
     let _ = history_task.await;
+    plugin_manager.stop_all();
     drop(listener);
     drop(_advert);
     // Close channels and native message loops while the runtime is still alive,
@@ -2084,6 +2194,9 @@ async fn serve(
     desktop_ringer: &ring::DesktopRinger,
     task_notify_tx: &broadcast::Sender<control::TaskNotifyRequest>,
     notif_control_tx: &broadcast::Sender<control::NotifControlRequest>,
+    manifest_refresh_tx: &broadcast::Sender<()>,
+    plugin_control_tx: &broadcast::Sender<control::PluginControlSignal>,
+    plugin_manager: &Arc<plugins::PluginManager>,
     end_tx: &mpsc::UnboundedSender<DaemonEvent>,
     data_dir: &std::path::Path,
     history: &notification_history::History,
@@ -2133,6 +2246,8 @@ async fn serve(
     let mut device_rings = device_ring_tx.subscribe();
     let mut task_notifies = task_notify_tx.subscribe();
     let mut notif_controls = notif_control_tx.subscribe();
+    let mut manifest_refreshes = manifest_refresh_tx.subscribe();
+    let mut plugin_controls = plugin_control_tx.subscribe();
     // At most one image in flight, and it dies with the session: a peer that vanishes
     // mid-transfer cannot leave a partial buffer behind for the next one to inherit.
     let mut incoming: Option<image::Assembly> = None;
@@ -2157,6 +2272,29 @@ async fn serve(
     let (mut reader, socket_writer) = stream.into_split();
     let mut stream = transfer::Writer::start(socket_writer);
     let mut pending_resume: Option<(control::SendRequest, tokio::time::Instant)> = None;
+
+    if !peer_hello.capabilities.is_empty() || !peer_hello.elevated_mode.is_empty() {
+        let synth = pb::CapabilityManifest {
+            platform: if phone { "android" } else { "windows" }.to_owned(),
+            elevated_mode: peer_hello.elevated_mode.clone(),
+            capabilities: peer_hello.capabilities.clone(),
+            timestamp_ms: now_ms(),
+            ..Default::default()
+        };
+        plugin_manager.record_peer_manifest(data_dir, &synth);
+    }
+    let initial_manifest = plugin_manager.build_manifest(data_dir);
+    if session
+        .send(
+            &mut stream,
+            pb::Kind::CapabilityManifest,
+            &initial_manifest.encode_to_vec(),
+        )
+        .await
+        .is_ok()
+    {
+        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+    }
 
     // Event-driven flush of offline-queued items for this peer immediately on connect.
     for item in offline_queue.drain_for_peer(&remote_id) {
@@ -2740,6 +2878,36 @@ async fn serve(
                         warn!(skipped = n, "shared URL ring lagged")
                     }
                     Err(broadcast::error::RecvError::Closed) => {}
+                }
+                continue;
+            }
+            refresh_ev = manifest_refreshes.recv(), if !heartbeat.awaiting_pong() && control_ready => {
+                if refresh_ev.is_ok() {
+                    let manifest = plugin_manager.build_manifest(data_dir);
+                    session
+                        .send(
+                            &mut stream,
+                            pb::Kind::CapabilityManifest,
+                            &manifest.encode_to_vec(),
+                        )
+                        .await?;
+                    metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            plugin_sig = plugin_controls.recv(), if !heartbeat.awaiting_pong() && control_ready => {
+                if let Ok(sig) = plugin_sig {
+                    let msg = pb::PluginControl {
+                        plugin_id: sig.plugin_id,
+                        action: sig.action,
+                        iroh_alpn: sig.iroh_alpn,
+                        payload: Vec::new(),
+                        timestamp_ms: now_ms(),
+                    };
+                    session
+                        .send(&mut stream, pb::Kind::PluginControl, &msg.encode_to_vec())
+                        .await?;
+                    metrics.frames_out.fetch_add(1, Ordering::Relaxed);
                 }
                 continue;
             }
@@ -3398,6 +3566,43 @@ async fn serve(
                     }
                 }
             }
+            pb::Kind::CapabilityManifest => {
+                let Ok(manifest) = pb::CapabilityManifest::decode(&envelope.payload[..]) else {
+                    warn!("malformed capability manifest dropped");
+                    continue;
+                };
+                info!(
+                    platform = %manifest.platform,
+                    elevated = %manifest.elevated_mode,
+                    caps = manifest.capabilities.len(),
+                    plugins = manifest.plugins.len(),
+                    "peer capability manifest updated"
+                );
+                plugin_manager.record_peer_manifest(data_dir, &manifest);
+            }
+            pb::Kind::PluginControl => {
+                let Ok(ctrl) = pb::PluginControl::decode(&envelope.payload[..]) else {
+                    warn!("malformed plugin control dropped");
+                    continue;
+                };
+                if let Err(err) = plugin_manager.handle_remote_control(data_dir, &ctrl) {
+                    warn!(
+                        plugin = %ctrl.plugin_id,
+                        action = %ctrl.action,
+                        error = %err,
+                        "refused remote add-on control"
+                    );
+                }
+                let updated = plugin_manager.build_manifest(data_dir);
+                session
+                    .send(
+                        &mut stream,
+                        pb::Kind::CapabilityManifest,
+                        &updated.encode_to_vec(),
+                    )
+                    .await?;
+                metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+            }
             other => warn!(?other, "unhandled kind"),
         }
     }
@@ -3703,6 +3908,8 @@ fn inbound_hello(
             .unwrap_or_default(),
         lan_hint,
         iroh_endpoint_id: iroh_endpoint_id.to_owned(),
+        capabilities: plugins::local_capability_ids(dir),
+        elevated_mode: elevated::read_cached(dir).mode,
     }
 }
 

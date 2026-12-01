@@ -36,6 +36,8 @@ pub struct Config {
     pub battery_low_threshold: Option<u32>,
     /// `None` defaults to `true`: notify once when phone reaches 100% while charging.
     pub battery_full_alert: Option<bool>,
+    /// Semicolon-separated enabled out-of-process add-on slot IDs.
+    pub enabled_plugins: Option<String>,
 }
 
 impl Config {
@@ -112,6 +114,11 @@ impl Config {
         if let Some(value) = self.battery_full_alert {
             body.push_str("battery_full_alert=");
             body.push_str(if value { "true" } else { "false" });
+            body.push('\n');
+        }
+        if let Some(value) = &self.enabled_plugins {
+            body.push_str("enabled_plugins=");
+            body.push_str(value);
             body.push('\n');
         }
         std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
@@ -204,6 +211,13 @@ impl Config {
 
     pub fn localsend_enabled(&self) -> bool {
         self.localsend_enabled.unwrap_or(false)
+    }
+
+    pub fn resolved_enabled_plugins(&self) -> Vec<String> {
+        self.enabled_plugins
+            .as_deref()
+            .map(split_relays)
+            .unwrap_or_default()
     }
 
     pub fn resolved_iroh_relays(&self) -> Vec<String> {
@@ -436,6 +450,7 @@ fn parse(text: &str) -> Result<Config> {
                     ),
                 })
             }
+            "enabled_plugins" => config.enabled_plugins = Some(value),
             other => bail!("unknown configuration key {other:?} on line {}", index + 1),
         }
     }

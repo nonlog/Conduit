@@ -162,6 +162,60 @@ pub struct BatteryStatus {
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
+pub struct ElevatedStatus {
+    pub adb_found: bool,
+    pub target_serial: String,
+    pub target_model: String,
+    pub mode: String,
+    pub sensitive_notifications: bool,
+    pub background_clipboard: bool,
+    pub accessibility_enabled: bool,
+    pub doze_whitelisted: bool,
+    pub shizuku_installed: bool,
+    pub summary: String,
+}
+
+impl ElevatedStatus {
+    pub fn is_active(&self) -> bool {
+        !self.mode.is_empty() && self.mode != "none"
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        match self.mode.as_str() {
+            "adb" => "Elevated · USB ADB",
+            "wireless_adb" => "Elevated · Wireless ADB",
+            "shizuku" => "Elevated · Shizuku",
+            "lsposed" => "Elevated · LSPosed",
+            _ => "Standard non-root",
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct CapabilityItem {
+    pub id: String,
+    pub category: String,
+    pub local_ready: bool,
+    pub peer_ready: bool,
+    pub title: String,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct PluginSlot {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub transport: String,
+    pub alpn: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub running: bool,
+    pub peer_ready: bool,
+    pub pipe_name: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
     pub connection: Connection,
     pub pairing: Pairing,
@@ -175,6 +229,9 @@ pub struct Snapshot {
     pub usb_adb: UsbAdbStatus,
     pub update_status: UpdateStatus,
     pub battery: BatteryStatus,
+    pub elevated: ElevatedStatus,
+    pub capabilities: Vec<CapabilityItem>,
+    pub plugins: Vec<PluginSlot>,
     pub peers: Vec<PeerDevice>,
     pub daemon_available: bool,
 }
@@ -196,6 +253,10 @@ pub const OBSERVED_FILES: &[&str] = &[
     "doctor.tsv",
     "usb-adb.txt",
     "update-status.txt",
+    "battery.txt",
+    "elevated-status.txt",
+    "plugins.tsv",
+    "capabilities.tsv",
     "link-intent.txt",
     "effective-settings.txt",
 ];
@@ -618,6 +679,193 @@ fn parse_battery(map: &BTreeMap<String, String>) -> BatteryStatus {
     }
 }
 
+fn parse_elevated_status(map: &BTreeMap<String, String>) -> ElevatedStatus {
+    let mode = get(map, "mode");
+    ElevatedStatus {
+        adb_found: get(map, "adb_found") == "true",
+        target_serial: get(map, "target_serial"),
+        target_model: get(map, "target_model"),
+        mode: if mode.is_empty() { "none".into() } else { mode },
+        sensitive_notifications: get(map, "sensitive_notifications") == "true",
+        background_clipboard: get(map, "background_clipboard") == "true",
+        accessibility_enabled: get(map, "accessibility_enabled") == "true",
+        doze_whitelisted: get(map, "doze_whitelisted") == "true",
+        shizuku_installed: get(map, "shizuku_installed") == "true",
+        summary: get(map, "summary"),
+    }
+}
+
+fn parse_plugin_slot(line: &str) -> Option<PluginSlot> {
+    let cols: Vec<_> = line.splitn(11, '\t').collect();
+    if cols.len() != 11 || cols[0].is_empty() {
+        return None;
+    }
+    Some(PluginSlot {
+        id: cols[0].into(),
+        name: cols[1].into(),
+        version: cols[2].into(),
+        transport: cols[3].into(),
+        alpn: cols[4].into(),
+        installed: cols[5] == "1",
+        enabled: cols[6] == "1",
+        running: cols[7] == "1",
+        peer_ready: cols[8] == "1",
+        pipe_name: cols[9].into(),
+        summary: cols[10].into(),
+    })
+}
+
+fn default_plugin_slots() -> Vec<PluginSlot> {
+    let ver = env!("CARGO_PKG_VERSION");
+    [
+        (
+            "screen-mirror",
+            "Screen Mirror & Audio",
+            "conduit/plugin/screen-mirror/1",
+            "Low-latency H.264/Opus phone display & audio stream over dedicated iroh QUIC ALPN",
+        ),
+        (
+            "virtual-webcam",
+            "Phone as Webcam & Mic",
+            "conduit/plugin/virtual-webcam/1",
+            "Camera2 + virtual camera/microphone sidecar isolated from core sync daemon",
+        ),
+        (
+            "telephony-sms",
+            "SMS & Call Companion",
+            "conduit/plugin/telephony-sms/1",
+            "Same-signature SMS & call-state add-on keeping core Conduit store-clean",
+        ),
+        (
+            "remote-input",
+            "Remote Input & Media",
+            "conduit/plugin/remote-input/1",
+            "Bi-directional virtual touchpad, keyboard, and media session control sidecar",
+        ),
+        (
+            "cloud-files",
+            "Remote Storage Browse",
+            "conduit/plugin/cloud-files/1",
+            "On-demand phone folder tree browse over isolated QUIC sidecar stream",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, name, alpn, summary)| PluginSlot {
+        id: id.into(),
+        name: name.into(),
+        version: ver.into(),
+        transport: "named-pipe+iroh".into(),
+        alpn: alpn.into(),
+        installed: false,
+        enabled: false,
+        running: false,
+        peer_ready: false,
+        pipe_name: format!(r"\\.\pipe\Conduit.Plugin.{id}.v1"),
+        summary: summary.into(),
+    })
+    .collect()
+}
+
+fn parse_capability_item(line: &str) -> Option<CapabilityItem> {
+    let cols: Vec<_> = line.splitn(5, '\t').collect();
+    if cols.len() != 5 || cols[0].is_empty() {
+        return None;
+    }
+    Some(CapabilityItem {
+        id: cols[0].into(),
+        category: cols[1].into(),
+        local_ready: cols[2] == "1",
+        peer_ready: cols[3] == "1",
+        title: cols[4].into(),
+    })
+}
+
+fn default_capabilities() -> Vec<CapabilityItem> {
+    [
+        (
+            "clipboard.text",
+            "Core",
+            true,
+            "Encrypted text clipboard sync",
+        ),
+        (
+            "clipboard.image",
+            "Core",
+            true,
+            "Image & screenshot clipboard",
+        ),
+        (
+            "files.resumable",
+            "Core",
+            true,
+            "Resumable SHA-256 file & folder sync",
+        ),
+        (
+            "notifications.mirror",
+            "Core",
+            true,
+            "Actionable notification & OTP mirror",
+        ),
+        (
+            "notifications.live_update",
+            "Core",
+            true,
+            "Android 16 Live Update progress",
+        ),
+        (
+            "handoff.url_geo_video",
+            "Core",
+            true,
+            "URL, geo: map & video timestamp handoff",
+        ),
+        (
+            "device.battery",
+            "Core",
+            true,
+            "Event-driven phone battery & alerts",
+        ),
+        (
+            "device.ring",
+            "Core",
+            true,
+            "Bi-directional Find My Device ring",
+        ),
+        (
+            "transport.iroh_quic",
+            "Transport",
+            true,
+            "iroh QUIC NAT hole-punching + relay",
+        ),
+        (
+            "transport.usb_adb",
+            "Transport",
+            true,
+            "Zero-radio USB ADB loopback tunnel",
+        ),
+        (
+            "elevated.background_clipboard",
+            "Elevated",
+            false,
+            "Background clipboard sync (ADB / Shizuku / LSPosed)",
+        ),
+        (
+            "elevated.sensitive_notifications",
+            "Elevated",
+            false,
+            "Android 15+ sensitive OTP notification unlock",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, category, ready, title)| CapabilityItem {
+        id: id.into(),
+        category: category.into(),
+        local_ready: true,
+        peer_ready: ready,
+        title: title.into(),
+    })
+    .collect()
+}
+
 fn parse_usb_adb(map: &BTreeMap<String, String>) -> UsbAdbStatus {
     UsbAdbStatus {
         adb_found: get(map, "adb_found") == "true",
@@ -916,6 +1164,31 @@ pub fn snapshot() -> Snapshot {
         usb_adb: parse_usb_adb(&kv(&dir.join("usb-adb.txt"))),
         update_status: parse_update_status(&kv(&dir.join("update-status.txt"))),
         battery: parse_battery(&kv(&dir.join("battery.txt"))),
+        elevated: parse_elevated_status(&kv(&dir.join("elevated-status.txt"))),
+        capabilities: {
+            let parsed: Vec<_> = bounded(&dir.join("capabilities.tsv"), 128 * 1024)
+                .lines()
+                .take(32)
+                .filter_map(parse_capability_item)
+                .collect();
+            if parsed.is_empty() {
+                default_capabilities()
+            } else {
+                parsed
+            }
+        },
+        plugins: {
+            let parsed: Vec<_> = bounded(&dir.join("plugins.tsv"), 128 * 1024)
+                .lines()
+                .take(16)
+                .filter_map(parse_plugin_slot)
+                .collect();
+            if parsed.is_empty() {
+                default_plugin_slots()
+            } else {
+                parsed
+            }
+        },
         peers,
         daemon_available: daemon_path().is_some(),
     }
@@ -1085,6 +1358,41 @@ pub fn ring_phone(stop: bool, duration_secs: u32) -> Result<(), String> {
         let secs = duration_secs.clamp(5, 60).to_string();
         daemon_command(&["ring", "--duration", &secs]).map(|_| ())
     }
+}
+
+pub fn elevated_status() -> Result<(), String> {
+    daemon_command(&["elevated", "status"]).map(|_| ())
+}
+
+pub fn elevated_grant() -> Result<(), String> {
+    daemon_command(&["elevated", "grant"]).map(|_| ())
+}
+
+pub fn elevated_wireless_pair(endpoint: &str, code: &str) -> Result<(), String> {
+    let ep = endpoint.trim();
+    let digits = code.trim();
+    if ep.is_empty() || digits.is_empty() {
+        return Err("Enter both IP:Port and the 6-digit Wireless Debugging pairing code".into());
+    }
+    daemon_command(&["elevated", "wireless-pair", ep, digits]).map(|_| ())
+}
+
+pub fn elevated_wireless_connect(endpoint: &str) -> Result<(), String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() {
+        return Err("Enter the phone's Wireless Debugging IP:Port".into());
+    }
+    daemon_command(&["elevated", "wireless-connect", ep]).map(|_| ())
+}
+
+pub fn plugin_action(action: &str, id: &str) -> Result<(), String> {
+    if !["enable", "disable", "start", "stop"].contains(&action) {
+        return Err("Invalid add-on action".into());
+    }
+    if id.trim().is_empty() {
+        return Err("Add-on identifier is missing".into());
+    }
+    daemon_command(&["plugins", action, id.trim()]).map(|_| ())
 }
 
 pub fn desktop_open_handoff(raw: &str) -> String {
@@ -1329,6 +1637,10 @@ pub fn open_external(url: &str) -> Result<(), String> {
 pub fn open_folder(kind: &str) -> Result<(), String> {
     let path = if kind == "data" {
         data_dir()
+    } else if kind == "plugins" {
+        let dir = data_dir().join("plugins");
+        let _ = fs::create_dir_all(&dir);
+        dir
     } else if kind == "received" {
         receive_dir_path()
     } else {
@@ -1687,9 +1999,34 @@ mod tests {
             "doctor.tsv",
             "usb-adb.txt",
             "update-status.txt",
+            "battery.txt",
+            "elevated-status.txt",
+            "plugins.tsv",
+            "capabilities.tsv",
         ] {
             assert!(OBSERVED_FILES.contains(&name), "{name} is not observed");
         }
+    }
+
+    #[test]
+    fn elevated_and_plugin_parsers_round_trip_and_provide_defaults() {
+        let mut map = BTreeMap::new();
+        map.insert("mode".into(), "adb".into());
+        map.insert("sensitive_notifications".into(), "true".into());
+        map.insert("background_clipboard".into(), "true".into());
+        let elev = parse_elevated_status(&map);
+        assert!(elev.is_active());
+        assert_eq!(elev.mode_label(), "Elevated · USB ADB");
+        assert!(elev.sensitive_notifications && elev.background_clipboard);
+
+        let slot = parse_plugin_slot(
+            "screen-mirror\tScreen Mirror & Audio\t0.1.34\tnamed-pipe+iroh\tconduit/plugin/screen-mirror/1\t1\t1\t0\t1\t\\\\.\\pipe\\Conduit.Plugin.screen-mirror.v1\tSummary",
+        )
+        .unwrap();
+        assert_eq!(slot.id, "screen-mirror");
+        assert!(slot.installed && slot.enabled && !slot.running && slot.peer_ready);
+        assert_eq!(default_plugin_slots().len(), 5);
+        assert!(default_capabilities().len() >= 10);
     }
 
     #[test]

@@ -41,8 +41,10 @@ enum Kind {
   SHARED_URL         = 40;
   WALLPAPER_PREVIEW  = 41;
   UPDATE_HINT        = 42;  // peer <-> peer validated GitHub release hint
-  DEVICE_BATTERY     = 43;  // phone -> desktop event-driven battery/charging state
-  DEVICE_RING        = 44;  // peer <-> peer Find My Device audible ring / stop
+  DEVICE_BATTERY      = 43;  // phone -> desktop event-driven battery/charging state
+  DEVICE_RING         = 44;  // peer <-> peer Find My Device audible ring / stop
+  CAPABILITY_MANIFEST = 45;  // peer <-> peer capability matrix, elevated tier & add-on boundary
+  PLUGIN_CONTROL      = 46;  // peer <-> peer on-demand out-of-process add-on start/stop/status
 }
 
 message Envelope {
@@ -75,8 +77,10 @@ message PairRequest {
   uint32     transfer_protocol = 7;  // 2: SHA-256, relative_path, pause, offset resume; 1: FileResult/FileCancel; 0: legacy
   DeviceKind device_kind       = 8;  // endpoint form factor; never trusted to escalate Phone privileges
   bytes      pairing_proof     = 9;  // SHA-256("conduit-pair-proof-v1:" + code + ":" + initiator_id + ":" + responder_id)
-  string     lan_hint          = 10; // desktop only: "ip:port" of its listener on the interface used for this session; the phone dials it once instead of relying on multicast discovery
-  string     iroh_endpoint_id  = 11; // 64-char hex Ed25519 iroh EndpointId for WAN QUIC hole-punching / relay
+  string          lan_hint          = 10; // desktop only: "ip:port" of its listener on the interface used for this session; the phone dials it once instead of relying on multicast discovery
+  string          iroh_endpoint_id  = 11; // 64-char hex Ed25519 iroh EndpointId for WAN QUIC hole-punching / relay
+  repeated string capabilities      = 12; // negotiated core + active out-of-process add-on capability ids
+  string          elevated_mode     = 13; // "none", "adb", "wireless_adb", "shizuku", "lsposed"
 }
 
 message PairResponse {
@@ -340,4 +344,38 @@ message DeviceRing {
   string reason        = 3;
   string source_name   = 4;
   uint64 timestamp_ms  = 5;
+}
+
+// Out-of-process add-on / sidecar descriptor advertised inside CapabilityManifest.
+// Core Conduit never loads heavy media codecs, virtual cameras, or telephony hooks in-process.
+message PluginDescriptor {
+  string id        = 1;  // e.g. "screen-mirror", "virtual-webcam", "telephony-sms", "remote-input", "cloud-files"
+  string name      = 2;
+  string version   = 3;
+  string transport = 4;  // "iroh-alpn", "named-pipe", "aidl"
+  string alpn      = 5;  // e.g. "conduit/plugin/screen-mirror/1"
+  bool   installed = 6;
+  bool   enabled   = 7;
+  bool   running   = 8;
+  string summary   = 9;
+}
+
+// Sent after Noise XX authentication and whenever Elevated mode or add-on readiness changes.
+message CapabilityManifest {
+  string                    platform                = 1;  // "windows" or "android"
+  string                    elevated_mode           = 2;  // "none", "adb", "wireless_adb", "shizuku", "lsposed"
+  bool                      background_clipboard    = 3;
+  bool                      sensitive_notifications = 4;  // Android 15+ sensitive OTP / notification content AppOp
+  repeated string           capabilities            = 5;
+  repeated PluginDescriptor plugins                 = 6;  // bounded <= 16
+  uint64                    timestamp_ms            = 7;
+}
+
+// On-demand peer <-> peer control envelope for out-of-process add-ons.
+message PluginControl {
+  string plugin_id    = 1;
+  string action       = 2;  // "start", "stop", "status"
+  string iroh_alpn    = 3;
+  bytes  payload      = 4;  // bounded <= 16 KiB metadata
+  uint64 timestamp_ms = 5;
 }

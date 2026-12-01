@@ -117,6 +117,21 @@ lucide!(
     "close",
     r#"<path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#
 );
+lucide!(
+    SHIELD,
+    "lucide-shield-check",
+    r#"<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="m9 12 2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    BLOCKS,
+    "lucide-blocks",
+    r#"<rect x="14" y="3" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h15a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    ZAP,
+    "lucide-zap",
+    r#"<path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
 
 #[cfg(test)]
 mod tests {
@@ -152,6 +167,9 @@ mod tests {
             &FILE_TEXT,
             &MONITOR,
             &CLOSE,
+            &SHIELD,
+            &BLOCKS,
+            &ZAP,
         ] {
             assert!(
                 rune::text::icon_coverage(icon, 24)

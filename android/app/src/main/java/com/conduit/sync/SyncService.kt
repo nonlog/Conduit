@@ -24,6 +24,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.DeviceKind
 import com.conduit.sync.proto.NotifAction
 import com.conduit.sync.proto.NotifMuteApp
@@ -31,6 +32,7 @@ import com.conduit.sync.proto.NotifRemove
 import com.conduit.sync.proto.TaskNotify
 import com.conduit.sync.proto.PeerInfo
 import com.conduit.sync.proto.PeerRoster
+import com.conduit.sync.proto.PluginControl
 import com.conduit.sync.proto.DeviceRing
 import com.conduit.sync.proto.SharedUrl
 import com.conduit.sync.proto.UpdateHint
@@ -240,7 +242,7 @@ const val EXTRA_PEER_ID = "peer_id"
 internal fun serviceStartMayRedial(
     action: String?,
     connected: Boolean,
-) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP
+) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL
 
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
@@ -249,6 +251,10 @@ const val ACTION_CONNECT_USB = "com.conduit.sync.CONNECT_USB"
 const val ACTION_BROADCAST_UPDATE_HINT = "com.conduit.sync.BROADCAST_UPDATE_HINT"
 const val ACTION_RING_DESKTOP = "com.conduit.sync.RING_DESKTOP"
 const val ACTION_STOP_RING = "com.conduit.sync.STOP_RING"
+const val ACTION_REFRESH_CAPABILITIES = "com.conduit.sync.REFRESH_CAPABILITIES"
+const val ACTION_PLUGIN_CONTROL = "com.conduit.sync.PLUGIN_CONTROL"
+const val EXTRA_PLUGIN_ID = "plugin_id"
+const val EXTRA_PLUGIN_ACTION = "plugin_action"
 const val EXTRA_FEATURE = "feature"
 const val FEATURE_NOTIFICATIONS = "notifications"
 const val FEATURE_CLIPBOARD = "clipboard"
@@ -869,6 +875,11 @@ class SyncService : Service() {
                                     maybeRecheckLanAfterRelay()
                                     knownPeer?.let { flushOfflineQueue(it, link) }
                                     sendBatterySnapshot(link, force = true)
+                                    queueIo.execute {
+                                        if (!destroyed) {
+                                            link.sendCapabilityManifest(PluginBoundary.buildManifest(this@SyncService))
+                                        }
+                                    }
                                 }
                             }
 
@@ -1133,6 +1144,22 @@ class SyncService : Service() {
                         }
                     }
 
+                    override fun onCapabilityManifest(manifest: CapabilityManifest) {
+                        val id = knownPeer.orEmpty()
+                        main.post {
+                            if (!destroyed) PeerCapabilities.update(id, manifest)
+                        }
+                    }
+
+                    override fun onPluginControl(control: PluginControl) {
+                        queueIo.execute {
+                            if (!destroyed) {
+                                PluginBoundary.dispatchControl(this@SyncService, control)
+                                link.sendCapabilityManifest(PluginBoundary.buildManifest(this@SyncService))
+                            }
+                        }
+                    }
+
                     override fun onTaskNotify(task: TaskNotify) {
                         main.post {
                             if (!destroyed) {
@@ -1291,7 +1318,28 @@ class SyncService : Service() {
                         if (!destroyed) DesktopAlerts.show(this, task, desktopNameFor(peerId))
                     }
                 },
-                onPeerConnected = { peerId, peerLink -> flushOfflineQueue(peerId, peerLink); sendBatterySnapshot(peerLink, force = true) },
+                onPeerConnected = { peerId, peerLink ->
+                    flushOfflineQueue(peerId, peerLink)
+                    sendBatterySnapshot(peerLink, force = true)
+                    queueIo.execute {
+                        if (!destroyed) {
+                            peerLink.sendCapabilityManifest(PluginBoundary.buildManifest(this))
+                        }
+                    }
+                },
+                onCapabilityManifest = { peerId, manifest ->
+                    main.post {
+                        if (!destroyed) PeerCapabilities.update(peerId, manifest)
+                    }
+                },
+                onPluginControl = { _, peerLink, ctrl ->
+                    queueIo.execute {
+                        if (!destroyed) {
+                            PluginBoundary.dispatchControl(this, ctrl)
+                            peerLink.sendCapabilityManifest(PluginBoundary.buildManifest(this))
+                        }
+                    }
+                },
             )
         companions.reconcile(knownPeer)
 
@@ -1525,6 +1573,43 @@ class SyncService : Service() {
                 DeviceRinger.stop(this)
             }
 
+            intent?.action == ACTION_REFRESH_CAPABILITIES -> {
+                queueIo.execute {
+                    if (!destroyed) {
+                        val manifest = PluginBoundary.buildManifest(this)
+                        connectedLinks().forEach { (_, peerLink) ->
+                            peerLink.sendCapabilityManifest(manifest)
+                        }
+                    }
+                }
+            }
+
+            intent?.action == ACTION_PLUGIN_CONTROL -> {
+                val pluginId = intent.getStringExtra(EXTRA_PLUGIN_ID).orEmpty()
+                val action = intent.getStringExtra(EXTRA_PLUGIN_ACTION).orEmpty()
+                val spec = PluginBoundary.specFor(pluginId)
+                if (spec != null && action in setOf("start", "stop", "status")) {
+                    queueIo.execute {
+                        if (!destroyed) {
+                            val ctrl =
+                                PluginControl
+                                    .newBuilder()
+                                    .setPluginId(spec.id)
+                                    .setAction(action)
+                                    .setIrohAlpn(spec.alpn)
+                                    .setTimestampMs(System.currentTimeMillis())
+                                    .build()
+                            PluginBoundary.dispatchControl(this, ctrl)
+                            val manifest = PluginBoundary.buildManifest(this)
+                            connectedLinks().forEach { (_, peerLink) ->
+                                peerLink.sendPluginControl(ctrl)
+                                peerLink.sendCapabilityManifest(manifest)
+                            }
+                        }
+                    }
+                }
+            }
+
             intent?.action == ACTION_BROADCAST_UPDATE_HINT -> {
                 val version = intent.getStringExtra("version").orEmpty()
                 val releaseUrl = intent.getStringExtra("release_url").orEmpty()
@@ -1610,6 +1695,8 @@ class SyncService : Service() {
         runCatching { unregisterReceiver(usbPowerReceiver) }
         runCatching { unregisterReceiver(batteryReceiver) }
         DeviceRinger.stop(this)
+        PluginBoundary.unbindAll(this)
+        PeerCapabilities.reset()
         discovery.stop()
         queueIo.shutdownNow()
         link.close()

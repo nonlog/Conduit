@@ -53,6 +53,7 @@ const NOTIF_MUTE_APP_COMMAND: &str = "\0notif-mute-app\0";
 const TASK_NOTIFY_COMMAND: &str = "\0task-notify\0";
 const UPDATE_HINT_COMMAND: &str = "\0update-hint\0";
 const DEVICE_RING_COMMAND: &str = "\0device-ring\0";
+const PLUGIN_ACTION_COMMAND: &str = "\0plugin-action\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferProgress {
@@ -124,6 +125,13 @@ pub struct DeviceRingRequest {
     pub reason: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct PluginControlSignal {
+    pub plugin_id: String,
+    pub action: String,
+    pub iroh_alpn: String,
+}
+
 /// A user-shared web page for one peer (or the selected peer when `to` is unset).
 #[derive(Clone, Debug)]
 pub struct SharedUrlRequest {
@@ -163,6 +171,9 @@ pub async fn serve(
     device_ring_tx: broadcast::Sender<DeviceRingRequest>,
     task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
+    manifest_refresh_tx: broadcast::Sender<()>,
+    plugin_control_tx: broadcast::Sender<PluginControlSignal>,
+    plugin_manager: std::sync::Arc<crate::plugins::PluginManager>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
     offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
@@ -192,6 +203,9 @@ pub async fn serve(
         let device_ring_tx = device_ring_tx.clone();
         let task_notify_tx = task_notify_tx.clone();
         let notif_control_tx = notif_control_tx.clone();
+        let manifest_refresh_tx = manifest_refresh_tx.clone();
+        let plugin_control_tx = plugin_control_tx.clone();
+        let plugin_manager = plugin_manager.clone();
         let toasts = toasts.clone();
         let transfers = transfers.clone();
         let offline_queue = offline_queue.clone();
@@ -210,6 +224,9 @@ pub async fn serve(
                 device_ring_tx,
                 task_notify_tx,
                 notif_control_tx,
+                manifest_refresh_tx,
+                plugin_control_tx,
+                plugin_manager,
                 toasts,
                 transfers,
                 offline_queue,
@@ -236,6 +253,9 @@ async fn handle(
     device_ring_tx: broadcast::Sender<DeviceRingRequest>,
     task_notify_tx: broadcast::Sender<TaskNotifyRequest>,
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
+    manifest_refresh_tx: broadcast::Sender<()>,
+    plugin_control_tx: broadcast::Sender<PluginControlSignal>,
+    plugin_manager: std::sync::Arc<crate::plugins::PluginManager>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
     offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
@@ -453,6 +473,57 @@ async fn handle(
                 duration_secs,
                 reason: reason.to_owned(),
             });
+            Ok(())
+        })();
+        reply(&mut pipe, outcome).await;
+        return Ok(());
+    }
+    if let Some(rest) = request.strip_prefix(PLUGIN_ACTION_COMMAND) {
+        let outcome: Result<()> = (|| {
+            let mut fields = rest.splitn(2, '\t');
+            let action = fields.next().unwrap_or_default().trim();
+            let plugin_id = fields.next().unwrap_or_default().trim();
+            match action {
+                "refresh" => {
+                    plugin_manager.publish_files(&dir)?;
+                    let _ = manifest_refresh_tx.send(());
+                }
+                "enable" => {
+                    plugin_manager.set_plugin_enabled(&dir, plugin_id, true)?;
+                    let _ = manifest_refresh_tx.send(());
+                }
+                "disable" => {
+                    let slot = crate::plugins::validate_plugin_id(plugin_id)?;
+                    plugin_manager.set_plugin_enabled(&dir, slot.id, false)?;
+                    let _ = plugin_control_tx.send(PluginControlSignal {
+                        plugin_id: slot.id.to_owned(),
+                        action: "stop".to_owned(),
+                        iroh_alpn: slot.alpn.to_owned(),
+                    });
+                    let _ = manifest_refresh_tx.send(());
+                }
+                "start" => {
+                    let slot = crate::plugins::validate_plugin_id(plugin_id)?;
+                    plugin_manager.start_plugin(&dir, slot.id)?;
+                    let _ = plugin_control_tx.send(PluginControlSignal {
+                        plugin_id: slot.id.to_owned(),
+                        action: "start".to_owned(),
+                        iroh_alpn: slot.alpn.to_owned(),
+                    });
+                    let _ = manifest_refresh_tx.send(());
+                }
+                "stop" => {
+                    let slot = crate::plugins::validate_plugin_id(plugin_id)?;
+                    plugin_manager.stop_plugin(&dir, slot.id)?;
+                    let _ = plugin_control_tx.send(PluginControlSignal {
+                        plugin_id: slot.id.to_owned(),
+                        action: "stop".to_owned(),
+                        iroh_alpn: slot.alpn.to_owned(),
+                    });
+                    let _ = manifest_refresh_tx.send(());
+                }
+                other => bail!("unknown add-on action {other:?}"),
+            }
             Ok(())
         })();
         reply(&mut pipe, outcome).await;
@@ -988,6 +1059,15 @@ pub async fn ring_device(
         reason.replace(['\t', '\n', '\r'], " "),
     );
     simple_command(&command, "device ring").await
+}
+
+pub async fn plugin_action(action: &str, plugin_id: &str) -> Result<()> {
+    let command = format!(
+        "{PLUGIN_ACTION_COMMAND}{}\t{}",
+        action.replace(['\t', '\n', '\r'], " "),
+        plugin_id.replace(['\t', '\n', '\r'], " "),
+    );
+    simple_command(&command, "add-on action").await
 }
 
 pub async fn share_url(to: Option<&str>, url: &str, title: &str) -> Result<()> {

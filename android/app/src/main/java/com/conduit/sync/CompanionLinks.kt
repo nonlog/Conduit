@@ -5,9 +5,11 @@ import android.net.Network
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.NotifAction
 import com.conduit.sync.proto.NotifMuteApp
 import com.conduit.sync.proto.NotifRemove
+import com.conduit.sync.proto.PluginControl
 import com.conduit.sync.proto.TaskNotify
 import java.net.InetSocketAddress
 
@@ -41,6 +43,8 @@ internal class CompanionLinks(
     private val onMuteNotificationApp: (NotifMuteApp) -> Unit = {},
     private val onTaskNotify: (String, TaskNotify) -> Unit = { _, _ -> },
     private val onPeerConnected: (String, Link) -> Unit = { _, _ -> },
+    private val onCapabilityManifest: (String, CapabilityManifest) -> Unit = { _, _ -> },
+    private val onPluginControl: (String, Link, PluginControl) -> Unit = { _, _, _ -> },
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val peers = LinkedHashMap<String, Peer>()
@@ -239,6 +243,8 @@ internal class CompanionLinks(
                 override fun onNotificationMuteApp(mute: NotifMuteApp) = onMuteNotificationApp(mute)
                 override fun onTaskNotify(task: TaskNotify) = onTaskNotify(id, task)
                 override fun onWallpaperHash(hash: ByteArray) = onWallpaper(link, hash)
+                override fun onCapabilityManifest(manifest: CapabilityManifest) = onCapabilityManifest(id, manifest)
+                override fun onPluginControl(control: PluginControl) = onPluginControl(id, link, control)
                 override fun onSessionLost() = Unit
             },
             openIncomingFile = { offer -> Files.Incoming.begin(context.contentResolver, offer, java.io.File(context.cacheDir, "partials")) },

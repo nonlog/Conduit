@@ -75,7 +75,25 @@ object ConnectionDoctor {
         } else {
             DoctorCheck("notifications", DoctorSeverity.Warn, "Notification access", "Not granted", "Enable Conduit in Android Notification Access to mirror notifications")
         }
-        out += DoctorCheck("clipboard", DoctorSeverity.Ok, "Clipboard sync", clipboardMode.name)
+        out +=
+            when (clipboardMode) {
+                ClipboardSyncMode.Unavailable ->
+                    DoctorCheck(
+                        "clipboard",
+                        DoctorSeverity.Warn,
+                        "Clipboard sync",
+                        clipboardMode.label,
+                        "Run `conduit-daemon elevated grant` over ADB or enable Conduit in Accessibility",
+                    )
+
+                else ->
+                    DoctorCheck(
+                        "clipboard",
+                        DoctorSeverity.Ok,
+                        "Clipboard sync",
+                        clipboardMode.label,
+                    )
+            }
         return out
     }
 

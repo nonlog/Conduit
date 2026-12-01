@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.ClipImageChunk
 import com.conduit.sync.proto.ClipImageHeader
 import com.conduit.sync.proto.ClipText
@@ -26,6 +27,7 @@ import com.conduit.sync.proto.TaskNotify
 import com.conduit.sync.proto.PairRequest
 import com.conduit.sync.proto.PairResponse
 import com.conduit.sync.proto.PeerRoster
+import com.conduit.sync.proto.PluginControl
 import com.conduit.sync.proto.SharedUrl
 import com.conduit.sync.proto.DeviceBattery
 import com.conduit.sync.proto.DeviceRing
@@ -237,6 +239,12 @@ class Link(
 
         /** Incoming Find My Phone ring / stop request from paired desktop. */
         fun onDeviceRing(ring: DeviceRing) {}
+
+        /** Incoming desktop CapabilityManifest (capabilities, elevated mode, add-ons). */
+        fun onCapabilityManifest(manifest: CapabilityManifest) {}
+
+        /** Incoming desktop out-of-process add-on control envelope. */
+        fun onPluginControl(control: PluginControl) {}
 
         /**
          * A session that was actually up has gone. A dial that never completed its
@@ -892,6 +900,18 @@ class Link(
         send(Kind.DEVICE_RING, msg.toByteArray(), "device ring")
     }
 
+    fun sendCapabilityManifest(manifest: CapabilityManifest) {
+        val owner = current?.takeIf { it.authenticated && usable(it) } ?: return
+        val payload = runCatching { manifest.toByteArray() }.getOrNull() ?: return
+        control(owner) { live ->
+            if (usable(owner)) live.send(Kind.CAPABILITY_MANIFEST, payload)
+        }
+    }
+
+    fun sendPluginControl(msg: PluginControl) {
+        send(Kind.PLUGIN_CONTROL, msg.toByteArray(), "add-on control")
+    }
+
     /** The phone owns the roster; a desktop only ever receives it on this authenticated channel. */
     fun sendRoster(roster: PeerRoster): Boolean {
         val owner = current?.takeIf { it.authenticated && usable(it) } ?: return false
@@ -1263,6 +1283,14 @@ class Link(
 
             Kind.DEVICE_RING -> {
                 events.onDeviceRing(DeviceRing.parseFrom(envelope.payload))
+            }
+
+            Kind.CAPABILITY_MANIFEST -> {
+                events.onCapabilityManifest(CapabilityManifest.parseFrom(envelope.payload))
+            }
+
+            Kind.PLUGIN_CONTROL -> {
+                events.onPluginControl(PluginControl.parseFrom(envelope.payload))
             }
 
             else -> {
