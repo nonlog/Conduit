@@ -300,8 +300,7 @@ pub fn inspect(dir: &Path) -> ElevatedSnapshot {
                 unauth.serial, unauth.state
             )
         } else if previous.is_elevated() {
-            "Enhanced access stays active on your phone — no cable needed until restart."
-                .to_owned()
+            "Enhanced access stays active on your phone — no cable needed until restart.".to_owned()
         } else {
             "Connect your phone once over USB or Wi-Fi to unlock verification codes and clipboard."
                 .to_owned()

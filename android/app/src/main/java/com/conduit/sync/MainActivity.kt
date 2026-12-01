@@ -2196,7 +2196,7 @@ internal fun ClipRow(entry: HistoryEntry) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
                     modifier = Modifier.semantics { contentDescription = entry.direction.name },
@@ -2212,9 +2212,38 @@ internal fun ClipRow(entry: HistoryEntry) {
                 }
                 Text(
                     entry.ago().toString(),
+                    modifier = Modifier.weight(1f),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (webUrl != null) {
+                    Surface(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, android.net.Uri.parse(webUrl))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }.onFailure {
+                                Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                "Open link",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
             }
             Text(
                 entry.preview,
@@ -2223,48 +2252,6 @@ internal fun ClipRow(entry: HistoryEntry) {
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (!entry.image) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                ) {
-                    if (webUrl != null) {
-                        FilledTonalButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, android.net.Uri.parse(webUrl))
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                    )
-                                }.onFailure {
-                                    Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            shape = CircleShape,
-                            colors =
-                                ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        ) {
-                            Text("Open link")
-                        }
-                    }
-                    FilledTonalButton(
-                        onClick = copyAction,
-                        shape = CircleShape,
-                        colors =
-                            ButtonDefaults.filledTonalButtonColors(
-                                containerColor = ExpressiveSurface.pillNeutral(),
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                            ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    ) {
-                        Text("Copy")
-                    }
-                }
-            }
         }
     }
 }

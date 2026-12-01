@@ -3579,8 +3579,8 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
         for check in &ui.snap.doctor_checks {
             let dot = match check.severity.as_str() {
                 "ok" => paint.green,
-                "warn" => paint.amber,
-                _ => paint.red,
+                "warn" => paint.accent,
+                _ => paint.danger,
             };
             let mut item_col = col()
                 .w_full()
