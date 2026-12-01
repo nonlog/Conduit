@@ -251,6 +251,7 @@ struct Ui {
     shelf_items: Vec<ShelfItem>,
     shelf_link: TextEdit,
     timeline_filter: TimelineFilter,
+    wireless_open: bool,
     wireless_endpoint: TextEdit,
     wireless_code: TextEdit,
 }
@@ -310,6 +311,7 @@ impl Ui {
             shelf_items: Vec::new(),
             shelf_link: TextEdit::new(""),
             timeline_filter: TimelineFilter::All,
+            wireless_open: false,
             wireless_endpoint: TextEdit::new(""),
             wireless_code: TextEdit::new(""),
         }
@@ -1035,16 +1037,16 @@ impl Ui {
 
     fn refresh_elevated(&mut self) {
         self.operation_as(
-            "Checking Elevated permissions",
-            "Elevated permission status refreshed",
+            "Checking phone access",
+            "Phone access status updated",
             bridge::elevated_status,
         );
     }
 
     fn grant_elevated(&mut self) {
         self.operation_as(
-            "Granting non-root Elevated permissions",
-            "Elevated permissions granted via ADB",
+            "Unlocking enhanced phone access",
+            "Enhanced phone access enabled",
             bridge::elevated_grant,
         );
     }
@@ -1070,10 +1072,10 @@ impl Ui {
 
     fn run_plugin_action(&mut self, action: &'static str, id: String) {
         let (msg, done) = match action {
-            "enable" => ("Enabling add-on", "Add-on slot enabled"),
-            "disable" => ("Disabling add-on", "Add-on slot disabled"),
-            "start" => ("Starting add-on sidecar", "Add-on sidecar started"),
-            _ => ("Stopping add-on sidecar", "Add-on sidecar stopped"),
+            "enable" => ("Turning on add-on", "Add-on turned on"),
+            "disable" => ("Turning off add-on", "Add-on turned off"),
+            "start" => ("Opening add-on", "Add-on started"),
+            _ => ("Stopping add-on", "Add-on stopped"),
         };
         self.operation_as(msg, done, move || bridge::plugin_action(action, &id));
     }
@@ -3575,28 +3577,34 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
         ));
     } else {
         for check in &ui.snap.doctor_checks {
-            let badge = match check.severity.as_str() {
-                "ok" => "OK",
-                "warn" => "WARN",
-                _ => "FAIL",
+            let dot = match check.severity.as_str() {
+                "ok" => paint.green,
+                "warn" => paint.amber,
+                _ => paint.red,
             };
             let mut item_col = col()
                 .w_full()
-                .gap(2.0)
-                .px(10.0)
-                .py(6.0)
+                .gap(3.0)
+                .px(12.0)
+                .py(8.0)
                 .radius(10.0)
                 .continuous_corners()
-                .fill(paint.block)
+                .fill(paint.inset)
                 .child(
-                    text(format!("[{badge}] {} — {}", check.title, check.detail))
-                        .font(rune::TextStyle::new(12.0, 550.0))
-                        .color(paint.t.text),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().size(7.0, 7.0).radius(4.0).fill(dot))
+                        .child(
+                            text(format!("{} · {}", check.title, check.detail))
+                                .font(rune::TextStyle::new(12.0, 550.0))
+                                .color(paint.t.text),
+                        ),
                 );
             if !check.hint.is_empty() {
                 item_col = item_col.child(
                     text(&check.hint)
-                        .font(rune::TextStyle::new(10.0, 450.0))
+                        .font(rune::TextStyle::new(10.5, 450.0))
                         .color(paint.faint),
                 );
             }
@@ -3606,7 +3614,7 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
 
     let usb = &ui.snap.usb_adb;
     let usb_summary = if usb.summary.is_empty() {
-        "Direct zero-radio USB fallback via adb reverse tcp:41112 tcp:41112"
+        "Sync directly over a USB cable when Wi-Fi is unavailable or restricted"
     } else {
         usb.summary.as_str()
     };
@@ -3622,7 +3630,7 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(heading("USB ADB tunnel", paint))
+                        .child(heading("USB cable connection", paint))
                         .child(muted(usb_summary, paint)),
                 )
                 .child(
@@ -4398,152 +4406,196 @@ fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
         )
 }
 
+fn plugin_glyph(id: &str) -> &'static Icon {
+    match id {
+        "screen-mirror" => &icons::CAST,
+        "virtual-webcam" => &icons::CAMERA,
+        "telephony-sms" => &icons::MESSAGE_SQUARE,
+        "remote-input" => &icons::MOUSE_POINTER,
+        "cloud-files" => &icons::FOLDER,
+        _ => &icons::BLOCKS,
+    }
+}
+
+fn clean_elevated_copy<'a>(elev: &'a bridge::ElevatedStatus) -> &'a str {
+    let raw = elev.summary.trim();
+    if raw.is_empty() || raw.contains("OTP=") || raw.contains("AppOp") || raw.contains("Doze=") {
+        if elev.is_active() {
+            "Verification codes, background clipboard, and battery sync are unlocked on your phone."
+        } else {
+            "Connect your phone once over USB or Wi-Fi to copy verification codes and sync clipboard in the background — no root needed."
+        }
+    } else {
+        raw
+    }
+}
+
 fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
     let elev = &ui.snap.elevated;
-    let elev_summary = if elev.summary.is_empty() {
-        "Connect your phone over USB or Wireless Debugging once to unlock background clipboard and Android 15+ sensitive OTP notifications without root."
-    } else {
-        elev.summary.as_str()
-    };
-
     let mut status_pills = row().w_full().gap(8.0).center_y();
     for (label, ok) in [
-        ("Sensitive OTP AppOp", elev.sensitive_notifications),
-        ("Background Clipboard", elev.background_clipboard),
-        ("Doze Exempt", elev.doze_whitelisted),
-        ("Shizuku Ready", elev.shizuku_installed),
+        ("Verification codes", elev.sensitive_notifications),
+        ("Background clipboard", elev.background_clipboard),
+        ("Unrestricted battery", elev.doze_whitelisted),
     ] {
         status_pills = status_pills.child(tag(label, paint, ok));
     }
+    if elev.shizuku_installed {
+        status_pills = status_pills.child(tag("Shizuku available", paint, true));
+    }
 
-    let wireless_row = if compact {
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(
-                row()
-                    .role("textbox")
-                    .w_full()
-                    .h(36.0)
-                    .px(11.0)
-                    .center_y()
-                    .radius(9.0)
-                    .continuous_corners()
-                    .fill(paint.inset)
-                    .child(
-                        text_input(&ui.wireless_endpoint, type_::BODY)
-                            .key("wireless-endpoint-input")
-                            .w_full()
-                            .single_line()
-                            .placeholder("Wireless IP:Port (192.168.1.25:38945)", paint.subdued)
-                            .color(paint.t.text)
-                            .caret(paint.accent, paint.accent.alpha(0.22))
-                            .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        row()
-                            .role("textbox")
-                            .grow(1.0)
-                            .h(36.0)
-                            .px(11.0)
-                            .center_y()
-                            .radius(9.0)
-                            .continuous_corners()
-                            .fill(paint.inset)
-                            .child(
-                                text_input(&ui.wireless_code, type_::BODY)
-                                    .key("wireless-code-input")
-                                    .w_full()
-                                    .single_line()
-                                    .placeholder("6-digit pair code", paint.subdued)
-                                    .color(paint.t.text)
-                                    .caret(paint.accent, paint.accent.alpha(0.22))
-                                    .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
-                            ),
-                    )
-                    .child(button(
-                        "elevated-wireless-pair",
-                        "Pair",
-                        paint,
-                        false,
-                        |ui| ui.pair_wireless_adb(),
-                    ))
-                    .child(button(
-                        "elevated-wireless-connect",
-                        "Connect",
-                        paint,
-                        false,
-                        |ui| ui.connect_wireless_adb(),
-                    )),
-            )
+    let wireless_panel = if !ui.wireless_open {
+        el()
+    } else if compact {
+        tonal_block(
+            paint,
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(muted(
+                    "Open Wireless Debugging on your phone to pair over Wi-Fi without a cable.",
+                    paint,
+                ))
+                .child(
+                    row()
+                        .role("textbox")
+                        .w_full()
+                        .h(36.0)
+                        .px(11.0)
+                        .center_y()
+                        .radius(9.0)
+                        .continuous_corners()
+                        .fill(paint.inset)
+                        .child(
+                            text_input(&ui.wireless_endpoint, type_::BODY)
+                                .key("wireless-endpoint-input")
+                                .w_full()
+                                .single_line()
+                                .placeholder("Phone IP & port (192.168.1.25:38945)", paint.subdued)
+                                .color(paint.t.text)
+                                .caret(paint.accent, paint.accent.alpha(0.22))
+                                .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .role("textbox")
+                                .grow(1.0)
+                                .h(36.0)
+                                .px(11.0)
+                                .center_y()
+                                .radius(9.0)
+                                .continuous_corners()
+                                .fill(paint.inset)
+                                .child(
+                                    text_input(&ui.wireless_code, type_::BODY)
+                                        .key("wireless-code-input")
+                                        .w_full()
+                                        .single_line()
+                                        .placeholder("6-digit pairing code", paint.subdued)
+                                        .color(paint.t.text)
+                                        .caret(paint.accent, paint.accent.alpha(0.22))
+                                        .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
+                                ),
+                        )
+                        .child(button(
+                            "elevated-wireless-pair",
+                            "Pair",
+                            paint,
+                            false,
+                            |ui| ui.pair_wireless_adb(),
+                        ))
+                        .child(button(
+                            "elevated-wireless-connect",
+                            "Connect",
+                            paint,
+                            false,
+                            |ui| ui.connect_wireless_adb(),
+                        )),
+                ),
+        )
     } else {
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                row()
-                    .role("textbox")
-                    .grow(1.2)
-                    .min_w(0.0)
-                    .h(36.0)
-                    .px(11.0)
-                    .center_y()
-                    .radius(9.0)
-                    .continuous_corners()
-                    .fill(paint.inset)
-                    .child(
-                        text_input(&ui.wireless_endpoint, type_::BODY)
-                            .key("wireless-endpoint-input")
-                            .w_full()
-                            .single_line()
-                            .placeholder("Wireless IP:Port (192.168.1.25:38945)", paint.subdued)
-                            .color(paint.t.text)
-                            .caret(paint.accent, paint.accent.alpha(0.22))
-                            .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
-                    ),
-            )
-            .child(
-                row()
-                    .role("textbox")
-                    .w(148.0)
-                    .h(36.0)
-                    .px(11.0)
-                    .center_y()
-                    .radius(9.0)
-                    .continuous_corners()
-                    .fill(paint.inset)
-                    .child(
-                        text_input(&ui.wireless_code, type_::BODY)
-                            .key("wireless-code-input")
-                            .w_full()
-                            .single_line()
-                            .placeholder("6-digit code", paint.subdued)
-                            .color(paint.t.text)
-                            .caret(paint.accent, paint.accent.alpha(0.22))
-                            .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
-                    ),
-            )
-            .child(button(
-                "elevated-wireless-pair",
-                "Pair wireless",
-                paint,
-                false,
-                |ui| ui.pair_wireless_adb(),
-            ))
-            .child(button(
-                "elevated-wireless-connect",
-                "Connect wireless",
-                paint,
-                false,
-                |ui| ui.connect_wireless_adb(),
-            ))
+        tonal_block(
+            paint,
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(muted(
+                    "Open Wireless Debugging in your phone's Developer Options to connect without a cable.",
+                    paint,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .role("textbox")
+                                .grow(1.2)
+                                .min_w(0.0)
+                                .h(36.0)
+                                .px(11.0)
+                                .center_y()
+                                .radius(9.0)
+                                .continuous_corners()
+                                .fill(paint.inset)
+                                .child(
+                                    text_input(&ui.wireless_endpoint, type_::BODY)
+                                        .key("wireless-endpoint-input")
+                                        .w_full()
+                                        .single_line()
+                                        .placeholder(
+                                            "Phone IP & port (192.168.1.25:38945)",
+                                            paint.subdued,
+                                        )
+                                        .color(paint.t.text)
+                                        .caret(paint.accent, paint.accent.alpha(0.22))
+                                        .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .role("textbox")
+                                .w(156.0)
+                                .h(36.0)
+                                .px(11.0)
+                                .center_y()
+                                .radius(9.0)
+                                .continuous_corners()
+                                .fill(paint.inset)
+                                .child(
+                                    text_input(&ui.wireless_code, type_::BODY)
+                                        .key("wireless-code-input")
+                                        .w_full()
+                                        .single_line()
+                                        .placeholder("6-digit code", paint.subdued)
+                                        .color(paint.t.text)
+                                        .caret(paint.accent, paint.accent.alpha(0.22))
+                                        .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
+                                ),
+                        )
+                        .child(button(
+                            "elevated-wireless-pair",
+                            "Pair",
+                            paint,
+                            false,
+                            |ui| ui.pair_wireless_adb(),
+                        ))
+                        .child(button(
+                            "elevated-wireless-connect",
+                            "Connect",
+                            paint,
+                            false,
+                            |ui| ui.connect_wireless_adb(),
+                        )),
+                ),
+        )
     };
 
     let elevated_card = card(
@@ -4551,7 +4603,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         paint,
         col()
             .w_full()
-            .gap(14.0)
+            .gap(12.0)
             .child(
                 row()
                     .w_full()
@@ -4559,8 +4611,8 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .center_y()
                     .child(section_heading(
                         &icons::SHIELD,
-                        "Non-root Elevated mode",
-                        "One-shot USB ADB, Wireless Debugging, or Shizuku unlock with zero background polling",
+                        "Enhanced phone access",
+                        "Copy verification codes and sync clipboard in the background without root",
                         paint,
                     ))
                     .child(tag(elev.mode_label(), paint, elev.is_active())),
@@ -4569,8 +4621,8 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                 paint,
                 col()
                     .w_full()
-                    .gap(10.0)
-                    .child(muted(elev_summary, paint).max_lines(2))
+                    .gap(12.0)
+                    .child(muted(clean_elevated_copy(elev), paint).max_lines(2))
                     .child(if compact { el() } else { status_pills })
                     .child(
                         row()
@@ -4578,7 +4630,11 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                             .center_y()
                             .child(action_button(
                                 "elevated-grant",
-                                "Grant via ADB",
+                                if elev.is_active() {
+                                    "Re-apply access"
+                                } else {
+                                    "Unlock phone access"
+                                },
                                 Some(&icons::SHIELD),
                                 paint,
                                 true,
@@ -4586,198 +4642,162 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                             ))
                             .child(button(
                                 "elevated-refresh",
-                                "Refresh status",
+                                "Check status",
                                 paint,
                                 false,
                                 |ui| ui.refresh_elevated(),
+                            ))
+                            .child(action_button(
+                                "elevated-wireless-toggle",
+                                if ui.wireless_open {
+                                    "Hide Wi-Fi setup"
+                                } else {
+                                    "Wi-Fi setup"
+                                },
+                                Some(&icons::WIFI),
+                                paint,
+                                false,
+                                |ui| ui.wireless_open = !ui.wireless_open,
                             )),
                     ),
             ))
-            .child(tonal_block(
-                paint,
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(eyebrow("WIRELESS DEBUGGING (ANDROID 11+)", paint))
-                    .child(wireless_row),
-            )),
+            .child(wireless_panel),
     );
 
-    let ready_caps = ui
-        .snap
-        .capabilities
-        .iter()
-        .filter(|c| c.local_ready && c.peer_ready)
-        .count();
-    let total_caps = ui.snap.capabilities.len();
-    let mut cap_rows = col().key("capability-list").w_full().gap(8.0);
-    for chunk in ui.snap.capabilities.chunks(2) {
-        let mut line = row().w_full().gap(8.0);
-        for item in chunk {
-            let active = item.local_ready && item.peer_ready;
-            let badge_label = if active {
-                "Ready"
-            } else if item.local_ready {
-                "PC ready"
+    let mut plugin_grid = col().key("plugin-list").w_full().gap(10.0);
+    let cols_per_row = if compact { 1 } else { 2 };
+    for chunk in ui.snap.plugins.chunks(cols_per_row) {
+        let mut line = row().w_full().gap(10.0);
+        for slot in chunk {
+            let id = slot.id.clone();
+            let run_id = slot.id.clone();
+            let enabled = slot.enabled;
+            let running = slot.running;
+            let installed = slot.installed;
+            let state_label = if running {
+                "Active"
+            } else if installed && enabled {
+                "Installed"
+            } else if enabled {
+                "Enabled"
             } else {
-                "Optional"
+                "Off"
             };
-            line = line.child(
-                row()
-                    .key(format!("cap-{}", item.id))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .padding(11.0)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(11.0)
-                    .continuous_corners()
-                    .fill(paint.block)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text(&item.title)
-                                    .font(rune::TextStyle::new(12.5, 590.0))
-                                    .color(paint.t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(format!("{} · {}", item.category, item.id))
-                                    .font(rune::TextStyle::new(10.5, 450.0))
-                                    .color(paint.faint)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(tag(badge_label, paint, active)),
-            );
-        }
-        if chunk.len() == 1 {
-            line = line.child(el().grow(1.0));
-        }
-        cap_rows = cap_rows.child(line);
-    }
-
-    let capabilities_card = card(
-        "extensions-capabilities",
-        paint,
-        col()
-            .w_full()
-            .gap(14.0)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .center_y()
-                    .child(section_heading(
-                        &icons::ZAP,
-                        "Capability matrix",
-                        "Cryptographically authenticated feature set across desktop and phone",
-                        paint,
-                    ))
-                    .child(tag(
-                        format!("{ready_caps} / {total_caps} active"),
-                        paint,
-                        ready_caps > 0,
-                    )),
-            )
-            .child(cap_rows),
-    );
-
-    let mut plugin_list = col().key("plugin-list").w_full().gap(10.0);
-    for slot in &ui.snap.plugins {
-        let id = slot.id.clone();
-        let run_id = slot.id.clone();
-        let enabled = slot.enabled;
-        let running = slot.running;
-        let installed = slot.installed;
-        let state_label = if running {
-            "Sidecar running"
-        } else if installed && enabled {
-            "Ready on PC"
-        } else if enabled {
-            "Negotiation enabled"
-        } else {
-            "Standby · 0 MB"
-        };
-        let mut actions = row().gap(6.0).center_y();
-        actions = actions.child(button(
-            format!("plugin-toggle-{}", slot.id),
-            if enabled { "Disable" } else { "Enable" },
-            paint,
-            !enabled,
-            move |ui| {
-                let target = id.clone();
-                let verb = if enabled { "disable" } else { "enable" };
-                ui.run_plugin_action(verb, target);
-            },
-        ));
-        if installed || running {
+            let clean_summary = if slot.summary.contains("ALPN")
+                || slot.summary.contains("sidecar")
+                || slot.summary.contains("store-clean")
+            {
+                match slot.id.as_str() {
+                    "screen-mirror" => "View and control your phone screen with audio on this PC",
+                    "virtual-webcam" => {
+                        "Use your phone's camera and microphone in desktop video calls"
+                    }
+                    "telephony-sms" => {
+                        "Read and reply to text messages and see incoming calls on PC"
+                    }
+                    "remote-input" => {
+                        "Control your phone with your PC keyboard, trackpad, and media keys"
+                    }
+                    _ => "Browse your phone's folders on demand without copying everything",
+                }
+            } else {
+                slot.summary.as_str()
+            };
+            let mut actions = row().gap(6.0).center_y();
             actions = actions.child(button(
-                format!("plugin-run-{}", slot.id),
-                if running { "Stop" } else { "Start" },
+                format!("plugin-toggle-{}", slot.id),
+                if enabled { "Turn off" } else { "Turn on" },
                 paint,
-                running,
+                !enabled,
                 move |ui| {
-                    let target = run_id.clone();
-                    let verb = if running { "stop" } else { "start" };
+                    let target = id.clone();
+                    let verb = if enabled { "disable" } else { "enable" };
                     ui.run_plugin_action(verb, target);
                 },
             ));
-        }
-        plugin_list = plugin_list.child(tonal_block(
-            paint,
-            row()
+            if installed || running {
+                actions = actions.child(button(
+                    format!("plugin-run-{}", slot.id),
+                    if running { "Stop" } else { "Open" },
+                    paint,
+                    running,
+                    move |ui| {
+                        let target = run_id.clone();
+                        let verb = if running { "stop" } else { "start" };
+                        ui.run_plugin_action(verb, target);
+                    },
+                ));
+            }
+            let glyph = plugin_glyph(&slot.id);
+            let card_tile = col()
                 .key(format!("plugin-row-{}", slot.id))
-                .w_full()
-                .gap(12.0)
-                .center_y()
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(14.0)
+                .gap(10.0)
+                .radius(13.0)
+                .continuous_corners()
+                .fill(paint.block)
                 .child(
-                    el().size(38.0, 38.0)
-                        .radius(11.0)
-                        .continuous_corners()
-                        .fill(paint.inset)
-                        .center()
-                        .child(icon(&icons::BLOCKS, 18.0).color(if enabled {
-                            paint.accent
-                        } else {
-                            paint.subdued
-                        })),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(4.0)
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
                         .child(
                             row()
-                                .gap(8.0)
+                                .gap(10.0)
                                 .center_y()
+                                .min_w(0.0)
+                                .grow(1.0)
                                 .child(
-                                    text(&slot.name)
-                                        .font(rune::TextStyle::new(13.5, 610.0))
-                                        .color(paint.t.text)
-                                        .truncate(),
+                                    el().size(38.0, 38.0)
+                                        .radius(11.0)
+                                        .continuous_corners()
+                                        .fill(if enabled {
+                                            paint.accent.alpha(0.15)
+                                        } else {
+                                            paint.inset
+                                        })
+                                        .center()
+                                        .child(icon(glyph, 18.0).color(if enabled {
+                                            paint.accent
+                                        } else {
+                                            paint.subdued
+                                        })),
                                 )
-                                .child(tag(state_label, paint, running || enabled))
-                                .child(if slot.peer_ready {
-                                    tag("Phone add-on ready", paint, true)
-                                } else {
-                                    el()
-                                }),
+                                .child(
+                                    col()
+                                        .min_w(0.0)
+                                        .grow(1.0)
+                                        .gap(3.0)
+                                        .child(
+                                            text(&slot.name)
+                                                .font(rune::TextStyle::new(13.5, 620.0))
+                                                .color(paint.t.text)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            row()
+                                                .gap(6.0)
+                                                .center_y()
+                                                .child(tag(state_label, paint, running || enabled))
+                                                .child(if slot.peer_ready {
+                                                    tag("Ready on phone", paint, true)
+                                                } else {
+                                                    el()
+                                                }),
+                                        ),
+                                ),
                         )
-                        .child(muted(&slot.summary, paint).truncate())
-                        .child(
-                            text(format!("ALPN {}  ·  {}", slot.alpn, slot.pipe_name))
-                                .font(rune::TextStyle::new(10.5, 450.0))
-                                .color(paint.faint)
-                                .truncate(),
-                        ),
+                        .child(actions),
                 )
-                .child(actions),
-        ));
+                .child(muted(clean_summary, paint).max_lines(2));
+            line = line.child(card_tile);
+        }
+        if !compact && chunk.len() == 1 {
+            line = line.child(el().grow(1.0));
+        }
+        plugin_grid = plugin_grid.child(line);
     }
 
     let plugins_card = card(
@@ -4793,8 +4813,8 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .center_y()
                     .child(section_heading(
                         &icons::BLOCKS,
-                        "Out-of-process add-ons",
-                        "Isolated Named Pipe + iroh QUIC sidecars keep the core daemon tiny",
+                        "Optional add-ons",
+                        "Extra capabilities that stay out of your way until you turn them on",
                         paint,
                     ))
                     .child(action_button(
@@ -4812,7 +4832,139 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                         },
                     )),
             )
-            .child(plugin_list),
+            .child(plugin_grid),
+    );
+
+    let has_cap = |prefix: &str| {
+        ui.snap
+            .capabilities
+            .iter()
+            .any(|c| c.id.starts_with(prefix) && c.local_ready && c.peer_ready)
+    };
+    let pillars: [(&str, &Icon, &str, &str, bool); 6] = [
+        (
+            "pillar-clipboard",
+            &icons::FILE_TEXT,
+            "Clipboard & images",
+            "Instant text, screenshots, and copied files",
+            has_cap("clipboard."),
+        ),
+        (
+            "pillar-files",
+            &icons::TRANSFER,
+            "Files & folders",
+            "Resumable transfers with integrity verification",
+            has_cap("files."),
+        ),
+        (
+            "pillar-notifications",
+            &icons::BELL,
+            "Notifications & codes",
+            "Live phone alerts and one-tap verification codes",
+            has_cap("notifications."),
+        ),
+        (
+            "pillar-links",
+            &icons::LINK,
+            "Links, maps & video",
+            "Send pages, coordinates, and video timestamps",
+            has_cap("handoff."),
+        ),
+        (
+            "pillar-device",
+            &icons::SMARTPHONE,
+            "Battery & Find device",
+            "Live battery status and two-way audible ring",
+            has_cap("device."),
+        ),
+        (
+            "pillar-transport",
+            &icons::WIFI,
+            "Direct Wi-Fi, Relay & USB",
+            "Automatic fastest route across networks or cable",
+            has_cap("transport."),
+        ),
+    ];
+    let ready_pillars = pillars.iter().filter(|p| p.4).count();
+    let mut pillar_rows = col().key("capability-list").w_full().gap(8.0);
+    let pillar_cols = if compact { 2 } else { 3 };
+    for chunk in pillars.chunks(pillar_cols) {
+        let mut line = row().w_full().gap(8.0);
+        for &(key, glyph, title, desc, ready) in chunk {
+            line = line.child(
+                col()
+                    .key(key)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(12.0)
+                    .gap(6.0)
+                    .radius(12.0)
+                    .continuous_corners()
+                    .fill(paint.block)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(
+                                el().size(30.0, 30.0)
+                                    .radius(9.0)
+                                    .continuous_corners()
+                                    .fill(if ready {
+                                        paint.green.alpha(0.14)
+                                    } else {
+                                        paint.inset
+                                    })
+                                    .center()
+                                    .child(icon(glyph, 15.0).color(if ready {
+                                        paint.green
+                                    } else {
+                                        paint.subdued
+                                    })),
+                            )
+                            .child(tag(if ready { "Ready" } else { "Standby" }, paint, ready)),
+                    )
+                    .child(
+                        text(title)
+                            .font(rune::TextStyle::new(12.5, 610.0))
+                            .color(paint.t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(desc)
+                            .font(rune::TextStyle::new(11.0, 450.0))
+                            .color(paint.subdued)
+                            .max_lines(2),
+                    ),
+            );
+        }
+        pillar_rows = pillar_rows.child(line);
+    }
+
+    let capabilities_card = card(
+        "extensions-capabilities",
+        paint,
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(section_heading(
+                        &icons::ZAP,
+                        "Built-in sync features",
+                        "Included out of the box with end-to-end encryption",
+                        paint,
+                    ))
+                    .child(tag(
+                        format!("{ready_pillars} / {} ready", pillars.len()),
+                        paint,
+                        ready_pillars > 0,
+                    )),
+            )
+            .child(pillar_rows),
     );
 
     col()
@@ -5396,16 +5548,14 @@ fn qa_extensions(ui: &mut Ui) {
     ui.snap.elevated = bridge::ElevatedStatus {
         adb_found: true,
         target_serial: "192.168.1.25:38945".into(),
-        target_model: "OnePlus 13".into(),
+        target_model: "OnePlus 12".into(),
         mode: "wireless_adb".into(),
         sensitive_notifications: true,
         background_clipboard: true,
         accessibility_enabled: true,
         doze_whitelisted: true,
         shizuku_installed: true,
-        summary:
-            "Elevated permissions active on OnePlus 13 (OTP=allow, Clipboard=allow, Doze=exempt)"
-                .into(),
+        summary: "Enhanced access active on OnePlus 12.".into(),
     };
     if let Some(first) = ui.snap.plugins.first_mut() {
         first.installed = true;
@@ -6378,23 +6528,46 @@ mod tests {
                 "extensions-elevated",
                 "elevated-grant",
                 "elevated-refresh",
-                "wireless-endpoint-input",
+                "elevated-wireless-toggle",
                 "extensions-plugins",
             ] {
                 assert!(rt.find(key).is_some(), "missing visible {key} at {size:?}");
             }
+            let all_texts = texts(&rt);
+            for forbidden in [
+                "ALPN",
+                r"\.pipe",
+                "AppOp",
+                "clipboard.text",
+                "sidecar",
+                "0 MB",
+            ] {
+                assert!(
+                    !all_texts.iter().any(|t| t.contains(forbidden)),
+                    "found technical plumbing string {forbidden:?} in Extensions UI"
+                );
+            }
             for key in [
                 "plugin-row-screen-mirror",
                 "extensions-capabilities",
-                "cap-clipboard.text",
+                "pillar-clipboard",
             ] {
-                assert!(
-                    rt.elements()
-                        .iter()
-                        .any(|el| el.key.as_deref() == Some(key)),
-                    "missing tree element {key} at {size:?}"
-                );
+                let present = rt
+                    .elements()
+                    .iter()
+                    .any(|el| el.key.as_deref() == Some(key));
+                assert!(present, "missing tree element {key} at {size:?}");
             }
+            let (wx, wy) = rt
+                .find("elevated-wireless-toggle")
+                .expect("wireless setup toggle");
+            rt.pointer_down(wx, wy);
+            rt.pointer_up(wx, wy);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.find("wireless-endpoint-input").is_some(),
+                "wireless input did not open at {size:?}"
+            );
         }
         let mut overview_ui = Ui::init();
         qa_extensions(&mut overview_ui);

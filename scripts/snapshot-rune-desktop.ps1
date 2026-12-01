@@ -17,7 +17,7 @@ try {
     # Headless scenes contain synthetic data. They never start a daemon, read
     # production history, write an identity, or open a desktop window.
     $env:CONDUIT_DATA_DIR = $fixture
-    foreach ($scene in @('qa-overview','qa-transfers','qa-notifications','qa-links','qa-pairing','qa-settings','qa-offline')) {
+    foreach ($scene in @('qa-overview','qa-transfers','qa-notifications','qa-links','qa-extensions','qa-pairing','qa-settings','qa-offline')) {
         foreach ($theme in @('dark','light')) {
             foreach ($size in @('760x510','1020x605')) {
                 $png = Join-Path $output "$scene-$theme-$size.png"
@@ -48,8 +48,8 @@ try {
             }
         }
     }
-    if (@(Get-ChildItem -LiteralPath $output -Filter '*.png').Count -ne 28) {
-        throw 'Expected 28 native visual acceptance screenshots'
+    if (@(Get-ChildItem -LiteralPath $output -Filter '*.png').Count -ne 32) {
+        throw 'Expected 32 native visual acceptance screenshots'
     }
 }
 finally {

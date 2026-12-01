@@ -214,13 +214,14 @@ class ExpressiveLayoutInstrumentedTest {
                 ConduitTheme(darkOverride = true) {
                     val colors = MaterialTheme.colorScheme
                     val palette = if (Settings.wallpaperAccent) "wallpaper" else "fixed"
-                    val page = colors.background.luminance() + 0.05f
-                    val card = colors.surfaceContainerLow.luminance() + 0.05f
-                    val control = colors.surfaceContainer.luminance() + 0.05f
-                    val top = colors.surfaceContainerHighest.luminance() + 0.05f
-                    assertTrue("$palette: card must stand out from the page", card / page >= 1.5f)
-                    assertTrue("$palette: control must stand out from the card", control / card >= 1.2f)
-                    assertTrue("$palette: secondary text must remain readable", (colors.onSurfaceVariant.luminance() + 0.05f) / top >= 4.5f)
+                    val bgLum = colors.background.luminance()
+                    val lowLum = colors.surfaceContainerLow.luminance()
+                    val cardLum = colors.surfaceContainer.luminance()
+                    val highLum = colors.surfaceContainerHigh.luminance()
+                    val topLum = colors.surfaceContainerHighest.luminance()
+                    assertTrue("$palette: tonal ramp must ascend monotonically", bgLum < lowLum && lowLum < cardLum && cardLum < highLum && highLum < topLum)
+                    assertTrue("$palette: card must lift visibly above page without washing out", cardLum > bgLum + 0.005f && cardLum < 0.055f)
+                    assertTrue("$palette: secondary text must remain readable", (colors.onSurfaceVariant.luminance() + 0.05f) / (topLum + 0.05f) >= 4.5f)
                     assertSame(MotionScheme.expressive(), MaterialTheme.motionScheme)
                     assertEquals(24f, MaterialTheme.typography.headlineLarge.fontSize.value, 0.01f)
                 }

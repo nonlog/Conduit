@@ -18,8 +18,8 @@ import androidx.activity.result.contract.ActivityResultContracts.GetMultipleCont
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,35 +33,35 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
+import android.view.HapticFeedbackConstants
 import android.widget.Toast
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Shapes
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -69,7 +69,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -755,7 +758,7 @@ internal fun ConduitApp(
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = ExpressiveSurface.pageBackground(),
         topBar = {
             ExpressiveTopBar(
                 title = if (tab == MainTab.Home) "Conduit" else tab.title,
@@ -875,6 +878,7 @@ private fun HomeTab(
     onSelectDevice: (String) -> Unit = {},
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
 ) {
+    val ctx = LocalContext.current
     val pickFiles =
         rememberLauncherForActivityResult(GetMultipleContents()) { uris ->
             if (uris.isNotEmpty()) onSendFiles(uris)
@@ -889,7 +893,7 @@ private fun HomeTab(
         contentPadding =
             PaddingValues(
                 start = ExpressiveLayout.pageInset,
-                top = 12.dp,
+                top = 10.dp,
                 end = ExpressiveLayout.pageInset,
                 bottom = 26.dp,
             ),
@@ -909,9 +913,13 @@ private fun HomeTab(
                 onSendFiles = { pickFiles.launch("*/*") },
                 onSendPhoto = { pickPhoto.launch("image/*") },
                 devices = devices,
+                onRingDesktop = {
+                    ctx.startForegroundService(Intent(ctx, SyncService::class.java).setAction(ACTION_RING_DESKTOP))
+                    Toast.makeText(ctx, "Ringing ${peerName ?: "your computer"}...", Toast.LENGTH_SHORT).show()
+                },
             )
         }
-        if (devices.isNotEmpty()) {
+        if (devices.size > 1) {
             item {
                 ExpressiveComputersCard(
                     devices = devices,
@@ -921,15 +929,11 @@ private fun HomeTab(
                 )
             }
         }
-        item { ExpressiveSectionTitle("Transfers") }
         item {
             HomeTransfersSummary(
                 transfers = transfers,
                 onOpenTransfers = onOpenTransfers,
             )
-        }
-        item {
-            ExpressiveSectionTitle("Clipboard", "Recent activity")
         }
         item {
             DeviceActionsCard(
@@ -1048,6 +1052,7 @@ private fun SettingsTab(
                     SwitchPreferenceRow(
                         icon = R.drawable.ic_palette,
                         title = "Wallpaper accent",
+                        subtitle = "Match your phone's Material You wallpaper colors",
                         checked = Settings.wallpaperAccent,
                         onCheckedChange = { Settings.wallpaperAccent = it },
                     )
@@ -1080,7 +1085,7 @@ private fun SettingsTab(
                 ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
                     Column {
                         PreferenceRow(
-                            icon = R.drawable.ic_history,
+                            icon = R.drawable.ic_clipboard,
                             title = "Clipboard history",
                             subtitle = if (historyCount == 0) "No saved items" else "$historyCount saved items",
                             onClick = onOpenHistory,
@@ -1091,25 +1096,10 @@ private fun SettingsTab(
                             title = "Clipboard sync mode",
                             subtitle =
                                 when (clipboardMode) {
-                                    ClipboardSyncMode.Lsposed -> {
-                                        if (clipboardAccessibilityEnabled) {
-                                            "LSPosed (root) · Accessibility standby"
-                                        } else {
-                                            "LSPosed (root) · Active"
-                                        }
-                                    }
-
-                                    ClipboardSyncMode.Elevated -> {
-                                        "Elevated (ADB / Shizuku) · Background read unlocked"
-                                    }
-
-                                    ClipboardSyncMode.Accessibility -> {
-                                        "Accessibility · Non-root compatibility"
-                                    }
-
-                                    ClipboardSyncMode.Unavailable -> {
-                                        "Unavailable · Grant via ADB or enable Accessibility"
-                                    }
+                                    ClipboardSyncMode.Lsposed -> "System hook active · Instant background sync"
+                                    ClipboardSyncMode.Elevated -> "Enhanced access · Syncs seamlessly in background"
+                                    ClipboardSyncMode.Accessibility -> "Standard mode · Syncs via Accessibility"
+                                    ClipboardSyncMode.Unavailable -> "Tap to enable background clipboard sync"
                                 },
                             onClick = onOpenClipboardAccessibility,
                         )
@@ -1169,7 +1159,7 @@ private fun SettingsTab(
             }
         }
         item {
-            MotionSettingsSection("Elevated mode & extensions") {
+            MotionSettingsSection("Enhanced access & add-ons") {
                 ElevatedModeAndExtensionsCard()
             }
         }
@@ -1184,16 +1174,19 @@ private fun SettingsTab(
             ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth()) {
                     PreferenceRow(
-                        icon = R.drawable.ic_settings,
+                        icon = R.drawable.ic_pulse_doctor,
                         title = "Connection Doctor",
                         subtitle =
                             when {
-                                doctorRunning -> "Checking network, VPN, USB tunnel, and permissions..."
-                                doctorChecks.isEmpty() -> "Tap to run a one-shot connection diagnostic"
+                                doctorRunning -> "Checking network, Wi-Fi, USB cable, and permissions..."
+                                doctorChecks.isEmpty() -> "Run a quick check if connection feels slow or offline"
                                 else -> {
                                     val warns = doctorChecks.count { it.severity != DoctorSeverity.Ok }
-                                    if (warns == 0) "All " + doctorChecks.size + " checks passed"
-                                    else (doctorChecks.size - warns).toString() + "/" + doctorChecks.size + " passed · " + warns + " need attention"
+                                    if (warns == 0) {
+                                        "All ${doctorChecks.size} checks passed"
+                                    } else {
+                                        "${doctorChecks.size - warns}/${doctorChecks.size} passed · $warns need attention"
+                                    }
                                 }
                             },
                         onClick = {
@@ -1221,65 +1214,83 @@ private fun SettingsTab(
                         },
                     )
                     if (doctorChecks.isNotEmpty()) {
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ExpressiveBlock(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                            corner = 16.dp,
                         ) {
-                            doctorChecks.forEach { check ->
-                                val badge =
-                                    when (check.severity) {
-                                        DoctorSeverity.Ok -> "[OK]"
-                                        DoctorSeverity.Warn -> "[WARN]"
-                                        DoctorSeverity.Fail -> "[FAIL]"
+                            Column(
+                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                doctorChecks.forEach { check ->
+                                    val dotColor =
+                                        when (check.severity) {
+                                            DoctorSeverity.Ok -> Color(0xFF2EA043)
+                                            DoctorSeverity.Warn -> Color(0xFFD97706)
+                                            DoctorSeverity.Fail -> MaterialTheme.colorScheme.error
+                                        }
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(dotColor),
+                                            )
+                                            Text(
+                                                text = "${check.title} · ${check.detail}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
+                                        if (check.hint.isNotBlank()) {
+                                            Text(
+                                                text = check.hint,
+                                                modifier = Modifier.padding(start = 16.dp),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
-                                Text(
-                                    text = badge + " " + check.title + ": " + check.detail,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                if (check.hint.isNotBlank()) {
-                                    Text(
-                                        text = check.hint,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
                                 }
                             }
                         }
                     }
                     SettingsDivider()
                     PreferenceRow(
-                        icon = R.drawable.ic_desktop,
-                        title = "Connect via USB ADB tunnel",
-                        subtitle = "Zero-radio direct sync over adb reverse tcp:41112 tcp:41112",
+                        icon = R.drawable.ic_usb_cable,
+                        title = "USB cable connection",
+                        subtitle = "Sync directly over a USB cable when Wi-Fi is unavailable",
                         onClick = {
                             ctx.startForegroundService(Intent(ctx, SyncService::class.java).setAction(ACTION_CONNECT_USB))
-                            Toast.makeText(ctx, "Connecting over USB loopback (127.0.0.1:41112)...", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(ctx, "Connecting over USB cable...", Toast.LENGTH_SHORT).show()
                         },
                     )
                     SettingsDivider()
                     PreferenceRow(
-                        icon = R.drawable.ic_notifications,
-                        title = "Find My PC (Ring desktop)",
-                        subtitle = "Play an audible chime and toast on your connected Windows PC",
+                        icon = R.drawable.ic_radar_ring,
+                        title = "Find my PC",
+                        subtitle = "Play a sound on your connected computer to locate it",
                         onClick = {
                             ctx.startForegroundService(Intent(ctx, SyncService::class.java).setAction(ACTION_RING_DESKTOP))
-                            Toast.makeText(ctx, "Ringing paired desktop...", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(ctx, "Ringing paired computer...", Toast.LENGTH_SHORT).show()
                         },
                     )
                     SettingsDivider()
                     val updSubtitle =
                         when {
-                            updateSnap.checking -> "Checking GitHub Releases..."
+                            updateSnap.checking -> "Checking for updates..."
                             updateSnap.error.isNotBlank() -> "Check failed: " + updateSnap.error
-                            updateSnap.updateAvailable && updateSnap.latestVersion.isNotBlank() -> {
-                                val via = if (updateSnap.source.startsWith("peer")) " (peer hint)" else ""
-                                "Update available: v" + updateSnap.latestVersion + via
-                            }
-                            updateSnap.latestVersion.isNotBlank() -> "Up to date on v" + appVersion
-                            else -> "Tap to check GitHub Releases (current v" + appVersion + ")"
+                            updateSnap.updateAvailable && updateSnap.latestVersion.isNotBlank() ->
+                                "New version v${updateSnap.latestVersion} available"
+                            updateSnap.latestVersion.isNotBlank() -> "Up to date on v$appVersion"
+                            else -> "Version $appVersion · Tap to check for updates"
                         }
                     PreferenceRow(
                         icon = R.drawable.ic_brand_sync,
@@ -1308,16 +1319,9 @@ private fun SettingsTab(
                         Column(
                             Modifier
                                 .fillMaxWidth()
-                                .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                .padding(start = 18.dp, end = 18.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (updateSnap.sha256.isNotBlank()) {
-                                Text(
-                                    text = "SHA-256: " + updateSnap.sha256.take(16) + "...",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                             if (updateSnap.notes.isNotBlank()) {
                                 Text(
                                     text = updateSnap.notes,
@@ -1334,7 +1338,8 @@ private fun SettingsTab(
                                         )
                                     }
                                 },
-                            ) { Text("Open GitHub release") }
+                                shape = CircleShape,
+                            ) { Text("Download update") }
                         }
                     }
                 }
@@ -1367,20 +1372,20 @@ internal fun BackgroundDeliverySettingsCard(
     ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
             PreferenceRow(
-                icon = R.drawable.ic_settings,
+                icon = R.drawable.ic_battery_bolt,
                 title = "Battery optimization",
                 subtitle =
                     if (batteryOptimizationIgnored) {
-                        "Ignored · screen-off delivery is allowed"
+                        "Unrestricted · Conduit stays active when your screen is off"
                     } else {
-                        "Tap to allow Conduit to run while the screen is off"
+                        "Tap to allow Conduit to stay connected while your screen is off"
                     },
                 onClick = onRequestBatteryOptimization,
             )
             if (showOplusBatteryRow) {
                 SettingsDivider()
                 PreferenceRow(
-                    icon = R.drawable.ic_settings,
+                    icon = R.drawable.ic_battery_bolt,
                     title =
                         if (oplusAppFreezeSupported) {
                             "ColorOS app freeze"
@@ -1389,7 +1394,7 @@ internal fun BackgroundDeliverySettingsCard(
                         },
                     subtitle =
                         if (oplusAppFreezeSupported) {
-                            "Disable Quick Freeze for Conduit"
+                            "Keep Quick Freeze turned off for Conduit"
                         } else {
                             "Allow Conduit to run while the screen is off"
                         },
@@ -1400,9 +1405,21 @@ internal fun BackgroundDeliverySettingsCard(
     }
 }
 
+private fun addonIconRes(id: String): Int =
+    when (id) {
+        "screen-mirror" -> R.drawable.ic_cast_screen
+        "virtual-webcam" -> R.drawable.ic_webcam
+        "telephony-sms" -> R.drawable.ic_sms_chat
+        "remote-input" -> R.drawable.ic_touchpad
+        "cloud-files" -> R.drawable.ic_folder_cloud
+        else -> R.drawable.ic_blocks_addon
+    }
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ElevatedModeAndExtensionsCard() {
     val ctx = LocalContext.current
+    val view = LocalView.current
     val c = MaterialTheme.colorScheme
     var refreshTick by androidx.compose.runtime.remember { mutableStateOf(0) }
     var showGuide by rememberSaveable { mutableStateOf(false) }
@@ -1416,215 +1433,237 @@ internal fun ElevatedModeAndExtensionsCard() {
             PluginBoundary.inspectSlots(ctx)
         }
 
-    MotionAlertDialog(
-        visible = showGuide,
-        onDismissRequest = { showGuide = false },
-        title = { Text("Non-root Elevated unlock") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "Connect over USB or Wireless Debugging once, then click \"Grant via ADB\" in Conduit on Windows or run:",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                ExpressiveBlock(modifier = Modifier.fillMaxWidth(), corner = 14.dp) {
-                    Text(
-                        ElevatedMode.PC_UNLOCK_COMMAND,
-                        modifier = Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = c.primary,
+    if (showGuide) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showGuide = false },
+            sheetState = sheetState,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 24.dp, end = 24.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    FlClashShapeBadge(
+                        icon = R.drawable.ic_shield_bolt,
+                        active = elev.isElevated,
+                        size = 44.dp,
+                        iconSize = 22.dp,
                     )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "Unlock enhanced access",
+                            style = MaterialTheme.typography.headlineSmall,
+                        )
+                        Text(
+                            "No root needed · Stays active until your phone restarts",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.onSurfaceVariant,
+                        )
+                    }
                 }
                 Text(
-                    "This grants RECEIVE_SENSITIVE_NOTIFICATIONS (Android 15+ OTP codes), READ_CLIPBOARD_IN_BACKGROUND, and Doze exemption without root, with zero background polling.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.onSurfaceVariant,
+                    "Android hides verification codes and background clipboard by default. Connect your phone once over USB or Wi-Fi, then click \"Unlock phone access\" in Conduit on Windows.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.onSurface,
                 )
+                ExpressiveBlock(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                                cm?.setPrimaryClip(
+                                    android.content.ClipData.newPlainText(
+                                        "Conduit PC unlock",
+                                        ElevatedMode.PC_UNLOCK_COMMAND,
+                                    ),
+                                )
+                                Toast.makeText(ctx, "Copied command to clipboard", Toast.LENGTH_SHORT).show()
+                            },
+                    corner = 18.dp,
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "Or run in Windows terminal",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.onSurfaceVariant,
+                            )
+                            Text(
+                                ElevatedMode.PC_UNLOCK_COMMAND,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.primary,
+                            )
+                        }
+                        StatusPill("Tap to copy", active = true)
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     FilledTonalButton(
-                        onClick = {
-                            val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                            cm?.setPrimaryClip(
-                                android.content.ClipData.newPlainText(
-                                    "Conduit ADB command",
-                                    ElevatedMode.adbShellCommand(ctx.packageName),
-                                ),
-                            )
-                            Toast.makeText(ctx, "Copied ADB shell command", Toast.LENGTH_SHORT).show()
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Copy ADB shell")
-                    }
-                    OutlinedButton(
                         onClick = {
                             showGuide = false
                             ElevatedMode.openDeveloperOptions(ctx)
                         },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        shape = CircleShape,
+                        colors =
+                            ButtonDefaults.filledTonalButtonColors(
+                                containerColor = c.secondaryContainer,
+                                contentColor = c.onSecondaryContainer,
+                            ),
                     ) {
-                        Text("Dev options")
+                        Text("Developer options")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            refreshTick++
+                            runCatching {
+                                ctx.startService(
+                                    Intent(ctx, SyncService::class.java)
+                                        .setAction(ACTION_REFRESH_CAPABILITIES),
+                                )
+                            }
+                            Toast.makeText(ctx, "Status updated", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        shape = CircleShape,
+                    ) {
+                        Text("Check status")
                     }
                 }
-                TextButton(
-                    onClick = {
-                        showGuide = false
-                        ElevatedMode.openShizuku(ctx)
-                    },
-                ) {
-                    Text(if (elev.shizukuInstalled) "Open Shizuku app" else "Learn about Shizuku")
+                if (elev.shizukuInstalled) {
+                    TextButton(
+                        onClick = {
+                            showGuide = false
+                            ElevatedMode.openShizuku(ctx)
+                        },
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    ) {
+                        Text("Open Shizuku app")
+                    }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                    cm?.setPrimaryClip(
-                        android.content.ClipData.newPlainText(
-                            "Conduit PC unlock",
-                            ElevatedMode.PC_UNLOCK_COMMAND,
-                        ),
-                    )
-                    Toast.makeText(ctx, "Copied `conduit-daemon elevated grant`", Toast.LENGTH_SHORT).show()
-                    showGuide = false
-                },
-            ) {
-                Text("Copy PC command")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { showGuide = false }) { Text("Close") }
-        },
-    )
+        }
+    }
 
-    ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.fillMaxWidth()) {
-            PreferenceRow(
-                icon = R.drawable.ic_brand_sync,
-                title = "Elevated permissions",
-                subtitle =
-                    when {
-                        elev.isElevated ->
-                            "${elev.tier.label} · OTP=${if (elev.sensitiveNotificationsAllowed) "allow" else "std"} · Clip=${if (elev.backgroundClipboardAllowed) "allow" else "std"}"
-                        elev.shizukuInstalled ->
-                            "Shizuku detected · Tap for one-shot ADB / Wireless unlock guide"
-                        else ->
-                            "Standard non-root · Tap to unlock Android 15+ OTP & background clipboard"
-                    },
-                onClick = { showGuide = true },
-                trailing = {
-                    StatusPill(
-                        text = if (elev.isElevated) "Active" else "Guide",
-                        active = elev.isElevated,
-                    )
-                },
-            )
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                ExpressiveBlock(modifier = Modifier.fillMaxWidth(), corner = 16.dp) {
-                    Column(
-                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "Capability matrix",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = c.onSurface,
-                            )
-                            Text(
-                                if (peerCaps.capabilities.isNotEmpty()) {
-                                    "${peerCaps.capabilities.size} desktop caps synced"
-                                } else {
-                                    "${PluginBoundary.CORE_CAPABILITIES.size} core caps ready"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = c.primary,
-                            )
-                        }
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            StatusPill(
-                                text = if (elev.sensitiveNotificationsAllowed) "OTP allow" else "OTP std",
-                                active = elev.sensitiveNotificationsAllowed,
-                            )
-                            StatusPill(
-                                text = if (elev.backgroundClipboardAllowed) "Bg Clip" else "Fg Clip",
-                                active = elev.backgroundClipboardAllowed,
-                            )
-                            StatusPill(
-                                text = if (elev.batteryOptimizationIgnored) "Doze exempt" else "Doze std",
-                                active = elev.batteryOptimizationIgnored,
-                            )
-                        }
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilledTonalButton(
-                                onClick = { showGuide = true },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text("Unlock guide")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    refreshTick++
-                                    runCatching {
-                                        ctx.startService(
-                                            Intent(ctx, SyncService::class.java)
-                                                .setAction(ACTION_REFRESH_CAPABILITIES),
-                                        )
-                                    }
-                                },
-                            ) {
-                                Text("Refresh")
-                            }
-                        }
-                    }
-                }
-            }
-            SettingsDivider()
-            slots.forEachIndexed { index, slot ->
-                val stateTag =
-                    when {
-                        slot.running -> "Running · Verified"
-                        slot.installed && slot.desktopReady -> "Installed · PC ready"
-                        slot.installed -> "Installed · Same signer"
-                        slot.desktopReady -> "PC ready · Optional APK"
-                        else -> "Optional sidecar · 0 MB idle"
-                    }
-                SwitchPreferenceRow(
-                    icon = R.drawable.ic_desktop,
-                    title = slot.spec.name,
-                    subtitle = "$stateTag · ${slot.spec.summary}",
-                    checked = slot.enabled,
-                    onCheckedChange = { next ->
-                        Settings.setAddonEnabled(slot.spec.id, next)
-                        refreshTick++
-                        runCatching {
-                            ctx.startService(
-                                Intent(ctx, SyncService::class.java)
-                                    .setAction(ACTION_REFRESH_CAPABILITIES),
-                            )
-                        }
+    Column(verticalArrangement = Arrangement.spacedBy(ExpressiveLayout.cardSpacing)) {
+        ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth()) {
+                PreferenceRow(
+                    icon = R.drawable.ic_shield_bolt,
+                    title = "Enhanced access",
+                    subtitle =
+                        when {
+                            elev.isElevated ->
+                                "Verification codes and background clipboard unlocked"
+                            elev.shizukuInstalled ->
+                                "Shizuku available · Tap to finish setup"
+                            else ->
+                                "Unlock verification codes and background clipboard without root"
+                        },
+                    onClick = { showGuide = true },
+                    trailing = {
+                        StatusPill(
+                            text = if (elev.isElevated) "Active" else "Set up",
+                            active = elev.isElevated,
+                            showDot = elev.isElevated,
+                        )
                     },
                 )
-                if (index < slots.lastIndex) {
-                    SettingsDivider()
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 18.dp, end = 18.dp, bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    StatusPill(
+                        text = "Verification codes",
+                        active = elev.sensitiveNotificationsAllowed,
+                        showDot = elev.sensitiveNotificationsAllowed,
+                    )
+                    StatusPill(
+                        text = "Background clipboard",
+                        active = elev.backgroundClipboardAllowed,
+                        showDot = elev.backgroundClipboardAllowed,
+                    )
+                    StatusPill(
+                        text = "Unrestricted battery",
+                        active = elev.batteryOptimizationIgnored,
+                        showDot = elev.batteryOptimizationIgnored,
+                    )
+                }
+            }
+        }
+
+        ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "Optional add-ons",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            "Extra features that stay off until you turn them on",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.onSurfaceVariant,
+                        )
+                    }
+                    val enabledCount = slots.count { it.enabled }
+                    if (enabledCount > 0) {
+                        StatusPill("$enabledCount on", active = true)
+                    }
+                }
+                slots.forEachIndexed { index, slot ->
+                    val statusPrefix =
+                        when {
+                            slot.running -> "Active · "
+                            slot.installed && slot.desktopReady -> "Ready on phone & PC · "
+                            slot.desktopReady -> "Ready on PC · "
+                            else -> ""
+                        }
+                    SwitchPreferenceRow(
+                        icon = addonIconRes(slot.spec.id),
+                        title = slot.spec.name,
+                        subtitle = statusPrefix + slot.spec.summary,
+                        checked = slot.enabled,
+                        onCheckedChange = { next ->
+                            Settings.setAddonEnabled(slot.spec.id, next)
+                            refreshTick++
+                            runCatching {
+                                ctx.startService(
+                                    Intent(ctx, SyncService::class.java)
+                                        .setAction(ACTION_REFRESH_CAPABILITIES),
+                                )
+                            }
+                        },
+                    )
+                    if (index < slots.lastIndex) {
+                        SettingsDivider()
+                    }
                 }
             }
         }
@@ -1646,6 +1685,7 @@ private fun DeviceManagementCard(
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
+    val c = MaterialTheme.colorScheme
     ExpressiveCard(Modifier.fillMaxWidth()) {
         Column {
             if (devices.isEmpty()) {
@@ -1657,10 +1697,10 @@ private fun DeviceManagementCard(
             } else {
                 devices.forEach { device ->
                     val selected = device.id == selectedDeviceId
-                    // The durable switch decides the label, so an offline-but-enabled computer
-                    // still offers Disconnect rather than a Connect that would do nothing.
                     val paused = !device.enabled || device.state == LinkState.Paused
+                    val connected = device.state == LinkState.Connected
                     val name = device.name.ifBlank { "computer" }
+                    val routeClean = cleanRouteLabel(device.path)
                     PreferenceRow(
                         icon = R.drawable.ic_desktop,
                         title = device.name.ifBlank { "Computer" },
@@ -1668,62 +1708,128 @@ private fun DeviceManagementCard(
                             (if (selected) "Send target · " else "") +
                                 when {
                                     paused -> "Paused"
-                                    device.state == LinkState.Connected -> "Connected"
+                                    connected -> "Connected"
                                     else -> "Offline"
                                 } +
-                                device.path
+                                routeClean
                                     .takeIf { it.isNotBlank() && !paused }
                                     ?.let { " · $it" }
                                     .orEmpty(),
                         onClick = { onSelectDevice(device.id) },
+                        trailing = {
+                            StatusPill(
+                                text =
+                                    when {
+                                        paused -> "Paused"
+                                        connected -> "Online"
+                                        else -> "Offline"
+                                    },
+                                active = connected,
+                                showDot = connected,
+                            )
+                        },
                     )
                     if (!pairing) {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ExpressiveBlock(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                            corner = 18.dp,
                         ) {
-                            FilterChip(
-                                selected = device.notificationsEnabled,
-                                onClick = {
-                                    onSetDeviceFeature(
-                                        device.id,
-                                        FEATURE_NOTIFICATIONS,
-                                        !device.notificationsEnabled,
+                            Column(
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilterChip(
+                                        selected = device.notificationsEnabled,
+                                        onClick = {
+                                            onSetDeviceFeature(
+                                                device.id,
+                                                FEATURE_NOTIFICATIONS,
+                                                !device.notificationsEnabled,
+                                            )
+                                        },
+                                        shape = CircleShape,
+                                        colors =
+                                            FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = c.secondaryContainer,
+                                                selectedLabelColor = c.onSecondaryContainer,
+                                            ),
+                                        label = { Text("Notifications") },
                                     )
-                                },
-                                label = { Text("Notifs") },
-                            )
-                            FilterChip(
-                                selected = device.clipboardEnabled,
-                                onClick = {
-                                    onSetDeviceFeature(
-                                        device.id,
-                                        FEATURE_CLIPBOARD,
-                                        !device.clipboardEnabled,
+                                    FilterChip(
+                                        selected = device.clipboardEnabled,
+                                        onClick = {
+                                            onSetDeviceFeature(
+                                                device.id,
+                                                FEATURE_CLIPBOARD,
+                                                !device.clipboardEnabled,
+                                            )
+                                        },
+                                        shape = CircleShape,
+                                        colors =
+                                            FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = c.secondaryContainer,
+                                                selectedLabelColor = c.onSecondaryContainer,
+                                            ),
+                                        label = { Text("Clipboard") },
                                     )
-                                },
-                                label = { Text("Clipboard") },
-                            )
-                            FilterChip(
-                                selected = device.capturesEnabled,
-                                onClick = {
-                                    onSetDeviceFeature(
-                                        device.id,
-                                        FEATURE_CAPTURES,
-                                        !device.capturesEnabled,
+                                    FilterChip(
+                                        selected = device.capturesEnabled,
+                                        onClick = {
+                                            onSetDeviceFeature(
+                                                device.id,
+                                                FEATURE_CAPTURES,
+                                                !device.capturesEnabled,
+                                            )
+                                        },
+                                        shape = CircleShape,
+                                        colors =
+                                            FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = c.secondaryContainer,
+                                                selectedLabelColor = c.onSecondaryContainer,
+                                            ),
+                                        label = { Text("Photos") },
                                     )
-                                },
-                                label = { Text("Captures") },
-                            )
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { onSetDeviceEnabled(device.id, paused) }) {
-                                Text(if (paused) "Connect" else "Disconnect")
-                            }
-                            TextButton(onClick = { onForgetDevice(device.id) }) {
-                                Text("Forget $name")
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    TextButton(onClick = { onForgetDevice(device.id) }) {
+                                        Text("Forget $name", color = c.onSurfaceVariant)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { onSetDeviceEnabled(device.id, paused) },
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                        colors =
+                                            ButtonDefaults.filledTonalButtonColors(
+                                                containerColor =
+                                                    if (paused) {
+                                                        c.primaryContainer
+                                                    } else {
+                                                        ExpressiveSurface.pillNeutral()
+                                                    },
+                                                contentColor =
+                                                    if (paused) {
+                                                        c.onPrimaryContainer
+                                                    } else {
+                                                        c.onSurface
+                                                    },
+                                            ),
+                                    ) {
+                                        Text(if (paused) "Connect" else "Pause")
+                                    }
+                                }
                             }
                         }
                     }
@@ -1747,6 +1853,7 @@ private fun DeviceActionsCard(
 ) {
     val latest = history.firstOrNull()
     val c = MaterialTheme.colorScheme
+    val view = LocalView.current
     val interaction =
         androidx.compose.runtime.remember {
             androidx.compose.foundation.interaction
@@ -1756,49 +1863,65 @@ private fun DeviceActionsCard(
     ExpressiveCard(
         Modifier
             .fillMaxWidth()
-            .elasticPress(pressed, 0.97f)
+            .elasticPress(pressed, 0.975f)
             .clickable(
                 interactionSource = interaction,
                 indication = androidx.compose.foundation.LocalIndication.current,
-                onClick = onOpenHistory,
+                onClick = {
+                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    onOpenHistory()
+                },
             ),
     ) {
         Column(
-            Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+            Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(R.drawable.ic_history), null, Modifier.size(19.dp), tint = c.onSurfaceVariant)
-                Spacer(Modifier.width(10.dp))
-                Text("Latest item", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                if (history.isNotEmpty()) StatusPill(history.size.toString(), active = true)
-                Spacer(Modifier.width(6.dp))
-                Icon(painterResource(R.drawable.ic_chevron), "Open clipboard history", Modifier.size(20.dp), tint = c.onSurfaceVariant)
-            }
-            ExpressiveBlock(
-                modifier = Modifier.fillMaxWidth(),
-                corner = 18.dp,
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                FlClashShapeBadge(
+                    icon = R.drawable.ic_clipboard,
+                    active = latest != null,
+                    size = 44.dp,
+                    iconSize = 20.dp,
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Clipboard", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        if (latest == null) {
+                            "No clipboard items yet"
+                        } else if (latest.direction == Direction.Sent) {
+                            "Sent to desktop · ${latest.ago()}"
+                        } else {
+                            "Received from desktop · ${latest.ago()}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.onSurfaceVariant,
+                    )
+                }
+                if (history.isNotEmpty()) StatusPill(history.size.toString(), active = true)
+                Icon(
+                    painterResource(R.drawable.ic_chevron),
+                    "Open clipboard history",
+                    Modifier.size(19.dp),
+                    tint = c.onSurfaceVariant,
+                )
+            }
+            if (latest != null) {
+                ExpressiveBlock(
+                    modifier = Modifier.fillMaxWidth(),
+                    corner = 16.dp,
                 ) {
                     Text(
-                        latest?.preview?.takeIf(String::isNotBlank) ?: "No clipboard items yet",
-                        style = MaterialTheme.typography.bodyLarge,
+                        latest.preview.ifBlank { "Image copied" },
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                        style = MaterialTheme.typography.bodyMedium,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (latest != null) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(
-                                if (latest.direction == Direction.Sent) "Sent to desktop" else "Received from desktop",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = c.onSurfaceVariant,
-                            )
-                            Text(latest.ago().toString(), style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant)
-                        }
-                    }
                 }
             }
         }
@@ -1810,7 +1933,7 @@ internal fun SettingsDivider() {
     HorizontalDivider(
         Modifier.padding(start = 74.dp, end = 18.dp),
         thickness = 0.5.dp,
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f),
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
     )
 }
 
@@ -1823,6 +1946,7 @@ internal fun PreferenceRow(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val c = MaterialTheme.colorScheme
+    val view = LocalView.current
     val interaction =
         androidx.compose.runtime.remember {
             androidx.compose.foundation.interaction
@@ -1836,11 +1960,14 @@ internal fun PreferenceRow(
             .then(
                 if (onClick != null) {
                     Modifier
-                        .elasticPress(pressed, 0.98f)
+                        .elasticPress(pressed, 0.985f)
                         .clickable(
                             interactionSource = interaction,
                             indication = androidx.compose.foundation.LocalIndication.current,
-                            onClick = onClick,
+                            onClick = {
+                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                onClick()
+                            },
                         )
                 } else {
                     Modifier
@@ -1852,10 +1979,10 @@ internal fun PreferenceRow(
         Box(
             Modifier
                 .size(40.dp)
-                .background(c.surfaceContainer, RoundedCornerShape(14.dp)),
+                .background(ExpressiveSurface.blockContainer(), RoundedCornerShape(13.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(painterResource(icon), null, Modifier.size(20.dp), tint = c.onSurfaceVariant)
+            Icon(painterResource(icon), null, Modifier.size(20.dp), tint = c.primary)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1872,7 +1999,7 @@ internal fun PreferenceRow(
         if (trailing != null) {
             trailing()
         } else if (onClick != null) {
-            Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(20.dp), tint = c.onSurfaceVariant)
+            Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(19.dp), tint = c.onSurfaceVariant)
         }
     }
 }
@@ -1886,11 +2013,19 @@ internal fun SwitchPreferenceRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val c = MaterialTheme.colorScheme
+    val view = LocalView.current
     Row(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 66.dp)
-            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    onCheckedChange(it)
+                },
+            )
             .semantics(mergeDescendants = true) { contentDescription = title }
             .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2020,17 +2155,42 @@ private fun extractClipWebUrl(text: String): String? {
 @Composable
 internal fun ClipRow(entry: HistoryEntry) {
     val context = LocalContext.current
+    val view = LocalView.current
     val sent = entry.direction == Direction.Sent
     val directionLabel = if (sent) "Sent" else "Received"
     val webUrl = if (!entry.image) extractClipWebUrl(entry.preview) else null
     val copyAction = {
+        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
         cm?.setPrimaryClip(android.content.ClipData.newPlainText("Conduit", entry.preview))
         Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
     }
-    ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
+    val interaction =
+        androidx.compose.runtime.remember {
+            androidx.compose.foundation.interaction
+                .MutableInteractionSource()
+        }
+    val pressed by interaction.collectIsPressedAsState()
+    ExpressiveCard(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .then(
+                    if (!entry.image) {
+                        Modifier
+                            .elasticPress(pressed, 0.98f)
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = androidx.compose.foundation.LocalIndication.current,
+                                onClick = copyAction,
+                            )
+                    } else {
+                        Modifier
+                    },
+                ),
+    ) {
         Column(
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 15.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -2041,13 +2201,13 @@ internal fun ClipRow(entry: HistoryEntry) {
                 Surface(
                     modifier = Modifier.semantics { contentDescription = entry.direction.name },
                     shape = CircleShape,
-                    color = if (sent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                    color = if (sent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
                 ) {
                     Text(
                         directionLabel,
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (sent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (sent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
                     )
                 }
                 Text(
@@ -2056,20 +2216,13 @@ internal fun ClipRow(entry: HistoryEntry) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            ExpressiveBlock(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (!entry.image) Modifier.clickable(onClick = copyAction) else Modifier),
-                corner = 16.dp,
-            ) {
-                Text(
-                    entry.preview,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                entry.preview,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (!entry.image) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2087,13 +2240,25 @@ internal fun ClipRow(entry: HistoryEntry) {
                                     Toast.makeText(context, "No browser available", Toast.LENGTH_SHORT).show()
                                 }
                             },
+                            shape = CircleShape,
+                            colors =
+                                ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                ),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         ) {
-                            Text("Open")
+                            Text("Open link")
                         }
                     }
-                    OutlinedButton(
+                    FilledTonalButton(
                         onClick = copyAction,
+                        shape = CircleShape,
+                        colors =
+                            ButtonDefaults.filledTonalButtonColors(
+                                containerColor = ExpressiveSurface.pillNeutral(),
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                            ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     ) {
                         Text("Copy")

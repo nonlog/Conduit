@@ -13,10 +13,10 @@ internal enum class ElevatedTier(
     val wireName: String,
     val label: String,
 ) {
-    Lsposed("lsposed", "Elevated · LSPosed"),
-    AdbAppOps("adb", "Elevated · ADB"),
-    Shizuku("shizuku", "Shizuku ready"),
-    None("none", "Standard non-root"),
+    Lsposed("lsposed", "Enhanced · System"),
+    AdbAppOps("adb", "Enhanced · USB / Wi-Fi"),
+    Shizuku("shizuku", "Shizuku available"),
+    None("none", "Standard access"),
 }
 
 internal data class ElevatedStatusSnapshot(

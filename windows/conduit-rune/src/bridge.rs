@@ -182,11 +182,11 @@ impl ElevatedStatus {
 
     pub fn mode_label(&self) -> &'static str {
         match self.mode.as_str() {
-            "adb" => "Elevated · USB ADB",
-            "wireless_adb" => "Elevated · Wireless ADB",
-            "shizuku" => "Elevated · Shizuku",
-            "lsposed" => "Elevated · LSPosed",
-            _ => "Standard non-root",
+            "adb" => "Enhanced · USB",
+            "wireless_adb" => "Enhanced · Wi-Fi",
+            "shizuku" => "Enhanced · Shizuku",
+            "lsposed" => "Enhanced · System",
+            _ => "Standard access",
         }
     }
 }
@@ -722,31 +722,31 @@ pub fn default_plugin_slots() -> Vec<PluginSlot> {
             "screen-mirror",
             "Screen Mirror & Audio",
             "conduit/plugin/screen-mirror/1",
-            "Low-latency H.264/Opus phone display & audio stream over dedicated iroh QUIC ALPN",
+            "View and control your phone screen with audio on this PC",
         ),
         (
             "virtual-webcam",
             "Phone as Webcam & Mic",
             "conduit/plugin/virtual-webcam/1",
-            "Camera2 + virtual camera/microphone sidecar isolated from core sync daemon",
+            "Use your phone's camera and microphone in desktop video calls",
         ),
         (
             "telephony-sms",
             "SMS & Call Companion",
             "conduit/plugin/telephony-sms/1",
-            "Same-signature SMS & call-state add-on keeping core Conduit store-clean",
+            "Read and reply to text messages and see incoming calls on PC",
         ),
         (
             "remote-input",
             "Remote Input & Media",
             "conduit/plugin/remote-input/1",
-            "Bi-directional virtual touchpad, keyboard, and media session control sidecar",
+            "Control your phone with your PC keyboard, trackpad, and media keys",
         ),
         (
             "cloud-files",
             "Remote Storage Browse",
             "conduit/plugin/cloud-files/1",
-            "On-demand phone folder tree browse over isolated QUIC sidecar stream",
+            "Browse your phone's folders on demand without copying everything",
         ),
     ]
     .into_iter()
@@ -2016,7 +2016,7 @@ mod tests {
         map.insert("background_clipboard".into(), "true".into());
         let elev = parse_elevated_status(&map);
         assert!(elev.is_active());
-        assert_eq!(elev.mode_label(), "Elevated · USB ADB");
+        assert_eq!(elev.mode_label(), "Enhanced · USB");
         assert!(elev.sensitive_notifications && elev.background_clipboard);
 
         let slot = parse_plugin_slot(

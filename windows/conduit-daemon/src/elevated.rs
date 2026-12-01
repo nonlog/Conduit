@@ -251,9 +251,10 @@ pub fn record_peer_elevated(
     snap.sensitive_notifications |= sensitive_notifications;
     if snap.summary.is_empty() || cleaned != "none" {
         snap.summary = if cleaned != "none" {
-            format!("Phone reported Elevated mode ({cleaned})")
+            "Enhanced access is active on your phone for verification codes and clipboard."
+                .to_owned()
         } else {
-            "Standard non-root mode on phone".to_owned()
+            "Standard phone access is active.".to_owned()
         };
     }
     snap.updated_ms = now_ms();
@@ -299,12 +300,10 @@ pub fn inspect(dir: &Path) -> ElevatedSnapshot {
                 unauth.serial, unauth.state
             )
         } else if previous.is_elevated() {
-            format!(
-                "No live ADB cable needed — phone Elevated mode ({}) remains active until reboot/revoke",
-                previous.mode
-            )
+            "Enhanced access stays active on your phone — no cable needed until restart."
+                .to_owned()
         } else {
-            "Connect phone via USB or Wireless Debugging to grant non-root Elevated permissions"
+            "Connect your phone once over USB or Wi-Fi to unlock verification codes and clipboard."
                 .to_owned()
         };
         let snap = ElevatedSnapshot {
@@ -390,31 +389,16 @@ pub fn inspect(dir: &Path) -> ElevatedSnapshot {
     };
 
     let label = if target.model.is_empty() {
-        target.serial.clone()
+        "connected phone".to_owned()
     } else {
-        format!("{} ({})", target.model, target.serial)
+        target.model.replace('_', " ")
     };
     let summary = if any_elevated {
-        let otp_label = if sensitive_notifications {
-            "allow"
-        } else {
-            "default"
-        };
-        let clip_label = if background_clipboard {
-            "allow"
-        } else {
-            "default"
-        };
-        let doze_label = if doze_whitelisted {
-            "exempt"
-        } else {
-            "standard"
-        };
         format!(
-            "Elevated permissions active on {label} (OTP={otp_label}, Clipboard={clip_label}, Doze={doze_label})"
+            "Enhanced access is active on {label} — verification codes and background clipboard unlocked."
         )
     } else {
-        format!("Ready to grant non-root Elevated permissions on {label}")
+        format!("Connected to {label} — click Unlock phone access to enable enhanced sync.")
     };
 
     let snap = ElevatedSnapshot {

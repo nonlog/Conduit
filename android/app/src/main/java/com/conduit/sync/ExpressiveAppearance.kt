@@ -2,10 +2,12 @@
 
 package com.conduit.sync
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -25,7 +27,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
-import android.view.HapticFeedbackConstants
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -48,14 +49,48 @@ import kotlin.math.sin
 
 internal object ExpressiveLayout {
     val pageInset = 16.dp
-    val cardCorner = 28.dp
-    val blockCorner = 20.dp
+    val cardCorner = 26.dp
+    val blockCorner = 18.dp
     val cardSpacing = 12.dp
-    val dockHeight = 62.dp
+    val dockHeight = 64.dp
+}
+
+internal object ExpressiveSurface {
+    @Composable
+    fun pageBackground(): Color =
+        if (LocalConduitDarkTheme.current) {
+            MaterialTheme.colorScheme.background
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        }
+
+    @Composable
+    fun cardContainer(): Color =
+        if (LocalConduitDarkTheme.current) {
+            MaterialTheme.colorScheme.surfaceContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLowest
+        }
+
+    @Composable
+    fun blockContainer(): Color =
+        if (LocalConduitDarkTheme.current) {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        }
+
+    @Composable
+    fun pillNeutral(): Color =
+        if (LocalConduitDarkTheme.current) {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        }
 }
 
 /**
- * FlClash / prism_ui scalloped polygon shape (cookie12Sided, cookie9Sided, cookie6Sided, clover4Leaf)
+ * Expressive scalloped polygon shape (cookie12Sided, cookie9Sided, cookie6Sided, clover4Leaf)
  * that morphs continuously between a pure circle (progress = 0f) and an N-lobed shape (progress = 1f).
  */
 internal class FlClashScallopShape(
@@ -64,7 +99,11 @@ internal class FlClashScallopShape(
     private val progress: Float = 1f,
     private val phaseRad: Float = 0f,
 ) : Shape {
-    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density,
+    ): Outline {
         val path = Path()
         val cx = size.width / 2f
         val cy = size.height / 2f
@@ -85,9 +124,12 @@ internal class FlClashScallopShape(
     }
 }
 
-/** FlClash / prism_ui ElasticPress: spring scale on pointer down without changing layout bounds. */
+/** Tactile spring scale on pointer down without changing layout bounds. */
 @Composable
-internal fun Modifier.elasticPress(pressed: Boolean, pressedScale: Float = 0.96f): Modifier {
+internal fun Modifier.elasticPress(
+    pressed: Boolean,
+    pressedScale: Float = 0.96f,
+): Modifier {
     val animated = LocalConduitMotion.current
     val scale by animateFloatAsState(
         targetValue = if (pressed) pressedScale else 1f,
@@ -100,27 +142,34 @@ internal fun Modifier.elasticPress(pressed: Boolean, pressedScale: Float = 0.96f
     }
 }
 
-/** FlClash SurfaceLevel.card: borderless tonal card with generous rounded corners. */
+/** Crisp M3E tonal card with subtle hairline rim and strict vertical Column semantics. */
 @Composable
-internal fun ExpressiveCard(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+internal fun ExpressiveCard(
+    modifier: Modifier = Modifier,
+    containerColor: Color = ExpressiveSurface.cardContainer(),
+    borderColor: Color =
+        MaterialTheme.colorScheme.outlineVariant.copy(
+            alpha = if (LocalConduitDarkTheme.current) 0.24f else 0.18f,
+        ),
+    content: @Composable () -> Unit,
+) {
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(ExpressiveLayout.cardCorner),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = containerColor,
+        border = BorderStroke(0.5.dp, borderColor),
         shadowElevation = 0.dp,
     ) {
-        // Surface is a Box, unlike the previous Material Card's ColumnScope.
-        // Keep sequential settings rows vertical, including the OEM battery controls.
         Column { content() }
     }
 }
 
-/** FlClash DashboardBlock (SurfaceLevel.block): nested tonal block inside a card. */
+/** Nested tonal container used selectively for interactive sub-controls or status callouts. */
 @Composable
 internal fun ExpressiveBlock(
     modifier: Modifier = Modifier,
     corner: Dp = ExpressiveLayout.blockCorner,
-    color: Color = MaterialTheme.colorScheme.surfaceContainer,
+    color: Color = ExpressiveSurface.blockContainer(),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Surface(
@@ -133,7 +182,7 @@ internal fun ExpressiveBlock(
     }
 }
 
-/** FlClash DashboardSwitchRow icon badge: morphs between Cookie6Sided (active) and Circle (idle). */
+/** Expressive icon badge: morphs between Cookie6Sided (active) and soft rounded square / circle (idle). */
 @Composable
 internal fun FlClashShapeBadge(
     icon: Int,
@@ -150,21 +199,22 @@ internal fun FlClashShapeBadge(
         label = "Badge morph",
     )
     val bg by animateColorAsState(
-        targetValue = if (active) c.primaryContainer else c.surfaceContainerHighest,
+        targetValue = if (active) c.primaryContainer else ExpressiveSurface.blockContainer(),
         animationSpec = if (animated) tween(ConduitMotion.feedbackMillis) else snap(),
         label = "Badge background",
     )
     val tint by animateColorAsState(
-        targetValue = if (active) c.primary else c.onSurfaceVariant,
+        targetValue = if (active) c.onPrimaryContainer else c.onSurfaceVariant,
         animationSpec = if (animated) tween(ConduitMotion.feedbackMillis) else snap(),
         label = "Badge tint",
     )
     Box(
-        modifier = modifier
-            .size(size)
-            .graphicsLayer { rotationZ = progress * 30f }
-            .clip(FlClashScallopShape(lobes = 6, depth = 0.11f, progress = progress))
-            .background(bg),
+        modifier =
+            modifier
+                .size(size)
+                .graphicsLayer { rotationZ = progress * 30f }
+                .clip(FlClashScallopShape(lobes = 6, depth = 0.11f, progress = progress))
+                .background(bg),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -177,16 +227,19 @@ internal fun FlClashShapeBadge(
 }
 
 @Composable
-internal fun ExpressiveSectionTitle(title: String, detail: String? = null) {
+internal fun ExpressiveSectionTitle(
+    title: String,
+    detail: String? = null,
+) {
     Row(
-        Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 2.dp),
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             title,
             modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = MaterialTheme.colorScheme.primary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -200,21 +253,46 @@ internal fun ExpressiveSectionTitle(title: String, detail: String? = null) {
     }
 }
 
-/** Single-weight page title and a compact tonal action, styled after FlClash's header bar. */
+/** Editorial M3E header bar with brand accent glyph on Home and tactile pairing FAB. */
 @Composable
-internal fun ExpressiveTopBar(title: String, action: (() -> Unit)? = null, back: (() -> Unit)? = null) {
+internal fun ExpressiveTopBar(
+    title: String,
+    action: (() -> Unit)? = null,
+    back: (() -> Unit)? = null,
+) {
+    val c = MaterialTheme.colorScheme
+    val view = LocalView.current
     Row(
         Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .heightIn(min = 72.dp)
+            .heightIn(min = 70.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (back != null) {
             IconButton(onClick = back) {
-                Icon(painterResource(R.drawable.ic_arrow_back), "Back", modifier = Modifier.size(22.dp))
+                Icon(
+                    painterResource(R.drawable.ic_arrow_back),
+                    "Back",
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        } else if (title == "Conduit") {
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(c.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_brand_sync),
+                    contentDescription = null,
+                    modifier = Modifier.size(19.dp),
+                    tint = c.onPrimaryContainer,
+                )
             }
         }
         Text(
@@ -228,21 +306,25 @@ internal fun ExpressiveTopBar(title: String, action: (() -> Unit)? = null, back:
             val interaction = remember { MutableInteractionSource() }
             val pressed by interaction.collectIsPressedAsState()
             FilledTonalIconButton(
-                onClick = action,
+                onClick = {
+                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    action()
+                },
                 interactionSource = interaction,
-                modifier = Modifier.size(44.dp).elasticPress(pressed, 0.92f),
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                ),
+                modifier = Modifier.size(44.dp).elasticPress(pressed, 0.90f),
+                colors =
+                    IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = c.secondaryContainer,
+                        contentColor = c.onSecondaryContainer,
+                    ),
             ) {
-                Icon(painterResource(R.drawable.ic_add), "Pair desktop", Modifier.size(24.dp))
+                Icon(painterResource(R.drawable.ic_add), "Pair desktop", Modifier.size(22.dp))
             }
         }
     }
 }
 
-/** FlClash / prism_ui floating capsule NavigationDock with spring lens indicator. */
+/** Floating M3E capsule NavigationDock with secondaryContainer sliding lens and squash-and-stretch physics. */
 @Composable
 internal fun ExpressiveNavigationDock(
     selectedSettings: Boolean,
@@ -254,21 +336,28 @@ internal fun ExpressiveNavigationDock(
 ) {
     val selectedIndex = listOf("Home", "Transfers", "Clipboard", "Settings").indexOf(destination).coerceAtLeast(0)
     val animated = LocalConduitMotion.current
+    val dark = LocalConduitDarkTheme.current
+    val c = MaterialTheme.colorScheme
     Box(
         Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+            .padding(horizontal = 24.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth(),
+            modifier = Modifier.widthIn(max = 332.dp).fillMaxWidth(),
             shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            color = if (dark) c.surfaceContainerHigh else c.surfaceContainerLowest,
+            border =
+                BorderStroke(
+                    0.5.dp,
+                    c.outlineVariant.copy(alpha = if (dark) 0.34f else 0.24f),
+                ),
             tonalElevation = 3.dp,
-            shadowElevation = 8.dp,
+            shadowElevation = if (dark) 10.dp else 6.dp,
         ) {
-            BoxWithConstraints(Modifier.height(ExpressiveLayout.dockHeight).padding(4.dp)) {
+            BoxWithConstraints(Modifier.height(ExpressiveLayout.dockHeight).padding(5.dp)) {
                 val cell = maxWidth / 4
                 val lensPosition by animateFloatAsState(
                     targetValue = selectedIndex.toFloat(),
@@ -287,12 +376,13 @@ internal fun ExpressiveNavigationDock(
                     Box(
                         Modifier
                             .fillMaxSize()
+                            .padding(horizontal = 2.dp, vertical = 1.dp)
                             .graphicsLayer {
-                                scaleX = 1f + 0.10f * travelFraction
-                                scaleY = 1f - 0.04f * travelFraction
+                                scaleX = 1f + 0.16f * travelFraction
+                                scaleY = 1f - 0.07f * travelFraction
                             }
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                            .background(c.secondaryContainer),
                     )
                 }
                 Row(Modifier.fillMaxSize().selectableGroup()) {
@@ -314,7 +404,7 @@ internal fun ExpressiveNavigationDock(
                     )
                     DockItem(
                         label = "Clipboard",
-                        icon = R.drawable.ic_file_outline,
+                        icon = R.drawable.ic_clipboard,
                         selected = selectedIndex == 2,
                         coverage = (1f - abs(lensPosition - 2f)).coerceIn(0f, 1f),
                         onClick = onClipboard,
@@ -348,16 +438,17 @@ private fun DockItem(
     val pressed by interactive.collectIsPressedAsState()
     val animated = LocalConduitMotion.current
     val pressScale by animateFloatAsState(
-        if (pressed) 0.90f else 1f,
+        if (pressed) 0.88f else 1f,
         animationSpec = if (animated) MaterialTheme.motionScheme.fastSpatialSpec() else snap(),
         label = "Navigation press",
     )
-    val color = lerp(
-        MaterialTheme.colorScheme.onSurfaceVariant,
-        MaterialTheme.colorScheme.primary,
-        coverage,
-    )
-    val scale = (1f + 0.08f * coverage) * pressScale
+    val color =
+        lerp(
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            MaterialTheme.colorScheme.onSecondaryContainer,
+            coverage,
+        )
+    val scale = (1f + 0.09f * coverage) * pressScale
     Column(
         modifier
             .fillMaxHeight()
@@ -378,7 +469,7 @@ private fun DockItem(
         Icon(
             painterResource(icon),
             null,
-            Modifier.size(23.dp).graphicsLayer {
+            Modifier.size(22.dp).graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             },

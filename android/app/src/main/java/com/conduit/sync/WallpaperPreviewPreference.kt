@@ -30,9 +30,9 @@ internal fun WallpaperPreviewPreference() {
     val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh() }
     val legacyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh() }
     PreferenceRow(
-        icon = R.drawable.ic_palette,
+        icon = R.drawable.ic_photo,
         title = "Device wallpaper preview",
-        subtitle = if (allowed) "Allowed · tap to refresh on connected computers" else "Not allowed · enable to show your phone wallpaper on computers",
+        subtitle = if (allowed) "Allowed · Tap to update on connected computers" else "Show your phone wallpaper on paired computers",
         onClick = { if (allowed) refresh() else confirm = true },
     )
     MotionAlertDialog(

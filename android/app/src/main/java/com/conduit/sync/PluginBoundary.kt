@@ -92,7 +92,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.screenmirror",
                 alpn = "conduit/plugin/screen-mirror/1",
                 capability = "plugin.screen-mirror",
-                summary = "MediaProjection H.264/Opus stream over dedicated iroh QUIC ALPN",
+                summary = "View and control your phone screen with audio on your PC",
             ),
             AddonSlotSpec(
                 id = "virtual-webcam",
@@ -100,7 +100,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.webcam",
                 alpn = "conduit/plugin/virtual-webcam/1",
                 capability = "plugin.virtual-webcam",
-                summary = "Camera2 + microphone capture add-on isolated from core sync service",
+                summary = "Use your phone's camera and microphone in desktop video calls",
             ),
             AddonSlotSpec(
                 id = "telephony-sms",
@@ -108,7 +108,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.telephony",
                 alpn = "conduit/plugin/telephony-sms/1",
                 capability = "plugin.telephony-sms",
-                summary = "Same-signature SMS & call-state add-on keeping core APK Play-clean",
+                summary = "Read and reply to text messages and see incoming calls on PC",
             ),
             AddonSlotSpec(
                 id = "remote-input",
@@ -116,7 +116,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.remoteinput",
                 alpn = "conduit/plugin/remote-input/1",
                 capability = "plugin.remote-input",
-                summary = "Touchpad, keyboard, and MediaSession transport controls",
+                summary = "Control your phone with your PC keyboard, trackpad, and media keys",
             ),
             AddonSlotSpec(
                 id = "cloud-files",
@@ -124,7 +124,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.cloudfiles",
                 alpn = "conduit/plugin/cloud-files/1",
                 capability = "plugin.cloud-files",
-                summary = "On-demand folder tree provider over isolated QUIC stream",
+                summary = "Browse your phone's folders on demand without copying everything",
             ),
         )
 

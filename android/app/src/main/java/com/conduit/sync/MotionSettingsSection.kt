@@ -1,8 +1,10 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+
 package com.conduit.sync
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -38,43 +41,63 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun MotionSettingsSection(title: String, content: @Composable () -> Unit) {
+internal fun MotionSettingsSection(
+    title: String,
+    content: @Composable () -> Unit,
+) {
     var expanded by rememberSaveable(title) { mutableStateOf(true) }
+    val view = LocalView.current
     val angle by animateFloatAsState(
-        if (expanded) 90f else 0f,
-        animationSpec = if (LocalConduitMotion.current) tween(200) else snap(),
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec =
+            if (LocalConduitMotion.current) {
+                MaterialTheme.motionScheme.fastSpatialSpec()
+            } else {
+                snap()
+            },
         label = "Section chevron",
     )
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val dark = LocalConduitDarkTheme.current
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
+                .heightIn(min = 44.dp)
+                .clip(CircleShape)
                 .testTag("section-$title")
-                .elasticPress(pressed, 0.98f)
+                .elasticPress(pressed, 0.985f)
                 .clickable(
                     interactionSource = interaction,
                     indication = LocalIndication.current,
                     role = Role.Button,
                     onClickLabel = if (expanded) "Collapse" else "Expand",
-                ) { expanded = !expanded }
+                ) {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    expanded = !expanded
+                }
                 .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
-                .padding(horizontal = 16.dp),
+                .padding(start = 12.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 title,
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.primary,
             )
             Box(
                 Modifier
                     .size(28.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainer),
+                    .background(
+                        if (dark) {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(

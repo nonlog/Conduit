@@ -2,6 +2,7 @@
 
 package com.conduit.sync
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -27,7 +28,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -38,7 +41,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-/** FlClash CurrentOutboundCard + OutboundMode connected action group; no transport ownership in UI. */
+/** Strips raw Java InetSocketAddress slashes and default daemon ports from user-facing route labels. */
+internal fun cleanRouteLabel(raw: String?): String {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    return trimmed
+        .split("·")
+        .map { segment ->
+            val part = segment.trim().removePrefix("/")
+            val withoutPort =
+                if (part.count { it == ':' } == 1 && part.substringAfter(':').all(Char::isDigit)) {
+                    part.substringBefore(':')
+                } else {
+                    part
+                }
+            withoutPort.trim()
+        }.filter { it.isNotEmpty() }
+        .joinToString(" · ")
+}
+
+/** Hero connection card + asymmetric Expressive quick-send button group. */
 @Composable
 internal fun ExpressiveDeviceCard(
     state: LinkState,
@@ -53,24 +75,28 @@ internal fun ExpressiveDeviceCard(
     onSendFiles: () -> Unit,
     onSendPhoto: () -> Unit,
     devices: List<ConnectedDevice> = emptyList(),
+    onRingDesktop: (() -> Unit)? = null,
 ) {
     val c = MaterialTheme.colorScheme
+    val view = LocalView.current
     val motion = LocalConduitMotion.current
+    val dark = LocalConduitDarkTheme.current
     val paired = pairedDeviceId != null
     val linked = state == LinkState.Connected
     val requested = isLinkRequestedState(state)
     val online = devices.count { it.state == LinkState.Connected }
     val allPaused = devices.isNotEmpty() && devices.all { it.state == LinkState.Paused }
-    val stateLabel = when {
-        pairing -> "Pairing"
-        // A FlClash style summary rather than one computer's name when several are paired.
-        devices.size > 1 && online > 0 -> "Linked · $online/${devices.size}"
-        allPaused -> "Paused"
-        !paired -> "Not paired"
-        linked -> "Linked"
-        requested -> "Connecting"
-        else -> "Not connected"
-    }
+    val stateLabel =
+        when {
+            pairing -> "Pairing"
+            devices.size > 1 && online > 0 -> "Linked · $online/${devices.size}"
+            allPaused -> "Paused"
+            !paired -> "Not paired"
+            linked -> "Linked"
+            requested -> "Connecting"
+            else -> "Not connected"
+        }
+    val cleanPath = cleanRouteLabel(path)
     val heroProgress by animateFloatAsState(
         targetValue = if (linked) 1f else 0f,
         animationSpec = if (motion) MaterialTheme.motionScheme.slowSpatialSpec() else snap(),
@@ -81,23 +107,35 @@ internal fun ExpressiveDeviceCard(
         animationSpec = if (motion) MaterialTheme.motionScheme.defaultSpatialSpec() else snap(),
         label = "Start toggle morph",
     )
+    val baseCard = ExpressiveSurface.cardContainer()
+    val heroFill = lerp(baseCard, c.primaryContainer, (if (dark) 0.16f else 0.22f) * heroProgress)
+    val heroBorder =
+        lerp(
+            c.outlineVariant.copy(alpha = if (dark) 0.24f else 0.18f),
+            c.primary.copy(alpha = if (dark) 0.34f else 0.26f),
+            heroProgress,
+        )
+
     Column(verticalArrangement = Arrangement.spacedBy(ExpressiveLayout.cardSpacing)) {
-        ExpressiveCard(Modifier.fillMaxWidth()) {
+        ExpressiveCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = heroFill,
+            borderColor = heroBorder,
+        ) {
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(ExpressiveLayout.cardCorner))) {
-                // FlClash _BackgroundDeco: 12-sided cookie watermark at top-end that rotates & swells when linked
                 Box(
                     Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = 56.dp, y = (-62).dp)
-                        .size(216.dp)
+                        .offset(x = 58.dp, y = (-64).dp)
+                        .size(220.dp)
                         .graphicsLayer {
-                            rotationZ = heroProgress * 30f
-                            val s = 1f + 0.12f * heroProgress
+                            rotationZ = heroProgress * 32f
+                            val s = 1f + 0.14f * heroProgress
                             scaleX = s
                             scaleY = s
                         }
                         .clip(FlClashScallopShape(lobes = 12, depth = 0.075f, progress = 1f))
-                        .background(c.primary.copy(alpha = 0.04f + 0.06f * heroProgress)),
+                        .background(c.primary.copy(alpha = 0.05f + 0.07f * heroProgress)),
                 )
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
@@ -105,13 +143,13 @@ internal fun ExpressiveDeviceCard(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
                             painterResource(R.drawable.ic_connection_status),
                             null,
-                            Modifier.size(19.dp),
-                            tint = c.onSurfaceVariant,
+                            Modifier.size(18.dp),
+                            tint = if (linked) c.primary else c.onSurfaceVariant,
                         )
                         Text(
                             "Connection",
@@ -125,92 +163,89 @@ internal fun ExpressiveDeviceCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
+                        Box(
+                            Modifier
+                                .size(52.dp)
+                                .clip(FlClashScallopShape(lobes = 4, depth = 0.14f, progress = 1f))
+                                .background(if (linked) c.primaryContainer else ExpressiveSurface.blockContainer()),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_desktop),
+                                null,
+                                Modifier.size(24.dp),
+                                tint = if (linked) c.onPrimaryContainer else c.onSurfaceVariant,
+                            )
+                        }
                         Column(
                             Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            Text(
+                                peerName ?: if (paired) "Your desktop" else "Add a desktop",
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                // FlClash clover4Leaf badge for the active peer
-                                Box(
-                                    Modifier
-                                        .size(46.dp)
-                                        .clip(FlClashScallopShape(lobes = 4, depth = 0.14f, progress = 1f))
-                                        .background(if (linked) c.primaryContainer else c.surfaceContainerHighest),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_desktop),
-                                        null,
-                                        Modifier.size(22.dp),
-                                        tint = if (linked) c.primary else c.onSurfaceVariant,
-                                    )
+                                if (paired && cleanPath.isNotEmpty()) {
+                                    StatusPill(cleanPath, active = false)
                                 }
                                 Text(
-                                    peerName ?: if (paired) "Your desktop" else "Add a desktop",
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
+                                    when {
+                                        allPaused -> "Sync paused"
+                                        linked -> "Encrypted sync active"
+                                        pairing -> "Waiting for approval"
+                                        paired -> "Ready to reconnect"
+                                        else -> "Tap + to pair your computer"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = c.onSurfaceVariant,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
                                 )
                             }
-                            ExpressiveBlock(
-                                modifier = Modifier.fillMaxWidth(),
-                                corner = 16.dp,
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    if (paired && !path.isNullOrBlank()) {
-                                        StatusPill(path, active = false)
-                                    }
-                                    Text(
-                                        if (allPaused) {
-                                            "Paused"
-                                        } else if (linked) {
-                                            "Connected"
-                                        } else if (pairing) {
-                                            "Waiting for approval"
-                                        } else if (paired) {
-                                            "Ready to reconnect"
-                                        } else {
-                                            "Pair to get started"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = c.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
+                        }
+                        val description =
+                            when {
+                                pairing -> "Cancel pairing"
+                                !paired -> "Pair desktop"
+                                requested -> "Disconnect"
+                                else -> "Connect"
                             }
-                        }
-                        val description = when {
-                            pairing -> "Cancel pairing"
-                            !paired -> "Pair desktop"
-                            requested -> "Disconnect"
-                            else -> "Connect"
-                        }
                         val toggleInteraction = remember { MutableInteractionSource() }
                         val togglePressed by toggleInteraction.collectIsPressedAsState()
                         val toggleContainer by animateColorAsState(
-                            targetValue = if (linked) c.primary else if (requested || pairing) c.primaryContainer else c.primary,
+                            targetValue =
+                                if (linked) {
+                                    c.primary
+                                } else if (requested || pairing) {
+                                    c.secondaryContainer
+                                } else {
+                                    c.primary
+                                },
                             animationSpec = if (motion) tween(200) else snap(),
                             label = "Toggle container",
                         )
                         val toggleContent by animateColorAsState(
-                            targetValue = if (linked) c.onPrimary else if (requested || pairing) c.primary else c.onPrimary,
+                            targetValue =
+                                if (linked) {
+                                    c.onPrimary
+                                } else if (requested || pairing) {
+                                    c.onSecondaryContainer
+                                } else {
+                                    c.onPrimary
+                                },
                             animationSpec = if (motion) tween(200) else snap(),
                             label = "Toggle content",
                         )
-                        // FlClash _StartToggle: morphs between Circle and Cookie9Sided while rotating 40deg
                         FilledIconButton(
                             onClick = {
+                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                                 when {
                                     pairing -> onCancelPair()
                                     !paired -> onPair()
@@ -219,35 +254,39 @@ internal fun ExpressiveDeviceCard(
                                 }
                             },
                             interactionSource = toggleInteraction,
-                            shapes = IconButtonDefaults.shapes(
-                                shape = FlClashScallopShape(lobes = 9, depth = 0.095f, progress = toggleProgress),
-                                pressedShape = FlClashScallopShape(lobes = 9, depth = 0.05f, progress = toggleProgress),
-                            ),
-                            modifier = Modifier
-                                .size(64.dp)
-                                .elasticPress(togglePressed, 0.92f)
-                                .graphicsLayer { rotationZ = toggleProgress * 40f }
-                                .semantics { contentDescription = description },
-                            colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = toggleContainer,
-                                contentColor = toggleContent,
-                            ),
+                            shapes =
+                                IconButtonDefaults.shapes(
+                                    shape = FlClashScallopShape(lobes = 9, depth = 0.095f, progress = toggleProgress),
+                                    pressedShape = FlClashScallopShape(lobes = 9, depth = 0.045f, progress = toggleProgress),
+                                ),
+                            modifier =
+                                Modifier
+                                    .size(62.dp)
+                                    .elasticPress(togglePressed, 0.90f)
+                                    .graphicsLayer { rotationZ = toggleProgress * 40f }
+                                    .semantics { contentDescription = description },
+                            colors =
+                                IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = toggleContainer,
+                                    contentColor = toggleContent,
+                                ),
                         ) {
                             Box(Modifier.graphicsLayer { rotationZ = -toggleProgress * 40f }) {
                                 Crossfade(
-                                    targetState = when {
-                                        pairing -> R.drawable.ic_close
-                                        !paired -> R.drawable.ic_add
-                                        requested -> R.drawable.ic_pause
-                                        else -> R.drawable.ic_play
-                                    },
+                                    targetState =
+                                        when {
+                                            pairing -> R.drawable.ic_close
+                                            !paired -> R.drawable.ic_add
+                                            requested -> R.drawable.ic_pause
+                                            else -> R.drawable.ic_play
+                                        },
                                     animationSpec = if (motion) tween(ConduitMotion.feedbackMillis) else snap(),
                                     label = "Connect control",
                                 ) { glyph ->
                                     Icon(
                                         painterResource(glyph),
                                         contentDescription = null,
-                                        modifier = Modifier.size(26.dp),
+                                        modifier = Modifier.size(25.dp),
                                     )
                                 }
                             }
@@ -259,26 +298,53 @@ internal fun ExpressiveDeviceCard(
         MotionReveal(visible = linked) {
             ExpressiveCard(Modifier.fillMaxWidth()) {
                 Column(
-                    Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
                             painterResource(R.drawable.ic_stat_upload),
                             null,
-                            Modifier.size(19.dp),
-                            tint = c.onSurfaceVariant,
+                            Modifier.size(18.dp),
+                            tint = c.primary,
                         )
                         Text(
-                            "Send",
+                            "Quick send",
                             style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.weight(1f),
                         )
                         if (devices.size > 1) {
                             StatusPill("To ${peerName ?: "desktop"}", active = true)
+                        } else if (onRingDesktop != null) {
+                            Surface(
+                                onClick = {
+                                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                    onRingDesktop()
+                                },
+                                shape = CircleShape,
+                                color = ExpressiveSurface.pillNeutral(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_radar_ring),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = c.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        "Ring PC",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = c.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         } else {
                             StatusPill("Encrypted", active = false)
                         }
@@ -287,35 +353,39 @@ internal fun ExpressiveDeviceCard(
                         if (maxWidth < 280.dp || LocalDensity.current.fontScale >= 1.35f) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 SendAction(
-                                    "Send files",
-                                    R.drawable.ic_file_outline,
-                                    onSendFiles,
-                                    ConnectedSlot.Top,
-                                    Modifier.fillMaxWidth(),
+                                    label = "Send files",
+                                    icon = R.drawable.ic_file_outline,
+                                    onClick = onSendFiles,
+                                    slot = ConnectedSlot.Top,
+                                    primaryAccent = true,
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                                 SendAction(
-                                    "Send photo",
-                                    R.drawable.ic_photo,
-                                    onSendPhoto,
-                                    ConnectedSlot.Bottom,
-                                    Modifier.fillMaxWidth(),
+                                    label = "Send photo",
+                                    icon = R.drawable.ic_photo,
+                                    onClick = onSendPhoto,
+                                    slot = ConnectedSlot.Bottom,
+                                    primaryAccent = false,
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
                         } else {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 SendAction(
-                                    "Send files",
-                                    R.drawable.ic_file_outline,
-                                    onSendFiles,
-                                    ConnectedSlot.Leading,
-                                    Modifier.weight(1f),
+                                    label = "Send files",
+                                    icon = R.drawable.ic_file_outline,
+                                    onClick = onSendFiles,
+                                    slot = ConnectedSlot.Leading,
+                                    primaryAccent = true,
+                                    modifier = Modifier.weight(1f),
                                 )
                                 SendAction(
-                                    "Send photo",
-                                    R.drawable.ic_photo,
-                                    onSendPhoto,
-                                    ConnectedSlot.Trailing,
-                                    Modifier.weight(1f),
+                                    label = "Send photo",
+                                    icon = R.drawable.ic_photo,
+                                    onClick = onSendPhoto,
+                                    slot = ConnectedSlot.Trailing,
+                                    primaryAccent = false,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
@@ -326,10 +396,7 @@ internal fun ExpressiveDeviceCard(
     }
 }
 
-/**
- * FlClash outbound list: every trusted computer as a tappable row with its own Connect switch.
- * Selection only redirects shares and clipboard; each row toggles its own transport.
- */
+/** Multi-computer switcher card shown when 2 or more computers are paired. */
 @Composable
 internal fun ExpressiveComputersCard(
     devices: List<ConnectedDevice>,
@@ -352,7 +419,7 @@ internal fun ExpressiveComputersCard(
                     painterResource(R.drawable.ic_desktop),
                     null,
                     Modifier.size(19.dp),
-                    tint = c.onSurfaceVariant,
+                    tint = c.primary,
                 )
                 Text(
                     "Computers",
@@ -382,10 +449,10 @@ private fun ExpressiveComputerRow(
 ) {
     val c = MaterialTheme.colorScheme
     val view = LocalView.current
-    // The durable switch, not the transient socket, is what the trailing button reflects.
     val paused = !device.enabled || device.state == LinkState.Paused
     val connected = device.state == LinkState.Connected
     val name = device.name.ifBlank { "Computer" }
+    val routeClean = cleanRouteLabel(device.path)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val toggleInteraction = remember { MutableInteractionSource() }
@@ -399,7 +466,7 @@ private fun ExpressiveComputerRow(
                     interactionSource = interaction,
                     indication = LocalIndication.current,
                     onClick = {
-                        view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         onSelect()
                     },
                 )
@@ -416,12 +483,14 @@ private fun ExpressiveComputerRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    (if (sendTarget) "Send target · " else "") + when {
-                        paused -> "Paused"
-                        connected -> "Connected" + device.path.takeIf { it.isNotBlank() }
-                            ?.let { " · $it" }.orEmpty()
-                        else -> "Offline"
-                    },
+                    (if (sendTarget) "Send target · " else "") +
+                        when {
+                            paused -> "Paused"
+                            connected ->
+                                "Connected" +
+                                    routeClean.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                            else -> "Offline"
+                        },
                     style = MaterialTheme.typography.bodySmall,
                     color = c.onSurfaceVariant,
                     maxLines = 1,
@@ -430,33 +499,37 @@ private fun ExpressiveComputerRow(
             }
             FilledTonalIconButton(
                 onClick = {
-                    view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     onSetEnabled(paused)
                 },
                 interactionSource = toggleInteraction,
-                shapes = IconButtonDefaults.shapes(
-                    shape = FlClashScallopShape(lobes = 9, depth = 0.095f, progress = 1f),
-                    pressedShape = FlClashScallopShape(lobes = 9, depth = 0.05f, progress = 1f),
-                ),
-                modifier = Modifier
-                    .size(42.dp)
-                    .elasticPress(togglePressed, 0.92f)
-                    .testTag("toggle-device-${device.id}")
-                    .semantics {
-                        contentDescription = if (paused) "Connect $name" else "Disconnect $name"
-                    },
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = c.surfaceContainerHighest,
-                    contentColor = c.primary,
-                ),
+                shapes =
+                    IconButtonDefaults.shapes(
+                        shape = FlClashScallopShape(lobes = 9, depth = 0.095f, progress = 1f),
+                        pressedShape = FlClashScallopShape(lobes = 9, depth = 0.05f, progress = 1f),
+                    ),
+                modifier =
+                    Modifier
+                        .size(42.dp)
+                        .elasticPress(togglePressed, 0.92f)
+                        .testTag("toggle-device-${device.id}")
+                        .semantics {
+                            contentDescription = if (paused) "Connect $name" else "Disconnect $name"
+                        },
+                colors =
+                    IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = if (paused) c.secondaryContainer else ExpressiveSurface.pillNeutral(),
+                        contentColor = if (paused) c.onSecondaryContainer else c.primary,
+                    ),
             ) {
                 Crossfade(
                     targetState = paused,
-                    animationSpec = if (LocalConduitMotion.current) {
-                        tween(ConduitMotion.feedbackMillis)
-                    } else {
-                        snap()
-                    },
+                    animationSpec =
+                        if (LocalConduitMotion.current) {
+                            tween(ConduitMotion.feedbackMillis)
+                        } else {
+                            snap()
+                        },
                     label = "Device connect control",
                 ) { isPaused ->
                     Icon(
@@ -473,22 +546,27 @@ private fun ExpressiveComputerRow(
 private enum class ConnectedSlot { Leading, Trailing, Top, Bottom }
 
 @Composable
-internal fun StatusPill(text: String, active: Boolean = false, showDot: Boolean = false) {
+internal fun StatusPill(
+    text: String,
+    active: Boolean = false,
+    showDot: Boolean = false,
+) {
     val c = MaterialTheme.colorScheme
     val motion = LocalConduitMotion.current
+    val neutral = ExpressiveSurface.pillNeutral()
     val color by animateColorAsState(
-        if (active) c.primaryContainer else c.surfaceContainerHighest,
+        if (active) c.primaryContainer else neutral,
         animationSpec = if (motion) tween(200) else snap(),
         label = "Connection status color",
     )
     val contentColor by animateColorAsState(
-        if (active) c.primary else c.onSurfaceVariant,
+        if (active) c.onPrimaryContainer else c.onSurfaceVariant,
         animationSpec = if (motion) tween(200) else snap(),
         label = "Connection status ink",
     )
     Surface(shape = CircleShape, color = color) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -497,7 +575,7 @@ internal fun StatusPill(text: String, active: Boolean = false, showDot: Boolean 
                     Modifier
                         .size(6.dp)
                         .clip(CircleShape)
-                        .background(contentColor),
+                        .background(if (active) c.primary else contentColor),
                 )
             }
             AnimatedContent(
@@ -525,59 +603,73 @@ private fun SendAction(
     icon: Int,
     onClick: () -> Unit,
     slot: ConnectedSlot,
+    primaryAccent: Boolean,
     modifier: Modifier,
 ) {
     val c = MaterialTheme.colorScheme
+    val view = LocalView.current
     val motion = LocalConduitMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val outer = 26.dp
     val inner by animateDpAsState(
-        targetValue = if (pressed) outer else 12.dp,
+        targetValue = if (pressed) outer else 10.dp,
         animationSpec = if (motion) MaterialTheme.motionScheme.fastSpatialSpec() else snap(),
         label = "Connected button inner corner",
     )
-    val shape = when (slot) {
-        ConnectedSlot.Leading -> RoundedCornerShape(
-            topStart = outer,
-            bottomStart = outer,
-            topEnd = inner,
-            bottomEnd = inner,
-        )
-        ConnectedSlot.Trailing -> RoundedCornerShape(
-            topStart = inner,
-            bottomStart = inner,
-            topEnd = outer,
-            bottomEnd = outer,
-        )
-        ConnectedSlot.Top -> RoundedCornerShape(
-            topStart = outer,
-            topEnd = outer,
-            bottomStart = inner,
-            bottomEnd = inner,
-        )
-        ConnectedSlot.Bottom -> RoundedCornerShape(
-            topStart = inner,
-            topEnd = inner,
-            bottomStart = outer,
-            bottomEnd = outer,
-        )
-    }
+    val shape =
+        when (slot) {
+            ConnectedSlot.Leading ->
+                RoundedCornerShape(
+                    topStart = outer,
+                    bottomStart = outer,
+                    topEnd = inner,
+                    bottomEnd = inner,
+                )
+            ConnectedSlot.Trailing ->
+                RoundedCornerShape(
+                    topStart = inner,
+                    bottomStart = inner,
+                    topEnd = outer,
+                    bottomEnd = outer,
+                )
+            ConnectedSlot.Top ->
+                RoundedCornerShape(
+                    topStart = outer,
+                    topEnd = outer,
+                    bottomStart = inner,
+                    bottomEnd = inner,
+                )
+            ConnectedSlot.Bottom ->
+                RoundedCornerShape(
+                    topStart = inner,
+                    topEnd = inner,
+                    bottomStart = outer,
+                    bottomEnd = outer,
+                )
+        }
+    val containerColor: Color = if (primaryAccent) c.primaryContainer else c.secondaryContainer
+    val contentColor: Color = if (primaryAccent) c.onPrimaryContainer else c.onSecondaryContainer
     FilledTonalButton(
-        onClick = onClick,
+        onClick = {
+            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            onClick()
+        },
         interactionSource = interaction,
-        modifier = modifier
-            .height(56.dp)
-            .elasticPress(pressed, 0.96f)
-            .semantics { contentDescription = label },
+        modifier =
+            modifier
+                .height(56.dp)
+                .elasticPress(pressed, 0.96f)
+                .semantics { contentDescription = label },
         shapes = ButtonDefaults.shapes(shape = shape, pressedShape = RoundedCornerShape(outer)),
-        colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = c.surfaceContainer,
-            contentColor = c.onSurface,
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp),
+        colors =
+            ButtonDefaults.filledTonalButtonColors(
+                containerColor = containerColor,
+                contentColor = contentColor,
+            ),
+        contentPadding = PaddingValues(horizontal = 14.dp),
     ) {
-        Icon(painterResource(icon), null, Modifier.size(20.dp), tint = c.primary)
+        Icon(painterResource(icon), null, Modifier.size(20.dp), tint = contentColor)
         Spacer(Modifier.width(8.dp))
         Text(
             label,

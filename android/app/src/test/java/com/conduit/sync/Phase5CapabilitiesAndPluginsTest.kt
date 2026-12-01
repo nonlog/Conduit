@@ -1,7 +1,5 @@
 package com.conduit.sync
 
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.PluginDescriptor
@@ -13,36 +11,27 @@ import java.io.File
 
 class Phase5CapabilitiesAndPluginsTest {
     @Test
-    fun darkSurfaceContrastMeetsExpressiveThresholdsAcrossFixedAndDynamicSeeds() {
-        val seeds =
-            listOf(
-                Color(0xFFA8C7FA) to false,
-                Color(0xFFA8C7FA) to true,
-                Color(0xFFFFB4AB) to true,
-                Color(0xFF7DD88F) to true,
-                Color(0xFFFFE082) to true,
-                Color(0xFF1A1C1E) to true,
-            )
-        for ((primary, preserveHue) in seeds) {
-            val base =
-                darkColorScheme(
-                    primary = primary,
-                    background = Color(0xFF101218),
-                    surface = Color(0xFF101218),
-                    onSurfaceVariant = Color(0xFF888888),
-                )
-            val colors = ensureDarkSurfaceContrast(base, preserveWallpaperHue = preserveHue)
-            val page = colors.background.luminance() + 0.05f
-            val card = colors.surfaceContainerLow.luminance() + 0.05f
-            val control = colors.surfaceContainer.luminance() + 0.05f
-            val top = colors.surfaceContainerHighest.luminance() + 0.05f
-            assertTrue("card/page ratio ${card / page} < 1.5 for $primary", card / page >= 1.5f)
-            assertTrue("control/card ratio ${control / card} < 1.2 for $primary", control / card >= 1.2f)
-            assertTrue(
-                "secondary text contrast < 4.5 for $primary",
-                (colors.onSurfaceVariant.luminance() + 0.05f) / top >= 4.5f,
-            )
-        }
+    fun fixedColorSchemesMaintainMonotonicTonalElevationAndReadableContrast() {
+        val dark = fixedDarkColorScheme()
+        assertTrue(dark.surfaceContainerLowest.luminance() < dark.background.luminance())
+        assertTrue(dark.background.luminance() < dark.surfaceContainerLow.luminance())
+        assertTrue(dark.surfaceContainerLow.luminance() < dark.surfaceContainer.luminance())
+        assertTrue(dark.surfaceContainer.luminance() < dark.surfaceContainerHigh.luminance())
+        assertTrue(dark.surfaceContainerHigh.luminance() < dark.surfaceContainerHighest.luminance())
+        assertTrue(
+            "dark secondary text must meet WCAG AA contrast",
+            (dark.onSurfaceVariant.luminance() + 0.05f) / (dark.surfaceContainerHighest.luminance() + 0.05f) >= 4.5f,
+        )
+
+        val light = fixedLightColorScheme()
+        assertTrue(light.surfaceContainerLowest.luminance() > light.surfaceContainerLow.luminance())
+        assertTrue(light.surfaceContainerLow.luminance() > light.surfaceContainer.luminance())
+        assertTrue(light.surfaceContainer.luminance() > light.surfaceContainerHigh.luminance())
+        assertTrue(light.surfaceContainerHigh.luminance() > light.surfaceContainerHighest.luminance())
+
+        assertEquals("LAN · 192.168.31.192", cleanRouteLabel("LAN · /192.168.31.192:41112"))
+        assertEquals("LAN", cleanRouteLabel("LAN"))
+        assertEquals("Relay · TYO", cleanRouteLabel("Relay · TYO"))
     }
 
     @Test
@@ -86,7 +75,7 @@ class Phase5CapabilitiesAndPluginsTest {
     }
 
     @Test
-    fun pluginBoundaryEnforcesSameSignerAndPersistsAddonPreferences() {
+    fun pluginBoundaryEnforcesSameSignerHumanSummariesAndPersistsAddonPreferences() {
         val host = setOf("aa11bb22cc33")
         assertTrue(PluginBoundary.verifySameSignature(host, setOf("aa11bb22cc33")))
         assertFalse(PluginBoundary.verifySameSignature(host, setOf("dd44ee55ff66")))
@@ -96,6 +85,11 @@ class Phase5CapabilitiesAndPluginsTest {
         assertTrue(PluginBoundary.isValidPluginId("screen-mirror"))
         assertTrue(PluginBoundary.isValidPluginId("telephony-sms"))
         assertFalse(PluginBoundary.isValidPluginId("../evil"))
+
+        for (spec in PluginBoundary.CATALOG) {
+            assertFalse("summary must not leak ALPN: ${spec.summary}", spec.summary.contains("ALPN"))
+            assertFalse("summary must not leak sidecar jargon: ${spec.summary}", spec.summary.contains("sidecar"))
+        }
 
         val dir = File(System.getProperty("java.io.tmpdir"), "conduit-p5-settings-${System.nanoTime()}")
         dir.mkdirs()

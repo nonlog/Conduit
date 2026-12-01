@@ -39,36 +39,35 @@ pub const CATALOG: [BuiltinAddon; 5] = [
         name: "Screen Mirror & Audio",
         alpn: "conduit/plugin/screen-mirror/1",
         capability: "plugin.screen-mirror",
-        summary:
-            "Low-latency H.264/Opus phone display & audio stream over dedicated iroh QUIC ALPN",
+        summary: "View and control your phone screen with audio on this PC",
     },
     BuiltinAddon {
         id: "virtual-webcam",
         name: "Phone as Webcam & Mic",
         alpn: "conduit/plugin/virtual-webcam/1",
         capability: "plugin.virtual-webcam",
-        summary: "Camera2 + virtual camera/microphone sidecar isolated from core sync daemon",
+        summary: "Use your phone's camera and microphone in desktop video calls",
     },
     BuiltinAddon {
         id: "telephony-sms",
         name: "SMS & Call Companion",
         alpn: "conduit/plugin/telephony-sms/1",
         capability: "plugin.telephony-sms",
-        summary: "Same-signature SMS & call-state add-on keeping core Conduit store-clean",
+        summary: "Read and reply to text messages and see incoming calls on PC",
     },
     BuiltinAddon {
         id: "remote-input",
         name: "Remote Input & Media",
         alpn: "conduit/plugin/remote-input/1",
         capability: "plugin.remote-input",
-        summary: "Bi-directional virtual touchpad, keyboard, and media session control sidecar",
+        summary: "Control your phone with your PC keyboard, trackpad, and media keys",
     },
     BuiltinAddon {
         id: "cloud-files",
         name: "Remote Storage Browse",
         alpn: "conduit/plugin/cloud-files/1",
         capability: "plugin.cloud-files",
-        summary: "On-demand phone folder tree browse over isolated QUIC sidecar stream",
+        summary: "Browse your phone's folders on demand without copying everything",
     },
 ];
 
