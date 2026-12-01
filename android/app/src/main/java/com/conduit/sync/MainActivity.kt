@@ -1517,7 +1517,7 @@ internal fun ElevatedModeAndExtensionsCard() {
                 onClick = { showGuide = true },
                 trailing = {
                     StatusPill(
-                        label = if (elev.isElevated) "Active" else "Guide",
+                        text = if (elev.isElevated) "Active" else "Guide",
                         active = elev.isElevated,
                     )
                 },
@@ -1558,15 +1558,15 @@ internal fun ElevatedModeAndExtensionsCard() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             StatusPill(
-                                label = if (elev.sensitiveNotificationsAllowed) "OTP allow" else "OTP std",
+                                text = if (elev.sensitiveNotificationsAllowed) "OTP allow" else "OTP std",
                                 active = elev.sensitiveNotificationsAllowed,
                             )
                             StatusPill(
-                                label = if (elev.backgroundClipboardAllowed) "Bg Clip" else "Fg Clip",
+                                text = if (elev.backgroundClipboardAllowed) "Bg Clip" else "Fg Clip",
                                 active = elev.backgroundClipboardAllowed,
                             )
                             StatusPill(
-                                label = if (elev.batteryOptimizationIgnored) "Doze exempt" else "Doze std",
+                                text = if (elev.batteryOptimizationIgnored) "Doze exempt" else "Doze std",
                                 active = elev.batteryOptimizationIgnored,
                             )
                         }

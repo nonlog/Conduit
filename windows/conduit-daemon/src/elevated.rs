@@ -365,9 +365,12 @@ pub fn inspect(dir: &Path) -> ElevatedSnapshot {
     .map(|out| out.contains(ACCESSIBILITY_COMPONENT))
     .unwrap_or(false);
 
-    let doze_whitelisted = run_adb(&adb, &["-s", s, "shell", "dumpsys", "deviceidle", "whitelist"])
-        .map(|out| out.contains(ANDROID_PACKAGE))
-        .unwrap_or(false);
+    let doze_whitelisted = run_adb(
+        &adb,
+        &["-s", s, "shell", "dumpsys", "deviceidle", "whitelist"],
+    )
+    .map(|out| out.contains(ANDROID_PACKAGE))
+    .unwrap_or(false);
 
     let shizuku_installed = run_adb(&adb, &["-s", s, "shell", "pm", "path", SHIZUKU_PACKAGE])
         .map(|out| out.contains("package:"))

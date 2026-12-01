@@ -4611,7 +4611,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         .count();
     let total_caps = ui.snap.capabilities.len();
     let mut cap_rows = col().key("capability-list").w_full().gap(8.0);
-    for chunk in ui.snap.capabilities.chunks(if compact { 1 } else { 2 }) {
+    for chunk in ui.snap.capabilities.chunks(2) {
         let mut line = row().w_full().gap(8.0);
         for item in chunk {
             let active = item.local_ready && item.peer_ready;
@@ -4654,7 +4654,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .child(tag(badge_label, paint, active)),
             );
         }
-        if !compact && chunk.len() == 1 {
+        if chunk.len() == 1 {
             line = line.child(el().grow(1.0));
         }
         cap_rows = cap_rows.child(line);
@@ -4820,8 +4820,8 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         .w_full()
         .gap(16.0)
         .child(elevated_card)
-        .child(capabilities_card)
         .child(plugins_card)
+        .child(capabilities_card)
 }
 
 fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
@@ -6377,11 +6377,19 @@ mod tests {
                 "elevated-grant",
                 "elevated-refresh",
                 "wireless-endpoint-input",
-                "extensions-capabilities",
                 "extensions-plugins",
-                "plugin-row-screen-mirror",
             ] {
-                assert!(rt.find(key).is_some(), "missing {key} at {size:?}");
+                assert!(rt.find(key).is_some(), "missing visible {key} at {size:?}");
+            }
+            for key in [
+                "plugin-row-screen-mirror",
+                "extensions-capabilities",
+                "cap-clipboard.text",
+            ] {
+                assert!(
+                    rt.elements().iter().any(|el| el.key.as_deref() == Some(key)),
+                    "missing tree element {key} at {size:?}"
+                );
             }
         }
         let mut overview_ui = Ui::init();

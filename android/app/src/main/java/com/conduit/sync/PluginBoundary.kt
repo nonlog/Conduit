@@ -17,6 +17,7 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class AddonSlotSpec(
     val id: String,
@@ -285,14 +286,14 @@ internal object PluginBoundary {
         intent.component = ComponentName(resolved.packageName, resolved.name)
 
         val latch = CountDownLatch(1)
-        @Volatile var binderRef: IBinder? = null
+        val binderRef = AtomicReference<IBinder?>(null)
         val conn =
             object : ServiceConnection {
                 override fun onServiceConnected(
                     name: ComponentName?,
                     service: IBinder?,
                 ) {
-                    binderRef = service
+                    binderRef.set(service)
                     latch.countDown()
                 }
 
@@ -308,7 +309,7 @@ internal object PluginBoundary {
                 runCatching { appCtx.unbindService(conn) }
                 return false
             }
-            val binder = binderRef ?: run {
+            val binder = binderRef.get() ?: run {
                 runCatching { appCtx.unbindService(conn) }
                 return false
             }
