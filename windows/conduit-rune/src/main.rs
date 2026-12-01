@@ -6387,7 +6387,9 @@ mod tests {
                 "cap-clipboard.text",
             ] {
                 assert!(
-                    rt.elements().iter().any(|el| el.key.as_deref() == Some(key)),
+                    rt.elements()
+                        .iter()
+                        .any(|el| el.key.as_deref() == Some(key)),
                     "missing tree element {key} at {size:?}"
                 );
             }
