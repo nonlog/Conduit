@@ -1,5 +1,24 @@
 # Conduit handoff
 
+## Phase 4 (branch codex/phase4-utilities-and-surfaces: Windows/Relay/Rune CI green, 1 Android JVM test fix left) & v0.1.33 released - 2026-12-01
+- **Released v0.1.33 on master**: Fast-forward merged Phases 1-3 into master, bumped 0.1.32 -> 0.1.33 (versionCode 34 -> 35) in af1c43c, tagged v0.1.33, pushed. Build run 46572185704 PASSED across Windows x64, Android, Relay Linux x64, and GitHub Release (142391611460). (nonlog/scoop-www manifest still needs bump to 0.1.33 if desired.)
+- **Current branch & HEAD**: codex/phase4-utilities-and-surfaces (Phase 4 code commit 563a2f1, branched from master af1c43c; followed by this local handoff commit, not yet pushed). Working tree clean; zero new Cargo/Gradle dependencies (--locked intact).
+- **Implemented in Phase 4 (zero polling / event-driven / bounded memory)**:
+  1. **Passive battery reporting & low/full alerts**: proto Kind.DEVICE_BATTERY = 43 (DeviceBattery); Android BatteryReporter.kt + SyncService.kt + Link.kt (event-driven ACTION_BATTERY_CHANGED, threshold-gated >=5% / charging / <=20% / 100% / connect); Windows battery.rs + config.rs + toast.rs + main.rs (atomic battery.txt, hysteresis toasts, CLI battery) + conduit-rune Overview battery pill.
+  2. **Find My Device (device.ring)**: proto Kind.DEVICE_RING = 44 (DeviceRing); Android DeviceRinger.kt + SyncService.kt + MainActivity.kt (USAGE_ALARM 5-60s + Stop ringing notification + Find My PC Settings row); Windows ring.rs + control.rs + main.rs (CLI ring) + conduit-rune Ring phone button & Command Palette.
+  3. **Richer Handoff (geo: maps & timestamped video URLs, bidirectional SHARED_URL)**: Windows handoff.rs + shared_links.rs + toast.rs + control.rs + main.rs (url --at <mm:ss|secs>, geo: -> Google Maps web URL, YouTube/Bilibili/Twitch/Vimeo timestamp titles); Android HandoffLinks.kt + ShareActivity.kt + Link.kt + SyncService.kt (receives desktop SHARED_URL, opens geo: natively in Maps).
+  4. **On-demand desktop surfaces in conduit-rune**: window_chrome.rs Win32 RegisterHotKey (Ctrl+Alt+Space Command Palette, Ctrl+Alt+S Slide-out Shelf, zero polling) + surfaces.rs + main.rs + bridge.rs (searchable Command Palette, drag-and-drop Slide-out Shelf with batch Send all, and Unified Timeline Page::Timeline with category filter pills).
+- **Verification on 563a2f1**:
+  - Local Rust tests: conduit-daemon 177/177 passed (165 daemon + 7 control + 5 send); conduit-rune 63/63 non-DWM tests passed; cargo fmt --check clean.
+  - CI on 563a2f1: Build run 46578086573 -> Windows x64 PASSED, Relay Linux x64 PASSED, Android FAILED (job 142405524789); Rune native desktop run 46578092019 -> PASSED (all 64 tests + visual scenes); Android Expressive run 46578097238 -> FAILED (jobs 142405550835 / 142405550442).
+- **Established root cause of Android CI failure (1-line fix)**:
+  - compileDebugKotlin and compileDebugUnitTestKotlin both succeeded; 145/146 unit tests passed.
+  - Single failure: Phase4UtilitiesTest > deviceRingerClampsDuration (ExceptionInInitializerError at Phase4UtilitiesTest.kt:31) because object DeviceRinger eagerly initializes private val main = Handler(Looper.getMainLooper()) in <clinit>, which throws in plain JVM tests without Robolectric.
+  - Fix: in android/app/src/main/java/com/conduit/sync/DeviceRinger.kt, change private val main = Handler(Looper.getMainLooper()) to private val main by lazy { Handler(Looper.getMainLooper()) }.
+- **Safest next action**:
+  1. Apply the 1-line by lazy fix in DeviceRinger.kt, commit on codex/phase4-utilities-and-surfaces (Codex <codex@openai.com>), push, and re-run build.yml + android-expressive.yml (rune-preview.yml already passed on 563a2f1).
+  2. Once Android CI is green, check off all 4 Phase 4 items in docs/TODO.md, update docs/CONDUIT_HANDOFF.md, retain the Phase 4 CI-green milestone in Hindsight (coding-agent::Conduit), and either merge Phase 4 into master or continue to Phase 5 (Desktop-only AI & polish).
+
 ## Phase 3 (CI green on branch `codex/phase3-diagnostics-usb-update`): Connection Doctor, USB ADB loopback transport & SHA-256 verified update check - 2026-12-01
 - **Branch**: `codex/phase3-diagnostics-usb-update` (code verified at `d4cbe18`, branched from `codex/phase2-file-transfer-reliability` `dd1ecfd`). Zero new Cargo/Gradle dependencies (`--locked` intact).
 - **CI verification (100% green for all Phase 3 targets)**:
