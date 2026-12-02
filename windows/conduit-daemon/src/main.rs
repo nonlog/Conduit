@@ -884,8 +884,7 @@ async fn run() -> Result<()> {
         }
         if command == "plugins" {
             let dir = config_dir()?;
-            let usage =
-                "usage: conduit-daemon plugins <list|enable|disable|start|stop|invoke>";
+            let usage = "usage: conduit-daemon plugins <list|enable|disable|start|stop|invoke>";
             let action = args.next().context(usage)?.to_string_lossy().into_owned();
             match action.as_str() {
                 "list" if args.next().is_none() => {
