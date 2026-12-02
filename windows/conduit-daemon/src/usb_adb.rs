@@ -243,9 +243,9 @@ pub fn inspect(dir: &Path, port: u16) -> UsbAdbSnapshot {
             format!("{} ({})", dev.model, dev.serial)
         };
         let summary = if active {
-            format!("USB tunnel active for {label} on tcp:{port}")
+            format!("Connected to {label} over USB cable")
         } else {
-            format!("USB device {label} ready; tunnel not active yet")
+            format!("{label} detected over USB · Ready to link")
         };
         (dev.serial.clone(), dev.model.clone(), active, summary)
     } else if let Some(unauth) = devices.iter().find(|d| d.is_usb) {

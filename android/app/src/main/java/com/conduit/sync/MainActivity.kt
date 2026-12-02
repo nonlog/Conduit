@@ -1185,7 +1185,7 @@ private fun SettingsTab(
                                     if (warns == 0) {
                                         "All ${doctorChecks.size} checks passed"
                                     } else {
-                                        "${doctorChecks.size - warns}/${doctorChecks.size} passed · $warns need attention"
+                                        "${doctorChecks.size - warns}/${doctorChecks.size} passed · $warns ${if (warns == 1) "needs" else "need"} attention"
                                     }
                                 }
                             },
@@ -1415,7 +1415,7 @@ private fun addonIconRes(id: String): Int =
         else -> R.drawable.ic_blocks_addon
     }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun ElevatedModeAndExtensionsCard() {
     val ctx = LocalContext.current
@@ -1474,43 +1474,6 @@ internal fun ElevatedModeAndExtensionsCard() {
                     style = MaterialTheme.typography.bodyMedium,
                     color = c.onSurface,
                 )
-                ExpressiveBlock(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                                val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                                cm?.setPrimaryClip(
-                                    android.content.ClipData.newPlainText(
-                                        "Conduit PC unlock",
-                                        ElevatedMode.PC_UNLOCK_COMMAND,
-                                    ),
-                                )
-                                Toast.makeText(ctx, "Copied command to clipboard", Toast.LENGTH_SHORT).show()
-                            },
-                    corner = 18.dp,
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                "Or run in Windows terminal",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = c.onSurfaceVariant,
-                            )
-                            Text(
-                                ElevatedMode.PC_UNLOCK_COMMAND,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = c.primary,
-                            )
-                        }
-                        StatusPill("Tap to copy", active = true)
-                    }
-                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1520,7 +1483,8 @@ internal fun ElevatedModeAndExtensionsCard() {
                             showGuide = false
                             ElevatedMode.openDeveloperOptions(ctx)
                         },
-                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         shape = CircleShape,
                         colors =
                             ButtonDefaults.filledTonalButtonColors(
@@ -1528,7 +1492,12 @@ internal fun ElevatedModeAndExtensionsCard() {
                                 contentColor = c.onSecondaryContainer,
                             ),
                     ) {
-                        Text("Developer options")
+                        Text(
+                            "Developer options",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     OutlinedButton(
                         onClick = {
@@ -1541,10 +1510,16 @@ internal fun ElevatedModeAndExtensionsCard() {
                             }
                             Toast.makeText(ctx, "Status updated", Toast.LENGTH_SHORT).show()
                         },
-                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         shape = CircleShape,
                     ) {
-                        Text("Check status")
+                        Text(
+                            "Check status",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 if (elev.shizukuInstalled) {
@@ -1586,12 +1561,12 @@ internal fun ElevatedModeAndExtensionsCard() {
                         )
                     },
                 )
-                Row(
+                androidx.compose.foundation.layout.FlowRow(
                     Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(start = 18.dp, end = 18.dp, bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     StatusPill(
                         text = "Verification codes",
@@ -2163,6 +2138,13 @@ internal fun ClipRow(entry: HistoryEntry) {
         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
         cm?.setPrimaryClip(android.content.ClipData.newPlainText("Conduit", entry.preview))
+        runCatching {
+            context.startService(
+                Intent(context, SyncService::class.java)
+                    .setAction(ACTION_PUSH_CLIP_TEXT)
+                    .putExtra("text", entry.preview),
+            )
+        }
         Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
     }
     val interaction =

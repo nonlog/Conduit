@@ -232,17 +232,17 @@ pub fn run(dir: &Path, port: u16, default_relays: &str) -> Result<Vec<Check>> {
         Check {
             id: "daemon_lan".into(),
             severity: Severity::Ok,
-            title: "LAN listener".into(),
-            detail: format!("Resident daemon is listening on 0.0.0.0:{port}"),
+            title: "Local network service".into(),
+            detail: "Conduit background service is active".into(),
             hint: String::new(),
         }
     } else {
         Check {
             id: "daemon_lan".into(),
             severity: Severity::Fail,
-            title: "LAN listener".into(),
-            detail: format!("Port {port} is not bound — Conduit daemon appears stopped"),
-            hint: "Start conduit-daemon.exe or toggle Link on in Conduit".into(),
+            title: "Local network service".into(),
+            detail: "Conduit background service appears stopped".into(),
+            hint: "Click Connect in Conduit or restart the app".into(),
         }
     });
 
@@ -259,21 +259,17 @@ pub fn run(dir: &Path, port: u16, default_relays: &str) -> Result<Vec<Check>> {
         Check {
             id: "relay_config".into(),
             severity: Severity::Ok,
-            title: "WAN fallback".into(),
-            detail: format!(
-                "{} Relay node(s) configured; iroh QUIC {}",
-                relays.len(),
-                if iroh_on { "enabled" } else { "disabled" }
-            ),
+            title: "Off-Wi-Fi sync".into(),
+            detail: "Encrypted cloud relay is ready when away from local Wi-Fi".into(),
             hint: String::new(),
         }
     } else {
         Check {
             id: "relay_config".into(),
             severity: Severity::Warn,
-            title: "WAN fallback".into(),
-            detail: "Relay and iroh are both disabled".into(),
-            hint: "Enable default Relay nodes or iroh if you need sync away from LAN".into(),
+            title: "Off-Wi-Fi sync".into(),
+            detail: "Remote sync is turned off".into(),
+            hint: "Enable cloud relay in Settings if you want sync away from local Wi-Fi".into(),
         }
     });
 
@@ -301,7 +297,7 @@ pub fn run(dir: &Path, port: u16, default_relays: &str) -> Result<Vec<Check>> {
         Check {
             id: "usb_adb".into(),
             severity: Severity::Ok,
-            title: "USB ADB tunnel".into(),
+            title: "USB cable link".into(),
             detail: usb.summary,
             hint: String::new(),
         }
@@ -309,17 +305,17 @@ pub fn run(dir: &Path, port: u16, default_relays: &str) -> Result<Vec<Check>> {
         Check {
             id: "usb_adb".into(),
             severity: Severity::Warn,
-            title: "USB ADB tunnel".into(),
+            title: "USB cable link".into(),
             detail: usb.summary,
-            hint: "Run 'conduit-daemon usb setup' or click Setup USB tunnel for zero-radio direct sync".into(),
+            hint: "Click Set up USB link below to sync directly over a cable".into(),
         }
     } else {
         Check {
             id: "usb_adb".into(),
             severity: Severity::Ok,
-            title: "USB ADB tunnel".into(),
+            title: "USB cable link".into(),
             detail: usb.summary,
-            hint: "Optional: connect a phone over USB with debugging enabled for offline direct sync".into(),
+            hint: "Optional: plug in your phone over USB for direct offline sync".into(),
         }
     });
 

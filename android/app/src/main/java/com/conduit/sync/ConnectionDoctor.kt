@@ -52,28 +52,28 @@ object ConnectionDoctor {
             !paired -> DoctorCheck("link", DoctorSeverity.Warn, "Desktop link", "No desktop paired yet", "Open Devices in Settings to pair with your Windows PC")
             linkState == LinkState.Connected -> DoctorCheck("link", DoctorSeverity.Ok, "Desktop link", "Connected via " + (linkPath ?: "LAN"))
             linkState == LinkState.Paused -> DoctorCheck("link", DoctorSeverity.Warn, "Desktop link", "Link is paused", "Resume the link on Home to reconnect")
-            else -> DoctorCheck("link", DoctorSeverity.Warn, "Desktop link", "Not connected (" + linkState.name + ")", "Confirm conduit-daemon is running on Windows, or use USB ADB tunnel")
+            else -> DoctorCheck("link", DoctorSeverity.Warn, "Desktop link", "Not connected (" + linkState.name + ")", "Make sure Conduit is open on your Windows PC, or connect via a USB cable")
         }
         out += when {
-            hasVpn -> DoctorCheck("network", DoctorSeverity.Warn, "Network & VPN", "VPN active" + if (hasWifi) " over Wi-Fi" else if (hasCellular) " over Cellular" else "", "Enable LAN bypass in your VPN app if LAN discovery falls back to Relay")
-            hasWifi -> DoctorCheck("network", DoctorSeverity.Ok, "Network & VPN", if (hasValidatedInternet) "Wi-Fi connected with internet" else "Wi-Fi connected (LAN only)")
-            hasCellular -> DoctorCheck("network", DoctorSeverity.Ok, "Network & VPN", "Cellular active (uses WAN Relay / iroh)")
-            else -> DoctorCheck("network", if (usbLoopbackReachable) DoctorSeverity.Ok else DoctorSeverity.Fail, "Network & VPN", "No Wi-Fi or cellular transport", "Connect to Wi-Fi/cellular or use the offline USB ADB tunnel")
+            hasVpn -> DoctorCheck("network", DoctorSeverity.Warn, "Network & VPN", "VPN active" + if (hasWifi) " over Wi-Fi" else if (hasCellular) " over Cellular" else "", "Turn on LAN bypass in your VPN app if local Wi-Fi discovery is blocked")
+            hasWifi -> DoctorCheck("network", DoctorSeverity.Ok, "Network & VPN", if (hasValidatedInternet) "Wi-Fi connected with internet" else "Wi-Fi connected (local network)")
+            hasCellular -> DoctorCheck("network", DoctorSeverity.Ok, "Network & VPN", "Mobile data active · Encrypted cloud relay ready")
+            else -> DoctorCheck("network", if (usbLoopbackReachable) DoctorSeverity.Ok else DoctorSeverity.Fail, "Network & VPN", "No Wi-Fi or mobile data", "Connect to Wi-Fi, mobile data, or a USB cable")
         }
         out += if (usbLoopbackReachable) {
-            DoctorCheck("usb", DoctorSeverity.Ok, "USB ADB tunnel", "127.0.0.1:" + USB_ADB_PORT + " is reachable over USB", "Tap Connect via USB tunnel for zero-radio direct transfer")
+            DoctorCheck("usb", DoctorSeverity.Ok, "USB cable link", "Direct USB cable link is ready", "Tap USB cable connection below to sync directly")
         } else {
-            DoctorCheck("usb", DoctorSeverity.Ok, "USB ADB tunnel", "No active USB reverse tunnel detected", "Optional: run conduit-daemon usb setup (adb reverse tcp:41112 tcp:41112) on PC")
+            DoctorCheck("usb", DoctorSeverity.Ok, "USB cable link", "Not connected over USB", "Optional: plug in a USB cable and click Set up USB link in Conduit on your PC")
         }
         out += if (batteryOptimizationIgnored) {
-            DoctorCheck("battery", DoctorSeverity.Ok, "Battery optimization", "Ignored — screen-off delivery allowed")
+            DoctorCheck("battery", DoctorSeverity.Ok, "Battery optimization", "Unrestricted · Stays connected when screen is off")
         } else {
-            DoctorCheck("battery", DoctorSeverity.Warn, "Battery optimization", "Restricted by Android Doze", "Allow unrestricted background battery for reliable notifications")
+            DoctorCheck("battery", DoctorSeverity.Warn, "Battery optimization", "Restricted in background", "Allow unrestricted battery so notifications arrive reliably")
         }
         out += if (notificationAccessGranted) {
             DoctorCheck("notifications", DoctorSeverity.Ok, "Notification access", "Granted")
         } else {
-            DoctorCheck("notifications", DoctorSeverity.Warn, "Notification access", "Not granted", "Enable Conduit in Android Notification Access to mirror notifications")
+            DoctorCheck("notifications", DoctorSeverity.Warn, "Notification access", "Not granted", "Enable Conduit in Notification Access to forward phone alerts")
         }
         out +=
             when (clipboardMode) {
@@ -83,7 +83,7 @@ object ConnectionDoctor {
                         DoctorSeverity.Warn,
                         "Clipboard sync",
                         clipboardMode.label,
-                        "Run `conduit-daemon elevated grant` over ADB or enable Conduit in Accessibility",
+                        "Unlock Enhanced access in Settings or enable Conduit in Accessibility",
                     )
 
                 else ->

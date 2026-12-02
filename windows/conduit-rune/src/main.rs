@@ -3439,9 +3439,9 @@ fn settings(ui: &Ui, paint: Paint) -> El {
                     .child(
                         col()
                             .gap(4.0)
-                            .child(heading("LocalSend v2.1 LAN interop", paint))
+                            .child(heading("LocalSend nearby sharing", paint))
                             .child(muted(
-                                "Opt-in UDP/HTTP 53317 discovery and transfers with nearby LocalSend devices",
+                                "Discover and share files with nearby LocalSend devices on local Wi-Fi",
                                 paint,
                             )),
                     )
@@ -3463,7 +3463,7 @@ fn settings(ui: &Ui, paint: Paint) -> El {
                 ));
                 if ui.snap.localsend_peers.is_empty() {
                     ls_col = ls_col.child(muted(
-                        "Listening on local network port 53317 — no nearby LocalSend peers discovered yet",
+                        "Ready on local Wi-Fi — no nearby LocalSend devices found yet",
                         paint,
                     ));
                 } else {
@@ -3562,7 +3562,7 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
                     .gap(2.0)
                     .child(heading("Connection Doctor", paint))
                     .child(muted(
-                        "One-shot check for LAN port, Firewall, network profile, VPN/TUN, and USB",
+                        "Check Wi-Fi, Windows Firewall, VPN, and USB cable status",
                         paint,
                     )),
             )
@@ -3640,11 +3640,11 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
                             ui.refresh_usb_adb()
                         }))
                         .child(if usb.reverse_active {
-                            button("usb-clear", "Remove tunnel", paint, false, |ui| {
+                            button("usb-clear", "Disconnect USB", paint, false, |ui| {
                                 ui.clear_usb_tunnel()
                             })
                         } else {
-                            button("usb-setup", "Setup USB tunnel", paint, true, |ui| {
+                            button("usb-setup", "Set up USB link", paint, true, |ui| {
                                 ui.setup_usb_tunnel()
                             })
                         }),
@@ -3668,10 +3668,7 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
     } else if !upd.latest_version.is_empty() {
         format!("Up to date on v{}", upd.current_version)
     } else {
-        format!(
-            "Current version: v{} — on-demand GitHub Releases check",
-            upd.current_version
-        )
+        format!("Current version: v{}", upd.current_version)
     };
     let mut upd_col = col().w_full().gap(6.0).child(
         row()
@@ -3845,10 +3842,7 @@ fn about(ui: &Ui, paint: Paint) -> El {
                                     .color(paint.t.text),
                             )
                             .child(muted(
-                                format!(
-                                    "Version {}  ·  Rune native desktop",
-                                    env!("CARGO_PKG_VERSION")
-                                ),
+                                format!("Version {}", env!("CARGO_PKG_VERSION")),
                                 paint,
                             )),
                     ),

@@ -242,10 +242,11 @@ const val EXTRA_PEER_ID = "peer_id"
 internal fun serviceStartMayRedial(
     action: String?,
     connected: Boolean,
-) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL
+) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_PUSH_CLIP_TEXT && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL
 
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
+const val ACTION_PUSH_CLIP_TEXT = "com.conduit.sync.PUSH_CLIP_TEXT"
 const val ACTION_SET_DEVICE_FEATURE = "com.conduit.sync.SET_DEVICE_FEATURE"
 const val ACTION_CONNECT_USB = "com.conduit.sync.CONNECT_USB"
 const val ACTION_BROADCAST_UPDATE_HINT = "com.conduit.sync.BROADCAST_UPDATE_HINT"
@@ -1517,6 +1518,20 @@ class SyncService : Service() {
                         FEATURE_CAPTURES -> PairedDesktops.setFeatures(filesDir, id, captures = enabled)
                     }
                     publishPeerConnections()
+                }
+                if (!Settings.linkWanted) {
+                    hideLinkNotification()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                return START_STICKY
+            }
+
+            ACTION_PUSH_CLIP_TEXT -> {
+                val raw = intent.getStringExtra("text")?.replace("\r\n", "\n").orEmpty()
+                if (raw.isNotEmpty() && raw.length <= MAX_TEXT) {
+                    lastText = raw
+                    clipboardLinks().forEach { (_, destination) -> destination.sendText(raw) }
                 }
                 if (!Settings.linkWanted) {
                     hideLinkNotification()
