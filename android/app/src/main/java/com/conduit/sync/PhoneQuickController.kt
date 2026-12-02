@@ -1,6 +1,7 @@
 package com.conduit.sync
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -369,6 +370,7 @@ internal object PhoneQuickController {
         return true
     }
 
+    @SuppressLint("MissingPermission")
     fun placeCall(
         context: Context,
         cleanNumber: String,
@@ -403,6 +405,7 @@ internal object PhoneQuickController {
         return true
     }
 
+    @SuppressLint("MissingPermission")
     fun sendSms(
         context: Context,
         cleanNumber: String,
@@ -443,7 +446,7 @@ internal object PhoneQuickController {
         return true
     }
 
-    @Suppress("MissingPermission")
+    @SuppressLint("MissingPermission")
     fun handleCallControl(
         context: Context,
         accept: Boolean,
@@ -459,7 +462,8 @@ internal object PhoneQuickController {
                     telecom.acceptRingingCall()
                     true
                 } else {
-                    if (Build.VERSION.SDK_INT >= 28) telecom.endCall() else false
+                    @Suppress("DEPRECATION")
+                    telecom.endCall()
                 }
             }.getOrDefault(false)
         if (ok) {

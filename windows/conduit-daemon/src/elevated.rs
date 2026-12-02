@@ -488,7 +488,10 @@ pub fn grant(dir: &Path, explicit_serial: Option<&str>) -> Result<ElevatedSnapsh
         "android.permission.SEND_SMS",
         "android.permission.CAMERA",
     ] {
-        let _ = run_adb(&adb, &["-s", s, "shell", "pm", "grant", ANDROID_PACKAGE, perm]);
+        let _ = run_adb(
+            &adb,
+            &["-s", s, "shell", "pm", "grant", ANDROID_PACKAGE, perm],
+        );
     }
     let _ = run_adb(
         &adb,

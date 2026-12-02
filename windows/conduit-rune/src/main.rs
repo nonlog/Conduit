@@ -5405,9 +5405,15 @@ fn overview_phone_hub(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .justify_between()
                     .center_y()
                     .child(heading("Now playing & quick controls", paint))
-                    .child(button("open-studio-btn", "Companion studio", paint, false, |ui| {
-                        ui.navigate(Page::Extensions);
-                    })),
+                    .child(button(
+                        "open-studio-btn",
+                        "Companion studio",
+                        paint,
+                        false,
+                        |ui| {
+                            ui.navigate(Page::Extensions);
+                        },
+                    )),
             )
             .child(now_playing_and_quick_controls(ui, paint, compact)),
     )
@@ -5626,15 +5632,21 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
                                     .on_edit(|ui: &mut Ui| &mut ui.app_filter),
                             ),
                     )
-                    .child(button("refresh-phone-apps", "Refresh apps", paint, false, |ui| {
-                        ui.invoke_plugin(
-                            "screen-mirror",
-                            "list_apps",
-                            String::new(),
-                            "Syncing installed phone apps",
-                            "Phone apps list updated",
-                        );
-                    })),
+                    .child(button(
+                        "refresh-phone-apps",
+                        "Refresh apps",
+                        paint,
+                        false,
+                        |ui| {
+                            ui.invoke_plugin(
+                                "screen-mirror",
+                                "list_apps",
+                                String::new(),
+                                "Syncing installed phone apps",
+                                "Phone apps list updated",
+                            );
+                        },
+                    )),
             )
             .child(apps_list),
     )
@@ -5667,15 +5679,21 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(button("studio-cam-front", "Front camera", paint, false, |ui| {
-            ui.invoke_plugin(
-                "virtual-webcam",
-                "camera_front",
-                String::new(),
-                "Starting front camera",
-                "Streaming front camera & mic at 60fps",
-            );
-        }))
+        .child(button(
+            "studio-cam-front",
+            "Front camera",
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "virtual-webcam",
+                    "camera_front",
+                    String::new(),
+                    "Starting front camera",
+                    "Streaming front camera & mic at 60fps",
+                );
+            },
+        ))
         .child(button(
             "studio-cam-torch",
             "Back camera + Torch",
@@ -5691,20 +5709,32 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(button("studio-cam-nomic", "Video only", paint, false, |ui| {
-            ui.invoke_plugin(
-                "virtual-webcam",
-                "camera_back_nomic",
-                String::new(),
-                "Starting silent camera",
-                "Streaming back camera without microphone",
-            );
-        }));
+        .child(button(
+            "studio-cam-nomic",
+            "Video only",
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "virtual-webcam",
+                    "camera_back_nomic",
+                    String::new(),
+                    "Starting silent camera",
+                    "Streaming back camera without microphone",
+                );
+            },
+        ));
 
     if cam_running {
-        cam_row = cam_row.child(button("studio-cam-stop", "Stop camera", paint, true, |ui| {
-            ui.run_plugin_action("stop", "virtual-webcam".into());
-        }));
+        cam_row = cam_row.child(button(
+            "studio-cam-stop",
+            "Stop camera",
+            paint,
+            true,
+            |ui| {
+                ui.run_plugin_action("stop", "virtual-webcam".into());
+            },
+        ));
     }
 
     let capture_row = row()
@@ -5793,31 +5823,49 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                         .on_edit(|ui: &mut Ui| &mut ui.phone_type_input),
                 ),
         )
-        .child(button("phone-type-send", "Type on phone", paint, true, |ui| {
-            let txt = ui.phone_type_input.text.clone();
-            if txt.trim().is_empty() {
-                ui.show_notice("Enter text to type onto your phone", NoticeKind::Error);
-            } else {
-                ui.phone_type_input.replace_text("");
-                ui.invoke_plugin(
-                    "remote-input",
-                    "type_text",
-                    txt,
-                    "Typing text on phone",
-                    "Sent text to your phone",
-                );
-            }
-        }));
+        .child(button(
+            "phone-type-send",
+            "Type on phone",
+            paint,
+            true,
+            |ui| {
+                let txt = ui.phone_type_input.text.clone();
+                if txt.trim().is_empty() {
+                    ui.show_notice("Enter text to type onto your phone", NoticeKind::Error);
+                } else {
+                    ui.phone_type_input.replace_text("");
+                    ui.invoke_plugin(
+                        "remote-input",
+                        "type_text",
+                        txt,
+                        "Typing text on phone",
+                        "Sent text to your phone",
+                    );
+                }
+            },
+        ));
 
     let mut nav_keys = row()
         .w_full()
         .gap(6.0)
         .center_y()
         .child(button("pk-back", "Back", paint, false, |ui| {
-            ui.invoke_plugin("remote-input", "phone_key", "back".into(), "Back", "Sent Back");
+            ui.invoke_plugin(
+                "remote-input",
+                "phone_key",
+                "back".into(),
+                "Back",
+                "Sent Back",
+            );
         }))
         .child(button("pk-home", "Home", paint, false, |ui| {
-            ui.invoke_plugin("remote-input", "phone_key", "home".into(), "Home", "Sent Home");
+            ui.invoke_plugin(
+                "remote-input",
+                "phone_key",
+                "home".into(),
+                "Home",
+                "Sent Home",
+            );
         }))
         .child(button("pk-recents", "Recents", paint, false, |ui| {
             ui.invoke_plugin(
@@ -6161,29 +6209,41 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                         .on_edit(|ui: &mut Ui| &mut ui.new_folder_input),
                 ),
         )
-        .child(button("rs-mkdir-btn", "New folder", paint, false, move |ui| {
-            let name = ui.new_folder_input.text.trim().replace(['/', '\\'], "");
-            if name.is_empty() {
-                ui.show_notice("Enter a folder name", NoticeKind::Error);
-            } else {
-                ui.new_folder_input.replace_text("");
-                let rel = if mkdir_cur.is_empty() {
-                    name
+        .child(button(
+            "rs-mkdir-btn",
+            "New folder",
+            paint,
+            false,
+            move |ui| {
+                let name = ui.new_folder_input.text.trim().replace(['/', '\\'], "");
+                if name.is_empty() {
+                    ui.show_notice("Enter a folder name", NoticeKind::Error);
                 } else {
-                    format!("{mkdir_cur}/{name}")
-                };
-                ui.invoke_plugin(
-                    "cloud-files",
-                    "mkdir",
-                    rel,
-                    "Creating folder on phone",
-                    "Folder created on phone",
-                );
-            }
-        }))
-        .child(button("rs-upload-btn", "Send file to phone", paint, false, |ui| {
-            ui.open_picker();
-        }));
+                    ui.new_folder_input.replace_text("");
+                    let rel = if mkdir_cur.is_empty() {
+                        name
+                    } else {
+                        format!("{mkdir_cur}/{name}")
+                    };
+                    ui.invoke_plugin(
+                        "cloud-files",
+                        "mkdir",
+                        rel,
+                        "Creating folder on phone",
+                        "Folder created on phone",
+                    );
+                }
+            },
+        ))
+        .child(button(
+            "rs-upload-btn",
+            "Send file to phone",
+            paint,
+            false,
+            |ui| {
+                ui.open_picker();
+            },
+        ));
 
     let mut list_col = col().w_full().gap(6.0);
     if !rs.loaded {
@@ -7094,7 +7154,7 @@ fn acquire_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
         if let Some(message) = launch_error() {
             let _ = write_launch_notice(&message);
         }
-        let is_bg_spawn = std::env::args_os().any(|a| a.to_string_lossy() == "--background");
+        let is_bg_spawn = has_cli_flag("--background");
         if !is_bg_spawn {
             let title: Vec<u16> = format!("{}\0", window_title()).encode_utf16().collect();
             let window = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
@@ -7122,8 +7182,12 @@ fn acquire_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
     Some(handle)
 }
 
+fn has_cli_flag(flag: &str) -> bool {
+    std::env::args_os().any(|a| a.as_os_str() == flag)
+}
+
 fn main() {
-    let is_background = std::env::args_os().any(|a| a.to_string_lossy() == "--background");
+    let is_background = has_cli_flag("--background");
     window_chrome::set_background_start(is_background);
     let is_headless = std::env::args_os().any(|a| {
         matches!(

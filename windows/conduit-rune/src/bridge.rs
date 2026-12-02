@@ -1476,7 +1476,8 @@ pub fn plugin_invoke(id: &str, subaction: &str, payload: &str) -> Result<(), Str
     if clean_id.is_empty() || clean_sub.is_empty() {
         return Err("Add-on command is incomplete".into());
     }
-    let encoded = payload.replace('\r', "").replace('\t', " ").replace('\n', "\x1f");
+    let clean_cr = payload.replace('\r', "");
+    let encoded = clean_cr.replace('\t', " ").replace('\n', "\x1f");
     let frame = format!("\0plugin-action\0invoke\t{clean_id}\t{clean_sub}\t{encoded}");
     if let Some(res) = send_pipe_frame(&frame) {
         return res;
@@ -1520,22 +1521,15 @@ fn parse_phone_state(map: &BTreeMap<String, String>) -> PhoneLiveState {
             ..Default::default()
         };
     }
-    let ringer = {
-        let r = get(map, "ringer_mode");
-        if r.is_empty() {
-            "normal".into()
-        } else {
-            r
-        }
-    };
-    let call_state = {
-        let c = get(map, "call_state");
-        if c.is_empty() {
-            "idle".into()
-        } else {
-            c
-        }
-    };
+    let mut ringer = get(map, "ringer_mode");
+    if ringer.is_empty() {
+        ringer = "normal".into();
+    }
+    let mut call_state = get(map, "call_state");
+    if call_state.is_empty() {
+        call_state = "idle".into();
+    }
+    let raw_vol = get(map, "volume_pct").parse::<u32>().unwrap_or(50);
     PhoneLiveState {
         known: true,
         media_title: get(map, "media_title"),
@@ -1545,7 +1539,7 @@ fn parse_phone_state(map: &BTreeMap<String, String>) -> PhoneLiveState {
         torch_available: get(map, "torch_available") == "true",
         torch_on: get(map, "torch_on") == "true",
         ringer_mode: ringer,
-        volume_pct: get(map, "volume_pct").parse::<u32>().unwrap_or(50).min(100),
+        volume_pct: raw_vol.min(100),
         call_state,
         call_label: get(map, "call_label"),
         sms_direct: get(map, "sms_direct") == "true",
@@ -2222,7 +2216,7 @@ mod tests {
         assert_eq!(default_plugin_slots().len(), 5);
         assert!(default_capabilities().len() >= 10);
 
-        let apps = parse_phone_apps("WeChat\tcom.tencent.mm\nSettings\tcom.android.settings\nbad");
+        let apps = parse_phone_apps("WeChat\tcom.tencent.mm\nMail\tcom.android.email\nbad");
         assert_eq!(apps.len(), 2);
         assert_eq!(apps[0].name, "WeChat");
         assert_eq!(apps[0].package, "com.tencent.mm");
