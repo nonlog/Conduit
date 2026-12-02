@@ -26,6 +26,7 @@ mod notification_history;
 mod offline_queue;
 mod pairing;
 mod plugins;
+mod remote_input;
 mod ring;
 mod shared_links;
 mod shutdown;

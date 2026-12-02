@@ -880,6 +880,9 @@ class SyncService : Service() {
                                     queueIo.execute {
                                         if (!destroyed) {
                                             link.sendCapabilityManifest(PluginBoundary.buildManifest(this@SyncService))
+                                            PhoneQuickController.pushStateToLink(this@SyncService, link)
+                                            PhoneQuickController.pushAppsToLink(this@SyncService, link)
+                                            PluginBoundary.pushStorageListingToLink("", link)
                                         }
                                     }
                                 }

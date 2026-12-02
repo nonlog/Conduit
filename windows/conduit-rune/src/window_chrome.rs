@@ -8,6 +8,12 @@ pub const BUTTON_WIDTH: f32 = 46.0;
 pub const HOTKEY_PALETTE_ID: i32 = 1;
 pub const HOTKEY_SHELF_ID: i32 = 2;
 
+/// Posted by `conduit-daemon` tray or a second launcher instance to reveal the warm resident UI
+/// instantaneously without cold-starting DirectX/Vulkan/fonts.
+pub const WM_CONDUIT_SHOW: u32 = 0x8000 + 41;
+/// Posted by `conduit-daemon` tray `Exit Conduit` to terminate the resident UI cleanly.
+pub const WM_CONDUIT_EXIT: u32 = 0x8000 + 42;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     CommandPalette,
@@ -20,6 +26,10 @@ pub fn hotkey_action_for(id: usize) -> Option<HotkeyAction> {
         2 => Some(HotkeyAction::Shelf),
         _ => None,
     }
+}
+
+pub fn should_hide_on_close(tray_resident: bool, force_exit: bool) -> bool {
+    tray_resident && !force_exit
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +83,7 @@ fn hit_test(x: i32, y: i32, width: i32, height: i32, dpi: u32, maximized: bool) 
 mod native {
     use super::*;
     use rune::raw_window_handle::RawWindowHandle;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::DwmDefWindowProc;
     use windows_sys::Win32::Graphics::Gdi::{
@@ -84,7 +94,11 @@ mod native {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static START_HIDDEN: AtomicBool = AtomicBool::new(false);
+    static TRAY_RESIDENT: AtomicBool = AtomicBool::new(true);
+    static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
     static HOTKEY_CB: std::sync::OnceLock<fn(HotkeyAction)> = std::sync::OnceLock::new();
+    static SHOW_CB: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
     const SUBCLASS: usize = 0x4344_4348;
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
@@ -98,8 +112,32 @@ mod native {
         fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
     }
 
+    pub fn set_background_start(hidden: bool) {
+        START_HIDDEN.store(hidden, Ordering::Release);
+    }
+
+    pub fn set_tray_resident(enabled: bool) {
+        TRAY_RESIDENT.store(enabled, Ordering::Release);
+    }
+
     fn window() -> HWND {
         WINDOW.load(Ordering::Acquire) as HWND
+    }
+
+    unsafe fn reveal_window(hwnd: HWND) {
+        unsafe {
+            START_HIDDEN.store(false, Ordering::Release);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if let Some(cb) = SHOW_CB.get() {
+                cb();
+            }
+        }
     }
 
     // The title bar is painted by Rune in the client area. Letting
@@ -143,6 +181,33 @@ mod native {
                 return result;
             }
             match msg {
+                WM_WINDOWPOSCHANGING => {
+                    if START_HIDDEN.load(Ordering::Acquire) && lp != 0 {
+                        let pos = &mut *(lp as *mut WINDOWPOS);
+                        pos.flags &= !SWP_SHOWWINDOW;
+                        pos.flags |= SWP_HIDEWINDOW | SWP_NOACTIVATE;
+                    }
+                }
+                WM_CLOSE => {
+                    if should_hide_on_close(
+                        TRAY_RESIDENT.load(Ordering::Acquire),
+                        FORCE_EXIT.load(Ordering::Acquire),
+                    ) {
+                        START_HIDDEN.store(true, Ordering::Release);
+                        ShowWindow(hwnd, SW_HIDE);
+                        return 0;
+                    }
+                }
+                WM_CONDUIT_SHOW => {
+                    reveal_window(hwnd);
+                    return 0;
+                }
+                WM_CONDUIT_EXIT => {
+                    START_HIDDEN.store(false, Ordering::Release);
+                    FORCE_EXIT.store(true, Ordering::Release);
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
                 WM_NCCALCSIZE => {
                     // lp begins with RECT for both NCCALCSIZE forms. A maximized
                     // client must stop at the work area, not cover the taskbar.
@@ -204,10 +269,7 @@ mod native {
                 }
                 WM_HOTKEY => {
                     if let Some(action) = hotkey_action_for(wp) {
-                        if IsIconic(hwnd) != 0 {
-                            ShowWindow(hwnd, SW_RESTORE);
-                        }
-                        let _ = SetForegroundWindow(hwnd);
+                        reveal_window(hwnd);
                         if let Some(cb) = HOTKEY_CB.get() {
                             cb(action);
                         }
@@ -237,8 +299,13 @@ mod native {
         }
     }
 
-    pub fn install(handle: &rune::WindowHandle, on_hotkey: fn(HotkeyAction)) -> Result<(), String> {
+    pub fn install(
+        handle: &rune::WindowHandle,
+        on_hotkey: fn(HotkeyAction),
+        on_show: fn(),
+    ) -> Result<(), String> {
         let _ = HOTKEY_CB.set(on_hotkey);
+        let _ = SHOW_CB.set(on_show);
         handle
             .with_raw_handle(|raw| {
                 let RawWindowHandle::Win32(raw) = raw.as_raw() else {
@@ -246,6 +313,11 @@ mod native {
                 };
                 let hwnd = raw.hwnd.get() as HWND;
                 if window() == hwnd {
+                    if START_HIDDEN.load(Ordering::Acquire) {
+                        unsafe {
+                            ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
                     return Ok(());
                 }
                 unsafe {
@@ -260,20 +332,18 @@ mod native {
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CAPTION as isize));
                     WINDOW.store(hwnd as isize, Ordering::Release);
-                    // Register on-demand global hotkeys (Ctrl+Alt+Space Palette, Ctrl+Alt+S Shelf).
-                    // Best-effort: if another app holds the combo, in-window shortcuts still work.
                     let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
                     let _ = RegisterHotKey(hwnd, HOTKEY_PALETTE_ID, mods, VK_SPACE);
                     let _ = RegisterHotKey(hwnd, HOTKEY_SHELF_ID, mods, VK_S);
-                    SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
+                    let mut flags =
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+                    if START_HIDDEN.load(Ordering::Acquire) {
+                        flags |= SWP_HIDEWINDOW;
+                    }
+                    SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags);
+                    if START_HIDDEN.load(Ordering::Acquire) {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
                 }
                 Ok(())
             })
@@ -288,6 +358,7 @@ mod native {
             }
         }
     }
+
     pub fn toggle_maximize() {
         let hwnd = window();
         if !hwnd.is_null() {
@@ -303,6 +374,7 @@ mod native {
             }
         }
     }
+
     pub fn close() {
         let hwnd = window();
         if !hwnd.is_null() {
@@ -318,8 +390,6 @@ mod native {
 
         #[test]
         fn custom_caption_never_falls_back_to_classic_inactive_paint() {
-            // Both activation and deactivation use WM_NCACTIVATE; neither
-            // may delegate a caption repaint to User32.
             assert_eq!(custom_frame_paint_result(WM_NCACTIVATE, false), Some(1));
             assert_eq!(custom_frame_paint_result(WM_NCPAINT, false), Some(0));
             assert_eq!(custom_frame_paint_result(WM_NCACTIVATE, true), None);
@@ -330,7 +400,13 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{close, install, minimize, toggle_maximize};
+pub use native::{
+    close, install, minimize, set_background_start, set_tray_resident, toggle_maximize,
+};
+#[cfg(not(windows))]
+pub fn set_background_start(_: bool) {}
+#[cfg(not(windows))]
+pub fn set_tray_resident(_: bool) {}
 #[cfg(not(windows))]
 pub fn minimize() {}
 #[cfg(not(windows))]
@@ -366,5 +442,12 @@ mod tests {
         assert_eq!(hotkey_action_for(1), Some(HotkeyAction::CommandPalette));
         assert_eq!(hotkey_action_for(2), Some(HotkeyAction::Shelf));
         assert_eq!(hotkey_action_for(99), None);
+    }
+
+    #[test]
+    fn tray_residency_hides_on_close_until_explicit_exit() {
+        assert!(should_hide_on_close(true, false));
+        assert!(!should_hide_on_close(true, true));
+        assert!(!should_hide_on_close(false, false));
     }
 }

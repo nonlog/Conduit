@@ -23,6 +23,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const PLUGINS_FILE: &str = "plugins.tsv";
 pub const CAPABILITIES_FILE: &str = "capabilities.tsv";
 pub const REMOTE_FILES_FILE: &str = "remote-files.tsv";
+pub const PHONE_APPS_FILE: &str = "phone-apps.tsv";
+pub const PHONE_STATE_FILE: &str = "phone-state.txt";
 pub const MAX_PLUGINS: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
@@ -428,14 +430,24 @@ impl PluginManager {
     }
 
     pub fn start_plugin(&self, dir: &Path, id: &str) -> Result<()> {
-        self.start_plugin_mode(dir, id, "start")
+        self.start_plugin_mode_payload(dir, id, "start", "")
     }
 
     pub fn start_plugin_mode(&self, dir: &Path, id: &str, mode: &str) -> Result<()> {
+        self.start_plugin_mode_payload(dir, id, mode, "")
+    }
+
+    pub fn start_plugin_mode_payload(
+        &self,
+        dir: &Path,
+        id: &str,
+        mode: &str,
+        payload: &str,
+    ) -> Result<()> {
         let slot = validate_plugin_id(id)?;
         let _ = self.set_plugin_enabled(dir, slot.id, true);
         let exe = binary_path_for(dir, slot.id);
-        if exe.is_file() {
+        if exe.is_file() && mode == "start" {
             let _version = verify_sidecar_binary(&exe)?;
             {
                 let mut inner = self.lock();
@@ -472,28 +484,92 @@ impl PluginManager {
         let serial = resolve_adb_serial(dir)?;
         let mut cmd = Command::new(&scrcpy);
         cmd.arg("-s").arg(&serial);
+        let mut child_key = slot.id.to_owned();
         match slot.id {
-            "screen-mirror" => {
-                cmd.args(["--window-title", "Conduit · Screen Mirror"]);
-            }
+            "screen-mirror" => match mode {
+                "mirror_screen_off" => {
+                    cmd.args([
+                        "--max-fps=60",
+                        "--turn-screen-off",
+                        "--stay-awake",
+                        "--audio-dup",
+                        "--window-title",
+                        "Conduit · Phone Screen (Privacy)",
+                    ]);
+                }
+                "audio_only" => {
+                    cmd.args([
+                        "--no-video",
+                        "--audio-dup",
+                        "--window-title",
+                        "Conduit · Phone Audio",
+                    ]);
+                }
+                "launch_app" => {
+                    let mut lines = payload.lines();
+                    let raw_pkg = lines.next().unwrap_or_default().trim();
+                    if raw_pkg.is_empty()
+                        || raw_pkg.len() > 160
+                        || !raw_pkg
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    {
+                        bail!("Invalid Android package name for app window");
+                    }
+                    let app_label = lines
+                        .next()
+                        .map(one_line)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| raw_pkg.to_owned());
+                    let title = format!("Conduit · {app_label}");
+                    child_key = format!("app:{raw_pkg}");
+                    cmd.args([
+                        "--new-display=1080x2340/420",
+                        &format!("--start-app={raw_pkg}"),
+                        "--max-fps=60",
+                        "--audio-dup",
+                        "--window-title",
+                        &title,
+                    ]);
+                }
+                _ => {
+                    cmd.args([
+                        "--max-fps=60",
+                        "--audio-dup",
+                        "--window-title",
+                        "Conduit · Screen Mirror",
+                    ]);
+                }
+            },
             "virtual-webcam" => {
                 let facing = if mode == "camera_front" {
                     "front"
                 } else {
                     "back"
                 };
+                let with_torch = mode == "camera_back_torch";
+                let with_mic = mode != "camera_back_nomic";
                 let title = if facing == "front" {
-                    "Conduit · Phone Camera (Front)"
+                    "Conduit · Front Camera (60fps)"
+                } else if with_torch {
+                    "Conduit · Back Camera (Torch)"
                 } else {
-                    "Conduit · Phone Camera (Back)"
+                    "Conduit · Back Camera (60fps)"
                 };
                 cmd.args([
                     "--video-source=camera",
                     &format!("--camera-facing={facing}"),
-                    "--audio-source=mic",
-                    "--window-title",
-                    title,
+                    "--camera-fps=60",
                 ]);
+                if with_torch {
+                    cmd.arg("--camera-torch");
+                }
+                if with_mic {
+                    cmd.arg("--audio-source=mic");
+                } else {
+                    cmd.arg("--no-audio");
+                }
+                cmd.args(["--window-title", title]);
             }
             "remote-input" => {
                 cmd.args([
@@ -513,14 +589,14 @@ impl PluginManager {
         {
             let mut inner = self.lock();
             Self::reap_finished(&mut inner);
-            if let Some(mut prev) = inner.children.remove(slot.id) {
+            if let Some(mut prev) = inner.children.remove(&child_key) {
                 let _ = prev.kill();
                 let _ = prev.wait();
             }
             let child = cmd
                 .spawn()
                 .with_context(|| format!("launching {}", scrcpy.display()))?;
-            inner.children.insert(slot.id.to_owned(), child);
+            inner.children.insert(child_key, child);
         }
         self.publish_files(dir)
     }
@@ -532,6 +608,20 @@ impl PluginManager {
             if let Some(mut child) = inner.children.remove(slot.id) {
                 let _ = child.kill();
                 let _ = child.wait();
+            }
+            if slot.id == "screen-mirror" {
+                let app_keys: Vec<String> = inner
+                    .children
+                    .keys()
+                    .filter(|k| k.starts_with("app:"))
+                    .cloned()
+                    .collect();
+                for k in app_keys {
+                    if let Some(mut child) = inner.children.remove(&k) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
             }
             Self::reap_finished(&mut inner);
         }
@@ -572,7 +662,9 @@ impl PluginManager {
                     alpn: slot.alpn.to_owned(),
                     installed,
                     enabled: inner.enabled.contains(slot.id),
-                    running: inner.children.contains_key(slot.id),
+                    running: inner.children.contains_key(slot.id)
+                        || (slot.id == "screen-mirror"
+                            && inner.children.keys().any(|k| k.starts_with("app:"))),
                     peer_ready: inner.peer.ready_plugins.contains(slot.id),
                     pipe_name: pipe_name_for(slot.id),
                     summary: slot.summary.to_owned(),
@@ -657,17 +749,59 @@ impl PluginManager {
     pub fn handle_remote_control(&self, dir: &Path, ctrl: &pb::PluginControl) -> Result<()> {
         let slot = validate_plugin_id(&ctrl.plugin_id)?;
         let act = ctrl.action.trim();
+        let body = String::from_utf8_lossy(&ctrl.payload);
         match act {
             "list_reply" if slot.id == "cloud-files" => {
                 std::fs::create_dir_all(dir)?;
-                let body = String::from_utf8_lossy(&ctrl.payload);
-                let capped: String = body.chars().take(32 * 1024).collect();
+                let capped: String = body.chars().take(48 * 1024).collect();
                 let tmp = dir.join("remote-files.tsv.tmp");
                 std::fs::write(&tmp, capped)?;
                 std::fs::rename(&tmp, dir.join(REMOTE_FILES_FILE))?;
             }
-            "start" | "camera_front" | "camera_back" => {
-                self.start_plugin_mode(dir, slot.id, act)?;
+            "open_explorer" if slot.id == "cloud-files" => {
+                let configured = crate::config::Config::load(dir)
+                    .ok()
+                    .and_then(|cfg| cfg.receive_dir)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir());
+                let folder = configured.unwrap_or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .map(|home| PathBuf::from(home).join("Downloads"))
+                        .unwrap_or_else(|| PathBuf::from("."))
+                });
+                let _ = Command::new("explorer.exe")
+                    .arg(folder)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+            "apps_reply" if slot.id == "screen-mirror" => {
+                std::fs::create_dir_all(dir)?;
+                let capped: String = body.chars().take(48 * 1024).collect();
+                let tmp = dir.join("phone-apps.tsv.tmp");
+                std::fs::write(&tmp, capped)?;
+                std::fs::rename(&tmp, dir.join(PHONE_APPS_FILE))?;
+            }
+            "state_reply" if matches!(slot.id, "remote-input" | "telephony-sms") => {
+                std::fs::create_dir_all(dir)?;
+                let capped: String = body.chars().take(16 * 1024).collect();
+                let tmp = dir.join("phone-state.txt.tmp");
+                std::fs::write(&tmp, capped)?;
+                std::fs::rename(&tmp, dir.join(PHONE_STATE_FILE))?;
+            }
+            "pc_mouse_move" | "pc_mouse_click" | "pc_mouse_down" | "pc_mouse_up"
+            | "pc_mouse_scroll" | "pc_type_text" | "pc_key" | "pc_lock"
+                if slot.id == "remote-input" =>
+            {
+                crate::remote_input::execute(act, &body)?;
+            }
+            "start" | "mirror_screen_off" | "audio_only" | "camera_front" | "camera_back"
+            | "camera_back_torch" | "camera_back_nomic" => {
+                self.start_plugin_mode_payload(dir, slot.id, act, &body)?;
+            }
+            "launch_app" if slot.id == "screen-mirror" => {
+                self.start_plugin_mode_payload(dir, slot.id, "launch_app", &body)?;
             }
             "enable" => {
                 self.set_plugin_enabled(dir, slot.id, true)?;

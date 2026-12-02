@@ -34,6 +34,12 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Optional telephony & SMS companion permissions; never required on Wi-Fi/tablet devices. -->
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
 
     <!-- Signature-only host permission enforcing same-signer isolation for optional add-on APKs. -->
     <permission
@@ -45,6 +51,10 @@
         <package android:name="moe.shizuku.privileged.api" />
         <intent>
             <action android:name="com.conduit.sync.action.BIND_ADDON" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
 

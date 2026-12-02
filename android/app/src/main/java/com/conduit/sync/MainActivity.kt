@@ -887,6 +887,12 @@ private fun HomeTab(
         rememberLauncherForActivityResult(GetContent()) { uri ->
             if (uri != null) onSendFiles(listOf(uri))
         }
+    var showTrackpadSheet by rememberSaveable { mutableStateOf(false) }
+    RemoteControlModalSheet(
+        visible = showTrackpadSheet,
+        peerName = peerName,
+        onDismiss = { showTrackpadSheet = false },
+    )
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -918,6 +924,15 @@ private fun HomeTab(
                     Toast.makeText(ctx, "Ringing ${peerName ?: "your computer"}...", Toast.LENGTH_SHORT).show()
                 },
             )
+        }
+        if (pairedDeviceId != null || devices.isNotEmpty()) {
+            item {
+                HomeRemoteControlCard(
+                    connected = state == LinkState.Connected,
+                    peerName = peerName,
+                    onOpenTrackpad = { showTrackpadSheet = true },
+                )
+            }
         }
         if (devices.size > 1) {
             item {
@@ -1464,6 +1479,17 @@ internal fun ElevatedModeAndExtensionsCard() {
     val c = MaterialTheme.colorScheme
     var refreshTick by androidx.compose.runtime.remember { mutableStateOf(0) }
     var showGuide by rememberSaveable { mutableStateOf(false) }
+    var showAddonTrackpad by rememberSaveable { mutableStateOf(false) }
+    val telephonyPermLauncher =
+        rememberLauncherForActivityResult(RequestMultiplePermissions()) {
+            refreshTick++
+            PhoneQuickController.pushStateToConnectedPeers(ctx)
+        }
+    RemoteControlModalSheet(
+        visible = showAddonTrackpad,
+        peerName = LinkStatus.peerName,
+        onDismiss = { showAddonTrackpad = false },
+    )
     val elev =
         androidx.compose.runtime.remember(refreshTick, Settings.enabledAddons) {
             ElevatedMode.inspect(ctx)
@@ -1786,50 +1812,89 @@ internal fun ElevatedModeAndExtensionsCard() {
                                 }
 
                                 "telephony-sms" -> {
-                                    Surface(
-                                        onClick = {
-                                            runCatching {
-                                                ctx.startActivity(
-                                                    Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    val smsGranted =
+                                        ctx.checkSelfPermission(Manifest.permission.SEND_SMS) ==
+                                            PackageManager.PERMISSION_GRANTED
+                                    val callGranted =
+                                        ctx.checkSelfPermission(Manifest.permission.CALL_PHONE) ==
+                                            PackageManager.PERMISSION_GRANTED
+                                    if (!smsGranted || !callGranted) {
+                                        Surface(
+                                            onClick = {
+                                                telephonyPermLauncher.launch(
+                                                    arrayOf(
+                                                        Manifest.permission.CALL_PHONE,
+                                                        Manifest.permission.READ_PHONE_STATE,
+                                                        Manifest.permission.ANSWER_PHONE_CALLS,
+                                                        Manifest.permission.SEND_SMS,
+                                                    ),
                                                 )
-                                            }
-                                        },
-                                        shape = CircleShape,
-                                        color = c.secondaryContainer,
-                                    ) {
-                                        Text(
-                                            "Phone dialer ready · Dial or text from Conduit on PC",
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = c.onSecondaryContainer,
-                                        )
+                                            },
+                                            shape = CircleShape,
+                                            color = c.primaryContainer,
+                                        ) {
+                                            Text(
+                                                "Grant direct call & SMS access",
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = c.onPrimaryContainer,
+                                            )
+                                        }
+                                    } else {
+                                        Surface(
+                                            onClick = {
+                                                PhoneQuickController.pushStateToConnectedPeers(ctx)
+                                                Toast.makeText(ctx, "Direct calls & SMS ready on PC", Toast.LENGTH_SHORT).show()
+                                            },
+                                            shape = CircleShape,
+                                            color = c.secondaryContainer,
+                                        ) {
+                                            Text(
+                                                "Direct background SMS & calls active",
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = c.onSecondaryContainer,
+                                            )
+                                        }
                                     }
                                 }
 
                                 "remote-input" -> {
                                     Surface(
-                                        onClick = { sendPluginCmd("start", "", "Opening keyboard & trackpad on PC...") },
+                                        onClick = { showAddonTrackpad = true },
                                         shape = CircleShape,
                                         color = c.primaryContainer,
                                     ) {
                                         Text(
-                                            "Open trackpad on PC",
+                                            "Open PC trackpad & keyboard",
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = c.onPrimaryContainer,
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = { sendPluginCmd("start", "", "Opening phone trackpad on PC...") },
+                                        shape = CircleShape,
+                                        color = c.secondaryContainer,
+                                    ) {
+                                        Text(
+                                            "Control phone from PC",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = c.onSecondaryContainer,
                                         )
                                     }
                                     if (slot.desktopRunning || slot.running) {
                                         Surface(
                                             onClick = { sendPluginCmd("stop", "", "Closing trackpad on PC...") },
                                             shape = CircleShape,
-                                            color = c.secondaryContainer,
+                                            color = c.surfaceContainerHighest,
                                         ) {
                                             Text(
                                                 "Stop",
                                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                                 style = MaterialTheme.typography.labelMedium,
-                                                color = c.onSecondaryContainer,
+                                                color = c.onSurface,
                                             )
                                         }
                                     }

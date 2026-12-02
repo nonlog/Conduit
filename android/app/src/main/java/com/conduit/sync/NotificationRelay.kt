@@ -3,13 +3,20 @@ package com.conduit.sync
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.RemoteInput
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -220,7 +227,49 @@ class NotificationRelay : NotificationListenerService() {
             val listener = live ?: return
             listener.dismissNow(key)
         }
+
+        /** Sends a free-form inline reply directly from Conduit on PC to a mirrored conversation. */
+        fun replyDirect(
+            keyOrPkg: String,
+            replyText: String,
+        ): Boolean {
+            val listener = live ?: return false
+            return listener.replyDirectNow(keyOrPkg, replyText)
+        }
+
+        /** Controls the active Android MediaSession directly without blind media key broadcasts. */
+        fun dispatchMediaTransport(cmd: String): Boolean {
+            val listener = live ?: return false
+            return listener.dispatchMediaNow(cmd)
+        }
+
+        /** Triggers Answer or Decline/Hang-up on an active incoming/ongoing call notification. */
+        fun handleCallNotificationAction(accept: Boolean): Boolean {
+            val listener = live ?: return false
+            return listener.handleCallActionNow(accept)
+        }
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var mediaSessionManager: MediaSessionManager? = null
+    private var trackedController: MediaController? = null
+    private var activeCallKey: String? = null
+
+    private val mediaCallback =
+        object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                syncActiveMediaSession()
+            }
+
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                syncActiveMediaSession()
+            }
+        }
+
+    private val sessionsListener =
+        MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+            bindMediaController(controllers?.firstOrNull())
+        }
 
     /**
      * Last event payload per Android notification key. Chat apps routinely reuse one key while
@@ -252,21 +301,180 @@ class NotificationRelay : NotificationListenerService() {
         // someone else already did. Idempotent.
         Settings.load(this)
         live = this
+        PhoneQuickController.ensureInitialized(this)
+        setupMediaObserver()
         // Logged because "notifications do not work" is almost always this never firing.
         Log.i(TAG, "listener connected")
     }
 
     override fun onListenerDisconnected() {
         Log.w(TAG, "listener disconnected")
+        teardownMediaObserver()
         if (live === this) live = null
         posted.clear()
         synchronized(iconSent) { iconSent.clear() }
     }
 
+    private fun setupMediaObserver() {
+        runCatching {
+            val msm = getSystemService(MediaSessionManager::class.java) ?: return
+            mediaSessionManager = msm
+            val comp = ComponentName(this, NotificationRelay::class.java)
+            msm.addOnActiveSessionsChangedListener(sessionsListener, comp, mainHandler)
+            bindMediaController(msm.getActiveSessions(comp).firstOrNull())
+        }.onFailure { Log.w(TAG, "media session observer unavailable", it) }
+    }
+
+    private fun teardownMediaObserver() {
+        runCatching { trackedController?.unregisterCallback(mediaCallback) }
+        trackedController = null
+        runCatching { mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsListener) }
+        mediaSessionManager = null
+    }
+
+    private fun bindMediaController(next: MediaController?) {
+        if (trackedController?.sessionToken == next?.sessionToken && next != null) {
+            syncActiveMediaSession()
+            return
+        }
+        runCatching { trackedController?.unregisterCallback(mediaCallback) }
+        trackedController = next
+        if (next != null) {
+            runCatching { next.registerCallback(mediaCallback, mainHandler) }
+        }
+        syncActiveMediaSession()
+    }
+
+    private fun syncActiveMediaSession() {
+        val ctrl = trackedController
+        if (ctrl == null) {
+            PhoneQuickController.updateMediaState(this, "", "", "", false)
+            return
+        }
+        val meta = ctrl.metadata
+        val title =
+            meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                ?: ""
+        val artist =
+            meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_AUTHOR)
+                ?: ""
+        val app = appLabel(ctrl.packageName)
+        val state = ctrl.playbackState?.state ?: PlaybackState.STATE_NONE
+        val playing =
+            state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
+        PhoneQuickController.updateMediaState(this, title, artist, app, playing)
+    }
+
+    private fun dispatchMediaNow(cmd: String): Boolean {
+        val comp = ComponentName(this, NotificationRelay::class.java)
+        val ctrl =
+            trackedController
+                ?: runCatching { mediaSessionManager?.getActiveSessions(comp)?.firstOrNull() }.getOrNull()
+                ?: return false
+        val tc = ctrl.transportControls
+        return when (cmd.trim().lowercase()) {
+            "play_pause" -> {
+                val playing = ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
+                if (playing) tc.pause() else tc.play()
+                true
+            }
+            "play" -> {
+                tc.play()
+                true
+            }
+            "pause" -> {
+                tc.pause()
+                true
+            }
+            "next" -> {
+                tc.skipToNext()
+                true
+            }
+            "prev" -> {
+                tc.skipToPrevious()
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun replyDirectNow(
+        keyOrPkg: String,
+        replyText: String,
+    ): Boolean {
+        val needle = keyOrPkg.trim()
+        val text = replyText.trim().take(NOTIF_MAX_REPLY)
+        if (needle.isEmpty() || text.isEmpty()) return false
+        val active = runCatching { activeNotifications?.toList().orEmpty() }.getOrDefault(emptyList())
+        val sbn =
+            active.firstOrNull { it.key == needle }
+                ?: active
+                    .filter { it.packageName == needle }
+                    .maxByOrNull { it.postTime }
+                ?: return false
+        val actionPair =
+            sbn.notification.actions
+                .orEmpty()
+                .firstNotNullOfOrNull { act ->
+                    val ri = act.remoteInputs?.firstOrNull { it.allowFreeFormInput }
+                    if (act.actionIntent != null && ri != null) act to ri else null
+                } ?: return false
+        return runCatching {
+            val (act, remote) = actionPair
+            val fillIn = Intent()
+            val results = Bundle().apply { putCharSequence(remote.resultKey, text) }
+            RemoteInput.addResultsToIntent(arrayOf(remote), fillIn, results)
+            act.actionIntent.send(this, 0, fillIn)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun handleCallActionNow(accept: Boolean): Boolean {
+        val active = runCatching { activeNotifications?.toList().orEmpty() }.getOrDefault(emptyList())
+        val callSbn =
+            active.firstOrNull { it.notification.category == Notification.CATEGORY_CALL }
+                ?: return false
+        val keywords =
+            if (accept) {
+                listOf("answer", "accept", "接听", "通话")
+            } else {
+                listOf("decline", "reject", "hang", "end", "dismiss", "挂断", "拒绝", "结束")
+            }
+        val matched =
+            callSbn.notification.actions
+                .orEmpty()
+                .firstOrNull { act ->
+                    val t = act.title?.toString()?.lowercase().orEmpty()
+                    act.actionIntent != null && keywords.any { kw -> t.contains(kw) }
+                } ?: return false
+        return runCatching {
+            matched.actionIntent.send()
+            true
+        }.getOrDefault(false)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        val notification = sbn.notification
+        if (isMedia(notification)) {
+            syncActiveMediaSession()
+        }
+        if (notification.category == Notification.CATEGORY_CALL) {
+            activeCallKey = sbn.key
+            val caller =
+                notification.extras.text(Notification.EXTRA_TITLE)
+                    .ifEmpty { appLabel(sbn.packageName) }
+            val ongoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+            PhoneQuickController.updateCallState(
+                this,
+                if (ongoing && notification.actions.orEmpty().size <= 1) "active" else "ringing",
+                caller,
+            )
+        }
         val targets = SyncService.notificationLinks()
         if (targets.isEmpty()) return
-        val notification = sbn.notification
         val isLiveUpdate = isLiveUpdateNotification(notification)
         val ranking = ranking(sbn)
         if (!worthMirroring(sbn, ranking, isLiveUpdate)) return
@@ -399,6 +607,13 @@ class NotificationRelay : NotificationListenerService() {
         // Removed unconditionally: a key we never posted is absent anyway, and letting
         // the desktop hide a toast it does not have is harmless.
         posted.remove(sbn.key)
+        if (sbn.key == activeCallKey || sbn.notification.category == Notification.CATEGORY_CALL) {
+            activeCallKey = null
+            PhoneQuickController.updateCallState(this, "idle", "")
+        }
+        if (isMedia(sbn.notification)) {
+            syncActiveMediaSession()
+        }
         val targets = SyncService.connectedLinks()
         if (targets.isEmpty()) return
         val remove = NotifRemove.newBuilder()

@@ -507,6 +507,20 @@ async fn handle(
                             iroh_alpn: slot.alpn.to_owned(),
                             payload: Vec::new(),
                         });
+                    } else if slot.id == "screen-mirror" {
+                        let _ = plugin_control_tx.send(PluginControlSignal {
+                            plugin_id: slot.id.to_owned(),
+                            action: "list_apps".to_owned(),
+                            iroh_alpn: slot.alpn.to_owned(),
+                            payload: Vec::new(),
+                        });
+                    } else if matches!(slot.id, "remote-input" | "telephony-sms") {
+                        let _ = plugin_control_tx.send(PluginControlSignal {
+                            plugin_id: slot.id.to_owned(),
+                            action: "query_state".to_owned(),
+                            iroh_alpn: slot.alpn.to_owned(),
+                            payload: Vec::new(),
+                        });
                     }
                     let _ = manifest_refresh_tx.send(());
                 }
@@ -549,8 +563,22 @@ async fn handle(
                         bail!("invalid add-on subaction");
                     }
                     plugin_manager.set_plugin_enabled(&dir, slot.id, true)?;
-                    if matches!(subaction, "camera_front" | "camera_back") {
-                        plugin_manager.start_plugin_mode(&dir, slot.id, subaction)?;
+                    if matches!(
+                        subaction,
+                        "camera_front"
+                            | "camera_back"
+                            | "camera_back_torch"
+                            | "camera_back_nomic"
+                            | "mirror_screen_off"
+                            | "audio_only"
+                            | "launch_app"
+                    ) {
+                        plugin_manager.start_plugin_mode_payload(
+                            &dir,
+                            slot.id,
+                            subaction,
+                            &raw_payload,
+                        )?;
                     } else {
                         let bytes: Vec<u8> = raw_payload.bytes().take(14 * 1024).collect();
                         let _ = plugin_control_tx.send(PluginControlSignal {

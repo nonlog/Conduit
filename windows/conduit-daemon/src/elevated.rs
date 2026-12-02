@@ -478,17 +478,30 @@ pub fn grant(dir: &Path, explicit_serial: Option<&str>) -> Result<ElevatedSnapsh
         ],
     );
 
-    // 3. Runtime notification permission & Doze battery whitelist.
+    // 3. Runtime notification, telephony, SMS & camera permissions + Doze battery whitelist.
+    for perm in [
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.CALL_PHONE",
+        "android.permission.READ_PHONE_STATE",
+        "android.permission.ANSWER_PHONE_CALLS",
+        "android.permission.SEND_SMS",
+        "android.permission.CAMERA",
+    ] {
+        let _ = run_adb(&adb, &["-s", s, "shell", "pm", "grant", ANDROID_PACKAGE, perm]);
+    }
     let _ = run_adb(
         &adb,
         &[
             "-s",
             s,
             "shell",
-            "pm",
-            "grant",
+            "cmd",
+            "appops",
+            "set",
             ANDROID_PACKAGE,
-            "android.permission.POST_NOTIFICATIONS",
+            "SEND_SMS",
+            "allow",
         ],
     );
     let _ = run_adb(

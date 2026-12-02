@@ -5,23 +5,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.Parcel
-import android.os.SystemClock
-import android.view.KeyEvent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.PluginControl
 import com.conduit.sync.proto.PluginDescriptor
-import com.conduit.sync.proto.TaskNotify
 import com.google.protobuf.ByteString
 import java.io.File
 import java.io.FileInputStream
@@ -263,7 +256,7 @@ internal object PluginBoundary {
             runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
                 .getOrNull()
                 .orEmpty()
-                .ifBlank { "0.1.37" }
+                .ifBlank { "0.1.38" }
         val caps = ArrayList<String>(CORE_CAPABILITIES.size + 8)
         caps.addAll(CORE_CAPABILITIES)
         if (elev.backgroundClipboardAllowed) caps.add("elevated.background_clipboard")
@@ -338,49 +331,55 @@ internal object PluginBoundary {
             val childRel = if (rel.isEmpty()) cleanName else "$rel/$cleanName"
             val kind = if (child.isDirectory) "DIR" else "FILE"
             val size = if (child.isFile) child.length().coerceAtLeast(0L) else 0L
-            val line = "$kind\t$cleanName\t$size\t$childRel\n"
+            val mtime = child.lastModified().coerceAtLeast(0L)
+            val line = "$kind\t$cleanName\t$size\t$childRel\t$mtime\n"
             if (sb.length + line.length > 14 * 1024) break
             sb.append(line)
         }
         return sb.toString()
     }
 
+    fun pushStorageListingToLink(
+        relPath: String,
+        link: Link,
+    ) {
+        val tsv = buildStorageListingTsv(relPath)
+        val reply =
+            PluginControl
+                .newBuilder()
+                .setPluginId("cloud-files")
+                .setAction("list_reply")
+                .setIrohAlpn("conduit/plugin/cloud-files/1")
+                .setPayload(ByteString.copyFromUtf8(tsv))
+                .setTimestampMs(System.currentTimeMillis())
+                .build()
+        link.sendPluginControl(reply)
+    }
+
     private fun handleRemoteInput(
         context: Context,
         action: String,
         payloadStr: String,
+        replyLink: Link?,
     ): Boolean {
         if (!Settings.isAddonEnabled("remote-input")) {
             Settings.setAddonEnabled("remote-input", true)
         }
-        val audio = context.getSystemService(AudioManager::class.java) ?: return false
         return when (action) {
-            "media" -> {
-                val keyCode =
-                    when (payloadStr.trim()) {
-                        "play_pause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
-                        "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
-                        "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
-                        else -> return false
-                    }
-                val now = SystemClock.uptimeMillis()
-                audio.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
-                audio.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            "query_state" -> {
+                if (replyLink != null) {
+                    PhoneQuickController.pushStateToLink(context, replyLink)
+                } else {
+                    PhoneQuickController.pushStateToConnectedPeers(context)
+                }
                 true
             }
-
-            "volume" -> {
-                val dir =
-                    when (payloadStr.trim()) {
-                        "up" -> AudioManager.ADJUST_RAISE
-                        "down" -> AudioManager.ADJUST_LOWER
-                        "mute" -> AudioManager.ADJUST_TOGGLE_MUTE
-                        else -> return false
-                    }
-                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
-                true
-            }
-
+            "media" -> PhoneQuickController.controlMedia(context, payloadStr)
+            "volume", "set_volume" -> PhoneQuickController.controlVolume(context, payloadStr)
+            "set_torch" -> PhoneQuickController.setTorch(context, payloadStr)
+            "set_ringer" -> PhoneQuickController.setRinger(context, payloadStr)
+            "type_text" -> ClipboardAccessibilityService.injectText(context, payloadStr)
+            "phone_key" -> ClipboardAccessibilityService.performPhoneKey(payloadStr)
             else -> false
         }
     }
@@ -389,50 +388,36 @@ internal object PluginBoundary {
         context: Context,
         action: String,
         payloadStr: String,
+        replyLink: Link?,
     ): Boolean {
         if (!Settings.isAddonEnabled("telephony-sms")) {
             Settings.setAddonEnabled("telephony-sms", true)
+        }
+        when (action) {
+            "query_state" -> {
+                if (replyLink != null) {
+                    PhoneQuickController.pushStateToLink(context, replyLink)
+                } else {
+                    PhoneQuickController.pushStateToConnectedPeers(context)
+                }
+                return true
+            }
+            "answer_call" -> return PhoneQuickController.handleCallControl(context, accept = true)
+            "decline_call" -> return PhoneQuickController.handleCallControl(context, accept = false)
+            "reply_notif" -> {
+                val parts = payloadStr.split('\n', limit = 2)
+                val key = parts.firstOrNull().orEmpty().trim()
+                val text = parts.getOrNull(1).orEmpty().trim()
+                return NotificationRelay.replyDirect(key, text)
+            }
         }
         val lines = payloadStr.split('\n', limit = 2)
         val rawNumber = lines.firstOrNull().orEmpty().trim()
         val cleanNumber = rawNumber.filter { it.isDigit() || it in setOf('+', '*', '#', '-', ' ') }.trim()
         if (cleanNumber.isEmpty()) return false
         return when (action) {
-            "dial" -> {
-                mainHandler.post {
-                    val dialIntent =
-                        Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(cleanNumber)}"))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(dialIntent) }
-                    DesktopAlerts.show(
-                        context,
-                        TaskNotify
-                            .newBuilder()
-                            .setId("dial-${System.currentTimeMillis()}")
-                            .setSource("Call companion")
-                            .setTitle("Dial $cleanNumber")
-                            .setBody("Opened phone dialer from your PC")
-                            .setTag("conduit-dial")
-                            .setTimestampMs(System.currentTimeMillis())
-                            .build(),
-                        PeerCapabilities.snapshot.peerId.ifBlank { null },
-                    )
-                }
-                true
-            }
-
-            "sms" -> {
-                val body = lines.getOrNull(1).orEmpty().take(1000)
-                mainHandler.post {
-                    val smsIntent =
-                        Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(cleanNumber)}"))
-                            .putExtra("sms_body", body)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(smsIntent) }
-                }
-                true
-            }
-
+            "dial" -> PhoneQuickController.placeCall(context, cleanNumber)
+            "sms" -> PhoneQuickController.sendSms(context, cleanNumber, lines.getOrNull(1).orEmpty())
             else -> false
         }
     }
@@ -463,6 +448,20 @@ internal object PluginBoundary {
                 true
             }
 
+            "mkdir" -> {
+                val rel = sanitizeRelativeStoragePath(payloadStr)
+                if (rel.isEmpty()) return false
+                val extRoot = Environment.getExternalStorageDirectory()
+                val rootCanonical = runCatching { extRoot.canonicalPath }.getOrDefault(extRoot.absolutePath)
+                val target = File(extRoot, rel)
+                val targetCanonical = runCatching { target.canonicalPath }.getOrDefault("")
+                if (!targetCanonical.startsWith(rootCanonical)) return false
+                runCatching { target.mkdirs() }
+                val parentRel = rel.substringBeforeLast('/', "")
+                pushStorageListingToLink(parentRel, replyLink)
+                true
+            }
+
             "pull" -> {
                 val rel = sanitizeRelativeStoragePath(payloadStr)
                 if (rel.isEmpty()) return false
@@ -484,6 +483,48 @@ internal object PluginBoundary {
                 true
             }
 
+            "sync_folder" -> {
+                val rel = sanitizeRelativeStoragePath(payloadStr)
+                val extRoot = Environment.getExternalStorageDirectory()
+                val rootCanonical = runCatching { extRoot.canonicalPath }.getOrDefault(extRoot.absolutePath)
+                val dir = if (rel.isEmpty()) File(extRoot, "Download") else File(extRoot, rel)
+                val dirCanonical = runCatching { dir.canonicalPath }.getOrDefault("")
+                if (!dirCanonical.startsWith(rootCanonical) || !dir.isDirectory) return false
+                val folderName = rel.ifEmpty { "Download" }
+                val files =
+                    runCatching { dir.listFiles()?.toList().orEmpty() }
+                        .getOrDefault(emptyList())
+                        .filter { it.isFile && !it.name.startsWith(".") && it.length() in 1L..(64L * 1024L * 1024L) }
+                        .sortedByDescending { it.lastModified() }
+                        .take(10)
+                var totalBytes = 0L
+                for (f in files) {
+                    val len = f.length()
+                    if (totalBytes + len > 160L * 1024L * 1024L) break
+                    totalBytes += len
+                    val sha = runCatching { Files.computeSha256(f) }.getOrDefault(ByteArray(0))
+                    val mime = URLConnection.guessContentTypeFromName(f.name) ?: "application/octet-stream"
+                    val relOut = sanitizeRelativeStoragePath("Conduit Phone/$folderName/${f.name}")
+                    replyLink.sendFile(
+                        what = f.name,
+                        sha256 = sha,
+                        relativePath = relOut,
+                    ) {
+                        Files.Source(Files.Meta(f.name, mime, len), FileInputStream(f))
+                    }
+                }
+                val openReply =
+                    PluginControl
+                        .newBuilder()
+                        .setPluginId("cloud-files")
+                        .setAction("open_explorer")
+                        .setIrohAlpn("conduit/plugin/cloud-files/1")
+                        .setTimestampMs(System.currentTimeMillis())
+                        .build()
+                replyLink.sendPluginControl(openReply)
+                true
+            }
+
             else -> false
         }
     }
@@ -498,13 +539,27 @@ internal object PluginBoundary {
         val payloadStr = runCatching { control.payload.toStringUtf8() }.getOrDefault("")
 
         when (spec.id) {
-            "remote-input" -> if (action in setOf("media", "volume")) {
-                return handleRemoteInput(context, action, payloadStr)
+            "screen-mirror" -> {
+                if (action == "list_apps" && replyLink != null) {
+                    PhoneQuickController.pushAppsToLink(context, replyLink)
+                    return true
+                }
+                if (action == "open_on_phone") {
+                    return PhoneQuickController.openAppOnPhone(context, payloadStr)
+                }
             }
-            "telephony-sms" -> if (action in setOf("dial", "sms")) {
-                return handleTelephonySms(context, action, payloadStr)
+            "virtual-webcam" -> {
+                if (action == "snap_photo") {
+                    return PhoneQuickController.launchCameraSnap(context)
+                }
             }
-            "cloud-files" -> if (action in setOf("list", "pull")) {
+            "remote-input" -> if (action in setOf("query_state", "media", "volume", "set_volume", "set_torch", "set_ringer", "type_text", "phone_key")) {
+                return handleRemoteInput(context, action, payloadStr, replyLink)
+            }
+            "telephony-sms" -> if (action in setOf("query_state", "dial", "sms", "answer_call", "decline_call", "reply_notif")) {
+                return handleTelephonySms(context, action, payloadStr, replyLink)
+            }
+            "cloud-files" -> if (action in setOf("list", "pull", "mkdir", "sync_folder")) {
                 return handleCloudFiles(control, action, payloadStr, replyLink)
             }
         }

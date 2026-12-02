@@ -231,6 +231,30 @@ pub struct RemoteStorageView {
     pub entries: Vec<RemoteFileEntry>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct PhoneAppEntry {
+    pub name: String,
+    pub package: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct PhoneLiveState {
+    pub known: bool,
+    pub media_title: String,
+    pub media_artist: String,
+    pub media_app: String,
+    pub media_playing: bool,
+    pub torch_available: bool,
+    pub torch_on: bool,
+    pub ringer_mode: String,
+    pub volume_pct: u32,
+    pub call_state: String,
+    pub call_label: String,
+    pub sms_direct: bool,
+    pub call_direct: bool,
+    pub sms_status: String,
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
     pub connection: Connection,
@@ -249,6 +273,8 @@ pub struct Snapshot {
     pub capabilities: Vec<CapabilityItem>,
     pub plugins: Vec<PluginSlot>,
     pub remote_storage: RemoteStorageView,
+    pub phone_apps: Vec<PhoneAppEntry>,
+    pub phone_state: PhoneLiveState,
     pub peers: Vec<PeerDevice>,
     pub daemon_available: bool,
 }
@@ -275,6 +301,8 @@ pub const OBSERVED_FILES: &[&str] = &[
     "plugins.tsv",
     "capabilities.tsv",
     "remote-files.tsv",
+    "phone-apps.tsv",
+    "phone-state.txt",
     "link-intent.txt",
     "effective-settings.txt",
 ];
@@ -1208,6 +1236,8 @@ pub fn snapshot() -> Snapshot {
             }
         },
         remote_storage: parse_remote_storage(&bounded(&dir.join("remote-files.tsv"), 64 * 1024)),
+        phone_apps: parse_phone_apps(&bounded(&dir.join("phone-apps.tsv"), 64 * 1024)),
+        phone_state: parse_phone_state(&kv(&dir.join("phone-state.txt"))),
         peers,
         daemon_available: daemon_path().is_some(),
     }
@@ -1404,14 +1434,40 @@ pub fn elevated_wireless_connect(endpoint: &str) -> Result<(), String> {
     daemon_command(&["elevated", "wireless-connect", ep]).map(|_| ())
 }
 
+fn send_pipe_frame(payload: &str) -> Option<Result<(), String>> {
+    let mut pipe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\Conduit.Send.v1")
+        .ok()?;
+    let bytes = payload.as_bytes();
+    pipe.write_all(&(bytes.len() as u32).to_le_bytes()).ok()?;
+    pipe.write_all(bytes).ok()?;
+    let _ = pipe.flush();
+    let mut reply = String::new();
+    pipe.take(4096).read_to_string(&mut reply).ok()?;
+    if reply == "OK\n" {
+        Some(Ok(()))
+    } else if let Some(err) = reply.strip_prefix("ERR ") {
+        Some(Err(err.trim().to_owned()))
+    } else {
+        None
+    }
+}
+
 pub fn plugin_action(action: &str, id: &str) -> Result<(), String> {
     if !["enable", "disable", "start", "stop"].contains(&action) {
         return Err("Invalid add-on action".into());
     }
-    if id.trim().is_empty() {
+    let clean_id = id.trim();
+    if clean_id.is_empty() {
         return Err("Add-on identifier is missing".into());
     }
-    daemon_command(&["plugins", action, id.trim()]).map(|_| ())
+    let frame = format!("\0plugin-action\0{action}\t{clean_id}");
+    if let Some(res) = send_pipe_frame(&frame) {
+        return res;
+    }
+    daemon_command(&["plugins", action, clean_id]).map(|_| ())
 }
 
 pub fn plugin_invoke(id: &str, subaction: &str, payload: &str) -> Result<(), String> {
@@ -1420,10 +1476,81 @@ pub fn plugin_invoke(id: &str, subaction: &str, payload: &str) -> Result<(), Str
     if clean_id.is_empty() || clean_sub.is_empty() {
         return Err("Add-on command is incomplete".into());
     }
+    let encoded = payload.replace('\r', "").replace('\t', " ").replace('\n', "\x1f");
+    let frame = format!("\0plugin-action\0invoke\t{clean_id}\t{clean_sub}\t{encoded}");
+    if let Some(res) = send_pipe_frame(&frame) {
+        return res;
+    }
     if payload.is_empty() {
         daemon_command(&["plugins", "invoke", clean_id, clean_sub]).map(|_| ())
     } else {
         daemon_command(&["plugins", "invoke", clean_id, clean_sub, payload]).map(|_| ())
+    }
+}
+
+fn parse_phone_apps(raw: &str) -> Vec<PhoneAppEntry> {
+    raw.lines()
+        .take(160)
+        .filter_map(|line| {
+            let mut cols = line.splitn(2, '\t');
+            let name = cols.next()?.trim();
+            let package = cols.next()?.trim();
+            if name.is_empty()
+                || package.is_empty()
+                || !package
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return None;
+            }
+            Some(PhoneAppEntry {
+                name: name.to_owned(),
+                package: package.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn parse_phone_state(map: &BTreeMap<String, String>) -> PhoneLiveState {
+    if map.is_empty() {
+        return PhoneLiveState {
+            ringer_mode: "normal".into(),
+            volume_pct: 50,
+            call_state: "idle".into(),
+            ..Default::default()
+        };
+    }
+    let ringer = {
+        let r = get(map, "ringer_mode");
+        if r.is_empty() {
+            "normal".into()
+        } else {
+            r
+        }
+    };
+    let call_state = {
+        let c = get(map, "call_state");
+        if c.is_empty() {
+            "idle".into()
+        } else {
+            c
+        }
+    };
+    PhoneLiveState {
+        known: true,
+        media_title: get(map, "media_title"),
+        media_artist: get(map, "media_artist"),
+        media_app: get(map, "media_app"),
+        media_playing: get(map, "media_playing") == "true",
+        torch_available: get(map, "torch_available") == "true",
+        torch_on: get(map, "torch_on") == "true",
+        ringer_mode: ringer,
+        volume_pct: get(map, "volume_pct").parse::<u32>().unwrap_or(50).min(100),
+        call_state,
+        call_label: get(map, "call_label"),
+        sms_direct: get(map, "sms_direct") == "true",
+        call_direct: get(map, "call_direct") == "true",
+        sms_status: get(map, "sms_status"),
     }
 }
 
@@ -2094,6 +2221,20 @@ mod tests {
         assert!(slot.installed && slot.enabled && !slot.running && slot.peer_ready);
         assert_eq!(default_plugin_slots().len(), 5);
         assert!(default_capabilities().len() >= 10);
+
+        let apps = parse_phone_apps("WeChat\tcom.tencent.mm\nSettings\tcom.android.settings\nbad");
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "WeChat");
+        assert_eq!(apps[0].package, "com.tencent.mm");
+
+        let mut pstate = BTreeMap::new();
+        pstate.insert("media_title".into(), "Midnight City".into());
+        pstate.insert("media_playing".into(), "true".into());
+        pstate.insert("torch_on".into(), "true".into());
+        pstate.insert("volume_pct".into(), "75".into());
+        let live = parse_phone_state(&pstate);
+        assert!(live.known && live.media_playing && live.torch_on);
+        assert_eq!(live.volume_pct, 75);
     }
 
     #[test]
