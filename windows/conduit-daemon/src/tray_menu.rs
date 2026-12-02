@@ -613,8 +613,7 @@ fn render_backdrop(state: &ActiveFlyout, pixels: &mut [u32], measured_status_w: 
 }
 
 unsafe fn init_dwrite_engine() -> Option<DWriteEngine> {
-    let factory: ID2D1Factory =
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+    let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
     let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
     let props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -752,8 +751,7 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
                     *eng_opt = init_dwrite_engine();
                 }
                 let Some(eng) = eng_opt.as_ref() else {
-                    let slice =
-                        std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+                    let slice = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
                     render_backdrop(state, slice, None);
                     return;
                 };
@@ -777,9 +775,9 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
                 );
 
-                let exact_status_w = fmt_small.as_ref().and_then(|f| {
-                    measure_dwrite_width(&eng.dwrite, f, &state.model.status_label)
-                });
+                let exact_status_w = fmt_small
+                    .as_ref()
+                    .and_then(|f| measure_dwrite_width(&eng.dwrite, f, &state.model.status_label));
 
                 let slice = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
                 render_backdrop(state, slice, exact_status_w);
@@ -787,8 +785,7 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
                 if !state.icon.is_null() {
                     let ico_sz = px(16.0, dpi);
                     let ico_x = state.layout.pad + px(11.0, dpi);
-                    let ico_y =
-                        (state.layout.header_top + state.layout.header_bottom - ico_sz) / 2;
+                    let ico_y = (state.layout.header_top + state.layout.header_bottom - ico_sz) / 2;
                     let _ = DrawIconEx(
                         mem_dc,
                         ico_x,
