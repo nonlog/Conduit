@@ -777,17 +777,17 @@ impl Ui {
     }
 
     fn setup_usb_tunnel(&mut self) {
-        self.operation_as(
-            "Setting up USB cable link",
-            "USB cable link ready",
-            || bridge::usb_setup(),
-        );
+        self.operation_as("Setting up USB cable link", "USB cable link ready", || {
+            bridge::usb_setup()
+        });
     }
 
     fn clear_usb_tunnel(&mut self) {
-        self.operation_as("Disconnecting USB link", "USB cable link disconnected", || {
-            bridge::usb_clear()
-        });
+        self.operation_as(
+            "Disconnecting USB link",
+            "USB cable link disconnected",
+            || bridge::usb_clear(),
+        );
     }
 
     fn check_updates(&mut self) {
@@ -4796,15 +4796,21 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                                     "Phone back camera opened",
                                 );
                             }))
-                            .child(button("plugin-cam-front", "Front cam", paint, false, |ui| {
-                                ui.invoke_plugin(
-                                    "virtual-webcam",
-                                    "camera_front",
-                                    String::new(),
-                                    "Starting front camera",
-                                    "Phone front camera opened",
-                                );
-                            }));
+                            .child(button(
+                                "plugin-cam-front",
+                                "Front cam",
+                                paint,
+                                false,
+                                |ui| {
+                                    ui.invoke_plugin(
+                                        "virtual-webcam",
+                                        "camera_front",
+                                        String::new(),
+                                        "Starting front camera",
+                                        "Phone front camera opened",
+                                    );
+                                },
+                            ));
                     }
                 }
                 "remote-input" if installed || running => {
@@ -5319,7 +5325,11 @@ fn remote_storage_card(ui: &Ui, paint: Paint) -> El {
                                     },
                                     16.0,
                                 )
-                                .color(if is_dir { paint.accent } else { paint.subdued }),
+                                .color(if is_dir {
+                                    paint.accent
+                                } else {
+                                    paint.subdued
+                                }),
                             )
                             .child(
                                 text(&entry.name)
