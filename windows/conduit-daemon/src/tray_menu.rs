@@ -2,8 +2,8 @@
 //!
 //! Replaces legacy Win32 `CreatePopupMenu`/`TrackPopupMenu` with a Per-Monitor-DPI-v2
 //! hardware-rounded (`DWMWCP_ROUND`) popup window featuring analytical SDF anti-aliased
-//! vector icons, rounded hover pills, ClearType `Segoe UI Variable Text`, and a live
-//! peer connection header.
+//! vector icons, rounded hover pills, Direct2D + DirectWrite `Segoe UI Variable Text`
+//! grayscale subpixel typography, and a live peer connection header.
 
 use std::cell::RefCell;
 use std::f32::consts::PI;
@@ -11,14 +11,34 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::RECT as WinRect;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::HDC as WinHdc;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
-    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_NATURAL_QUALITY, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -32,9 +52,6 @@ const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_ROUND: i32 = 2;
 const TME_LEAVE: u32 = 0x0000_0002;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-
-const DT_LEFT_VCENTER: u32 = 0x0000 | 0x0004 | 0x0020 | 0x0800 | 0x8000;
-const DT_RIGHT_VCENTER: u32 = 0x0002 | 0x0004 | 0x0020 | 0x0800;
 
 const VK_RETURN_KEY: usize = 0x0D;
 const VK_ESCAPE_KEY: usize = 0x1B;
@@ -53,13 +70,6 @@ struct TrackMouseEventStruct {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventStruct) -> i32;
-    fn DrawTextW(
-        hdc: HDC,
-        lpch_text: *const u16,
-        cch_text: i32,
-        lprc: *mut RECT,
-        format: u32,
-    ) -> i32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,8 +138,14 @@ struct ActiveFlyout {
     tracking_leave: bool,
 }
 
+struct DWriteEngine {
+    dwrite: IDWriteFactory,
+    rt: ID2D1DCRenderTarget,
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<ActiveFlyout>> = const { RefCell::new(None) };
+    static DWRITE: RefCell<Option<DWriteEngine>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +158,15 @@ impl Rgb {
 
     const fn bgra(self) -> u32 {
         (self.2 as u32) | ((self.1 as u32) << 8) | ((self.0 as u32) << 16) | 0xFF00_0000
+    }
+
+    const fn d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: (self.0 as f32) / 255.0,
+            g: (self.1 as f32) / 255.0,
+            b: (self.2 as f32) / 255.0,
+            a: 1.0,
+        }
     }
 }
 
@@ -587,44 +612,113 @@ fn render_backdrop(state: &ActiveFlyout, pixels: &mut [u32], measured_status_w: 
     }
 }
 
-unsafe fn make_font(height_px: i32, weight: i32) -> HFONT {
-    let primary = wide("Segoe UI Variable Text");
-    let f = CreateFontW(
-        -height_px,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.into(),
-        OUT_DEFAULT_PRECIS.into(),
-        0,
-        CLEARTYPE_NATURAL_QUALITY,
-        0,
-        primary.as_ptr(),
-    );
-    if !f.is_null() {
-        return f;
+unsafe fn init_dwrite_engine() -> Option<DWriteEngine> {
+    let factory: ID2D1Factory =
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+    let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let rt = factory.CreateDCRenderTarget(&props).ok()?;
+    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    if let Ok(params) = dwrite.CreateCustomRenderingParams(
+        1.8,
+        0.5,
+        0.0,
+        DWRITE_PIXEL_GEOMETRY_FLAT,
+        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+    ) {
+        rt.SetTextRenderingParams(&params);
     }
+    Some(DWriteEngine { dwrite, rt })
+}
+
+unsafe fn make_text_format(
+    dwrite: &IDWriteFactory,
+    size_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+) -> Option<IDWriteTextFormat> {
+    let locale = wide("en-us");
+    let primary = wide("Segoe UI Variable Text");
     let fallback = wide("Segoe UI");
-    CreateFontW(
-        -height_px,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.into(),
-        OUT_DEFAULT_PRECIS.into(),
-        0,
-        CLEARTYPE_NATURAL_QUALITY,
-        0,
-        fallback.as_ptr(),
-    )
+    let fmt = dwrite
+        .CreateTextFormat(
+            PCWSTR(primary.as_ptr()),
+            Option::<&IDWriteFontCollection>::None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size_px,
+            PCWSTR(locale.as_ptr()),
+        )
+        .or_else(|_| {
+            dwrite.CreateTextFormat(
+                PCWSTR(fallback.as_ptr()),
+                Option::<&IDWriteFontCollection>::None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size_px,
+                PCWSTR(locale.as_ptr()),
+            )
+        })
+        .ok()?;
+    let _ = fmt.SetTextAlignment(align);
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    Some(fmt)
+}
+
+unsafe fn measure_dwrite_width(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+) -> Option<f32> {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let layout = dwrite.CreateTextLayout(&utf16, fmt, 400.0, 64.0).ok()?;
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    layout.GetMetrics(&mut metrics).ok()?;
+    Some(metrics.widthIncludingTrailingWhitespace)
+}
+
+unsafe fn draw_dwrite_text(
+    rt: &ID2D1DCRenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: Rgb,
+) {
+    let col = color.d2d();
+    let Ok(brush) = rt.CreateSolidColorBrush(&col, None) else {
+        return;
+    };
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let rect = D2D_RECT_F {
+        left: left as f32,
+        top: top as f32,
+        right: right as f32,
+        bottom: bottom as f32,
+    };
+    rt.DrawText(
+        &utf16,
+        fmt,
+        &rect,
+        &brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
 }
 
 unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
@@ -650,123 +744,150 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
             let old_bmp = SelectObject(mem_dc, dib as HGDIOBJ);
             let pal = palette(state.model.light_theme);
             let dpi = state.dpi;
-            let font_semi = make_font(px(14.0, dpi), 600);
-            let font_reg = make_font(px(14.0, dpi), 450);
-            let font_small = make_font(px(12.0, dpi), 500);
+            let scale = (dpi.max(96) as f32) / 96.0;
 
-            let old_font = SelectObject(mem_dc, font_small as HGDIOBJ);
-            let status_w = wide(&state.model.status_label);
-            let mut calc_rc = RECT::default();
-            DrawTextW(mem_dc, status_w.as_ptr(), -1, &mut calc_rc, 0x0C20);
-            let exact_status_w = (calc_rc.right - calc_rc.left).max(0) as f32;
-
-            let slice = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-            render_backdrop(state, slice, Some(exact_status_w));
-
-            if !state.icon.is_null() {
-                let ico_sz = px(16.0, dpi);
-                let ico_x = state.layout.pad + px(11.0, dpi);
-                let ico_y = (state.layout.header_top + state.layout.header_bottom - ico_sz) / 2;
-                let _ = DrawIconEx(
-                    mem_dc,
-                    ico_x,
-                    ico_y,
-                    state.icon,
-                    ico_sz,
-                    ico_sz,
-                    0,
-                    null_mut(),
-                    DI_NORMAL,
-                );
-            }
-
-            SetBkMode(mem_dc, TRANSPARENT as i32);
-            SelectObject(mem_dc, font_semi as HGDIOBJ);
-            SetTextColor(mem_dc, pal.text.colorref());
-            let mut title_rc = RECT {
-                left: state.layout.pad + px(34.0, dpi),
-                top: state.layout.header_top,
-                right: w / 2 + px(6.0, dpi),
-                bottom: state.layout.header_bottom,
-            };
-            let title_w = wide("Conduit");
-            DrawTextW(mem_dc, title_w.as_ptr(), -1, &mut title_rc, DT_LEFT_VCENTER);
-
-            SelectObject(mem_dc, font_small as HGDIOBJ);
-            let status_c = match state.model.status_tone {
-                StatusTone::Linked => pal.dot_linked,
-                StatusTone::Connecting => pal.dot_connecting,
-                StatusTone::Paused => pal.dot_paused,
-                StatusTone::Idle => pal.muted,
-            };
-            SetTextColor(mem_dc, status_c.colorref());
-            let mut status_rc = RECT {
-                left: w / 2 - px(24.0, dpi),
-                top: state.layout.header_top,
-                right: w - state.layout.pad - px(11.0, dpi),
-                bottom: state.layout.header_bottom,
-            };
-            DrawTextW(
-                mem_dc,
-                status_w.as_ptr(),
-                -1,
-                &mut status_rc,
-                DT_RIGHT_VCENTER,
-            );
-
-            for row in &state.layout.rows {
-                let item = &state.model.items[row.item_idx];
-                let hovered = state.hovered == Some(row.item_idx);
-                let row_font = if row.item_idx == 0 {
-                    font_semi
-                } else {
-                    font_reg
-                };
-                SelectObject(mem_dc, row_font as HGDIOBJ);
-                let txt_c = if item.danger && hovered {
-                    pal.danger
-                } else {
-                    pal.text
-                };
-                SetTextColor(mem_dc, txt_c.colorref());
-                let right_limit = if item.hint.is_empty() {
-                    w - state.layout.pad - px(10.0, dpi)
-                } else {
-                    w - state.layout.pad - px(90.0, dpi)
-                };
-                let mut rc = RECT {
-                    left: state.layout.pad + px(34.0, dpi),
-                    top: row.top,
-                    right: right_limit,
-                    bottom: row.bottom,
-                };
-                let label_w = wide(&item.label);
-                DrawTextW(mem_dc, label_w.as_ptr(), -1, &mut rc, DT_LEFT_VCENTER);
-
-                if !item.hint.is_empty() {
-                    SelectObject(mem_dc, font_small as HGDIOBJ);
-                    SetTextColor(mem_dc, pal.muted.colorref());
-                    let mut hint_rc = RECT {
-                        left: right_limit,
-                        top: row.top,
-                        right: w - state.layout.pad - px(11.0, dpi),
-                        bottom: row.bottom,
-                    };
-                    let hint_w = wide(&item.hint);
-                    DrawTextW(mem_dc, hint_w.as_ptr(), -1, &mut hint_rc, DT_RIGHT_VCENTER);
+            DWRITE.with(|cell| {
+                let mut eng_opt = cell.borrow_mut();
+                if eng_opt.is_none() {
+                    *eng_opt = init_dwrite_engine();
                 }
-            }
+                let Some(eng) = eng_opt.as_ref() else {
+                    let slice =
+                        std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+                    render_backdrop(state, slice, None);
+                    return;
+                };
 
-            SelectObject(mem_dc, old_font);
-            if !font_semi.is_null() {
-                DeleteObject(font_semi as HGDIOBJ);
-            }
-            if !font_reg.is_null() {
-                DeleteObject(font_reg as HGDIOBJ);
-            }
-            if !font_small.is_null() {
-                DeleteObject(font_small as HGDIOBJ);
-            }
+                let fmt_title = make_text_format(
+                    &eng.dwrite,
+                    13.2 * scale,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+                let fmt_row = make_text_format(
+                    &eng.dwrite,
+                    13.2 * scale,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+                let fmt_small = make_text_format(
+                    &eng.dwrite,
+                    11.5 * scale,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                );
+
+                let exact_status_w = fmt_small.as_ref().and_then(|f| {
+                    measure_dwrite_width(&eng.dwrite, f, &state.model.status_label)
+                });
+
+                let slice = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+                render_backdrop(state, slice, exact_status_w);
+
+                if !state.icon.is_null() {
+                    let ico_sz = px(16.0, dpi);
+                    let ico_x = state.layout.pad + px(11.0, dpi);
+                    let ico_y =
+                        (state.layout.header_top + state.layout.header_bottom - ico_sz) / 2;
+                    let _ = DrawIconEx(
+                        mem_dc,
+                        ico_x,
+                        ico_y,
+                        state.icon,
+                        ico_sz,
+                        ico_sz,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                }
+
+                let sub_rect = WinRect {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                if eng.rt.BindDC(WinHdc(mem_dc as *mut _), &sub_rect).is_ok() {
+                    eng.rt.BeginDraw();
+                    if let Some(ref f_title) = fmt_title {
+                        draw_dwrite_text(
+                            &eng.rt,
+                            f_title,
+                            "Conduit",
+                            state.layout.pad + px(34.0, dpi),
+                            state.layout.header_top,
+                            w / 2 + px(6.0, dpi),
+                            state.layout.header_bottom,
+                            pal.text,
+                        );
+                    }
+                    if let Some(ref f_small) = fmt_small {
+                        let status_c = match state.model.status_tone {
+                            StatusTone::Linked => pal.dot_linked,
+                            StatusTone::Connecting => pal.dot_connecting,
+                            StatusTone::Paused => pal.dot_paused,
+                            StatusTone::Idle => pal.muted,
+                        };
+                        draw_dwrite_text(
+                            &eng.rt,
+                            f_small,
+                            &state.model.status_label,
+                            w / 2 - px(24.0, dpi),
+                            state.layout.header_top,
+                            w - state.layout.pad - px(11.0, dpi),
+                            state.layout.header_bottom,
+                            status_c,
+                        );
+                    }
+                    for row in &state.layout.rows {
+                        let item = &state.model.items[row.item_idx];
+                        let hovered = state.hovered == Some(row.item_idx);
+                        let row_fmt = if row.item_idx == 0 {
+                            fmt_title.as_ref()
+                        } else {
+                            fmt_row.as_ref()
+                        };
+                        let txt_c = if item.danger && hovered {
+                            pal.danger
+                        } else {
+                            pal.text
+                        };
+                        let right_limit = if item.hint.is_empty() {
+                            w - state.layout.pad - px(10.0, dpi)
+                        } else {
+                            w - state.layout.pad - px(90.0, dpi)
+                        };
+                        if let Some(f) = row_fmt {
+                            draw_dwrite_text(
+                                &eng.rt,
+                                f,
+                                &item.label,
+                                state.layout.pad + px(34.0, dpi),
+                                row.top,
+                                right_limit,
+                                row.bottom,
+                                txt_c,
+                            );
+                        }
+                        if !item.hint.is_empty() {
+                            if let Some(ref f_small) = fmt_small {
+                                draw_dwrite_text(
+                                    &eng.rt,
+                                    f_small,
+                                    &item.hint,
+                                    right_limit,
+                                    row.top,
+                                    w - state.layout.pad - px(11.0, dpi),
+                                    row.bottom,
+                                    pal.muted,
+                                );
+                            }
+                        }
+                    }
+                    let _ = eng.rt.EndDraw(None, None);
+                }
+            });
 
             let _ = BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
             SelectObject(mem_dc, old_bmp);

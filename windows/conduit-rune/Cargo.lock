@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-rune"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "notify",
  "png",
