@@ -1,5 +1,20 @@
 # Conduit handoff
 
+## v0.1.35 & v0.1.36 releases, M3E + Rune UI/UX overhaul, and full dual-device E2E verification - 2026-12-02
+- [v0.1.36](https://github.com/nonlog/Conduit/releases/tag/v0.1.36) is tagged at `e10acb7` (`master`, `Codex <codex@openai.com>`, following `v0.1.35` `87b3ae1`). All GitHub Actions workflows passed with zero local compilation:
+  - `Build` run [`46802816396`](https://github.com/nonlog/Conduit/actions/runs/46802816396) (`v0.1.36`) & [`46802815448`](https://github.com/nonlog/Conduit/actions/runs/46802815448) (`master`): `Windows x64`, `Android` (signed release APK + `cargo-ndk` + 146/146 unit tests), `Relay Linux x64`, and `GitHub Release` **passed**.
+  - `Android Expressive` run [`46802815436`](https://github.com/nonlog/Conduit/actions/runs/46802815436): signed release APK, R8, lint, unit tests, and 26/26 Android 16 visual/interaction emulator tests **passed**.
+  - Release artifacts & SHA-256:
+    - `Conduit-0.1.36-windows-x64.zip`: `d384bdac2aaaf43f969b3829a5959383f659252f4c10505d5176ae8b6fa2b72b`
+    - `Conduit-0.1.36-android.apk`: `07daf1052a4445b085159d96fa61add2bdcb4087874288ff75a8c7f56887aad8`
+    - `Conduit-0.1.36-relay-linux-x64`: `b3b7bda514a07c00afcaee065591d9897c7f457a2fbe10aa1f0be0d0f2dccb39`
+- **Shipped across v0.1.35–v0.1.36**:
+  1. **Android M3E visual & motion overhaul (`ConduitTheme.kt`, `ConduitMotion.kt`, `MainActivity.kt`, `ActivityTabs.kt`, `ConnectionDoctor.kt`, `SyncService.kt`)**: pure Android 16 Material You dynamic schemes (`dynamicDarkColorScheme` / `dynamicLightColorScheme`), crafted HCT fallback palettes, spring-physics press interactions, bespoke vector icons, zero redundant `Copy` button on Clipboard History cards, `ACTION_PUSH_CLIP_TEXT` so tapping any history card pushes directly to connected PCs even when matching `lastText`, `FlowRow` wrapping for `Enhanced access` capability pills (preventing right-edge clipping), clean `ModalBottomSheet` without developer CLI blocks and with symmetric single-line action pills, and human-readable `ConnectionDoctor` guidance.
+  2. **Windows `conduit-rune` & `conduit-daemon` UI/copy overhaul (`main.rs`, `doctor.rs`, `usb_adb.rs`)**: spacious 3-tier `Extensions` add-on cards and `Enhanced phone access` panel free of `ALPN`/`\\.\pipe\...`/`sidecar`/`AppOp` jargon, clean `Settings` & `Connection Doctor` labels (`LocalSend nearby sharing`, `Set up USB link`, `Local network service`, `Off-Wi-Fi sync`, `USB cable link`), and clean `About` version display.
+- **Dual-device installation & interactive E2E QA (`cua-computer-use` + `mobile-mcp`)**:
+  - Updated `nonlog/scoop-www` (`bucket/conduit.json`) to `0.1.36` (commit `70412f0`) and upgraded Windows host `Log` via `scoop update conduit` (`D:\Programs\Scoop\apps\conduit\current` -> `0.1.36`, `conduit-daemon.exe` running, `state=linked`, `path=lan`).
+  - Installed signed `0.1.36` APK onto OnePlus 12 (`192.168.31.128:5555`, `versionName=0.1.36`, `versionCode=38`, zero crashes), unlocked Enhanced access live via `conduit-rune` (`Enhanced · USB / Wi-Fi` active, all 3 capability pills green), and verified live bidirectional clipboard sync (including `ClipRow` tap-to-PC push), file transfer, timestamped YouTube handoff (`0:42`), Find My Device ring, Command Palette (`Ctrl+Alt+Space`), Timeline, and all Settings/Doctor screens.
+
 ## v0.1.34 release & dual-device installation (Phases 4–5 complete, 26/26 Expressive UI green) - 2026-12-01
 - [v0.1.34](https://github.com/nonlog/Conduit/releases/tag/v0.1.34) is tagged at `5de1700` (`master`, `Codex <codex@openai.com>`). GitHub Actions `Build` run [`46670960336`](https://github.com/nonlog/Conduit/actions/runs/46670960336) and `Android Expressive` run [`46670953344`](https://github.com/nonlog/Conduit/actions/runs/46670953344) passed across `Relay Linux x64`, `Windows x64`, `Android` (signed APK + `cargo-ndk` + 26/26 emulator tests), and `GitHub Release`:
   - `Conduit-0.1.34-windows-x64.zip` (`10,335,650` bytes, SHA-256 `78d78dc01d8611c3e18a8179d0f3c599183e7c6a4df64d338517d22a5600ab22`)
