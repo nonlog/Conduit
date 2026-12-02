@@ -261,7 +261,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binary = 'target/release/conduit-rune-preview.exe'
+          $binary = 'target/release/conduit-rune.exe'
           if (-not (Test-Path -LiteralPath $binary -PathType Leaf) -or (Get-Item $binary).Length -lt 1MB) {
             throw 'Conduit Rune native executable was not built'
           }
@@ -287,7 +287,7 @@ jobs:
           -ShareTargetPackage ./artifacts/Conduit.ShareTarget.msix
           -ShareTargetCertificate ./artifacts/Conduit.ShareTarget.cer
           -ShareTargetExecutable ./target/release/conduit-share-target.exe
-          -RuneExecutable ./windows/conduit-rune/target/release/conduit-rune-preview.exe
+          -RuneExecutable ./windows/conduit-rune/target/release/conduit-rune.exe
           -OutputZip ./artifacts/Conduit-windows-x64.zip
 
       - name: Verify native Rune desktop and Share Target

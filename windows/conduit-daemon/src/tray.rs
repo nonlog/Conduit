@@ -12,14 +12,15 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::thread;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject, PROCESS_INFORMATION,
     STARTF_FORCEOFFFEEDBACK, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
-use windows_sys::Win32::UI::Controls::SetWindowTheme;
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
@@ -35,6 +36,7 @@ const MENU_EXIT: usize = 1002;
 const MENU_DOWNLOADS: usize = 1003;
 const MENU_SHARE_CLIP: usize = 1004;
 const MENU_TOGGLE_LINK: usize = 1005;
+const MENU_SHOW_FLYOUT: usize = 1099;
 const TRAY_DARK_BYTES: &[u8] = include_bytes!("../assets/conduit-tray-dark.ico");
 const TRAY_LIGHT_BYTES: &[u8] = include_bytes!("../assets/conduit-tray-light.ico");
 
@@ -226,10 +228,12 @@ unsafe fn refresh_tray_icon(hwnd: HWND) {
 }
 
 unsafe fn run(ready: mpsc::SyncSender<std::result::Result<isize, String>>) -> Result<()> {
+    let _ = SetThreadDpiAwarenessContext((-4isize) as DPI_AWARENESS_CONTEXT);
     let instance = GetModuleHandleW(null());
     let class = wide("ConduitTrayWindow");
     let icon = load_tray_icon()?;
     let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = Some(wnd_proc);
     wc.hInstance = instance;
     wc.hIcon = icon;
@@ -279,6 +283,7 @@ unsafe fn run(ready: mpsc::SyncSender<std::result::Result<isize, String>>) -> Re
         DispatchMessageW(&message);
     }
 
+    crate::tray_menu::dismiss();
     let current = TRAY_ICON.swap(0, Ordering::Relaxed) as HICON;
     let _ = Shell_NotifyIconW(NIM_DELETE, &data(hwnd, current));
     if !current.is_null() {
@@ -307,7 +312,10 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         CALLBACK_MESSAGE => {
             match (lparam as u32) & 0xffff {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_control(),
+                WM_LBUTTONDBLCLK => {
+                    crate::tray_menu::dismiss();
+                    open_control();
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
                 _ => {}
             }
@@ -319,12 +327,14 @@ unsafe extern "system" fn wnd_proc(
                 MENU_DOWNLOADS => open_downloads_folder(),
                 MENU_SHARE_CLIP => share_clipboard_link(),
                 MENU_TOGGLE_LINK => toggle_link_from_tray(),
+                MENU_SHOW_FLYOUT => show_menu(hwnd),
                 MENU_EXIT => request_exit(hwnd),
                 _ => {}
             }
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            crate::tray_menu::dismiss();
             refresh_tray_icon(hwnd);
             if let Err(e) = crate::explorer::refresh_icon() {
                 tracing::warn!(error = %e, "could not refresh Explorer icon for theme change");
@@ -342,28 +352,6 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-}
-
-unsafe fn apply_popup_menu_theme(hwnd: HWND) {
-    let module = GetModuleHandleW(wide("uxtheme.dll").as_ptr());
-    if !module.is_null() {
-        type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
-        type FlushMenuThemes = unsafe extern "system" fn();
-        if let Some(raw) = GetProcAddress(module, 135usize as *const u8) {
-            let set_mode: SetPreferredAppMode = std::mem::transmute(raw);
-            let _ = set_mode(if system_uses_light_theme() { 3 } else { 1 });
-        }
-        if let Some(raw) = GetProcAddress(module, 136usize as *const u8) {
-            let flush: FlushMenuThemes = std::mem::transmute(raw);
-            flush();
-        }
-    }
-    let theme = wide(if system_uses_light_theme() {
-        "Explorer"
-    } else {
-        "DarkMode_Explorer"
-    });
-    let _ = SetWindowTheme(hwnd, theme.as_ptr(), null());
 }
 
 fn clipboard_http_url() -> Option<String> {
@@ -428,41 +416,82 @@ fn toggle_link_from_tray() {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
-    apply_popup_menu_theme(hwnd);
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
-    let open = wide("Open Conduit");
-    let downloads = wide("Open Downloads");
-    let toggle_label = wide(if is_link_paused() {
-        "Resume connection"
-    } else {
-        "Pause connection"
+    use crate::tray_menu::{read_peer_status, FlyoutItem, FlyoutModel, IconKind};
+    let paused = is_link_paused();
+    let cfg_dir = CONFIG_DIR.get().map(PathBuf::as_path);
+    let (status_label, status_tone) = read_peer_status(cfg_dir, paused);
+    let mut items = Vec::with_capacity(5);
+    items.push(FlyoutItem {
+        id: MENU_OPEN,
+        label: "Open Conduit".into(),
+        hint: "Double-click".into(),
+        icon: IconKind::AppWindow,
+        danger: false,
+        separator_before: false,
     });
-    let exit = wide("Exit Conduit");
-    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
-    let _ = AppendMenuW(menu, MF_STRING, MENU_DOWNLOADS, downloads.as_ptr());
+    items.push(FlyoutItem {
+        id: MENU_DOWNLOADS,
+        label: "Open Downloads".into(),
+        hint: String::new(),
+        icon: IconKind::Folder,
+        danger: false,
+        separator_before: false,
+    });
     if clipboard_http_url().is_some() {
-        let share = wide("Send clipboard link to phone");
-        let _ = AppendMenuW(menu, MF_STRING, MENU_SHARE_CLIP, share.as_ptr());
+        items.push(FlyoutItem {
+            id: MENU_SHARE_CLIP,
+            label: "Send link to phone".into(),
+            hint: String::new(),
+            icon: IconKind::ShareLink,
+            danger: false,
+            separator_before: false,
+        });
     }
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_LINK, toggle_label.as_ptr());
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
+    items.push(FlyoutItem {
+        id: MENU_TOGGLE_LINK,
+        label: if paused {
+            "Resume connection".into()
+        } else {
+            "Pause connection".into()
+        },
+        hint: String::new(),
+        icon: if paused {
+            IconKind::Play
+        } else {
+            IconKind::Pause
+        },
+        danger: false,
+        separator_before: false,
+    });
+    items.push(FlyoutItem {
+        id: MENU_EXIT,
+        label: "Exit Conduit".into(),
+        hint: String::new(),
+        icon: IconKind::Power,
+        danger: true,
+        separator_before: true,
+    });
+    let model = FlyoutModel {
+        status_label,
+        status_tone,
+        light_theme: system_uses_light_theme(),
+        items,
+    };
+    let icon = TRAY_ICON.load(Ordering::Relaxed) as HICON;
+    crate::tray_menu::show(hwnd, icon, model);
+}
 
-    let mut point = POINT::default();
-    if GetCursorPos(&mut point) != 0 {
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, null());
-        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+unsafe fn find_control_window() -> HWND {
+    let cls = wide("Window Class");
+    let primary = FindWindowW(cls.as_ptr(), wide("Conduit").as_ptr());
+    if !primary.is_null() {
+        return primary;
     }
-    DestroyMenu(menu);
+    FindWindowW(null(), wide("Conduit — Rune").as_ptr())
 }
 
 unsafe fn shutdown_control_window() {
-    let existing = FindWindowW(null(), wide("Conduit — Rune").as_ptr());
+    let existing = find_control_window();
     if !existing.is_null() {
         let _ = PostMessageW(existing, WM_CONDUIT_EXIT, 0, 0);
     }
@@ -476,6 +505,7 @@ unsafe fn shutdown_control_window() {
 }
 
 unsafe fn request_exit(hwnd: HWND) {
+    crate::tray_menu::dismiss();
     shutdown_control_window();
     let icon = TRAY_ICON.load(Ordering::Relaxed) as HICON;
     if !icon.is_null() {
@@ -517,7 +547,7 @@ unsafe fn remember_control_process(handle: HANDLE) {
 }
 
 unsafe fn warm_control_background() {
-    let existing = FindWindowW(null(), wide("Conduit — Rune").as_ptr());
+    let existing = find_control_window();
     if !existing.is_null() || control_launch_in_progress() {
         return;
     }
@@ -548,7 +578,7 @@ unsafe fn activate_existing_window(existing: HWND) {
 
 unsafe fn open_control() {
     // Reveal the warm resident Rune window instantaneously (`< 5 ms`).
-    let existing = FindWindowW(null(), wide("Conduit — Rune").as_ptr());
+    let existing = find_control_window();
     if !existing.is_null() {
         activate_existing_window(existing);
         return;
@@ -557,7 +587,7 @@ unsafe fn open_control() {
         // Warm process is mid-boot; wait briefly for its HWND and activate immediately.
         for _ in 0..15 {
             thread::sleep(Duration::from_millis(20));
-            let ready = FindWindowW(null(), wide("Conduit — Rune").as_ptr());
+            let ready = find_control_window();
             if !ready.is_null() {
                 activate_existing_window(ready);
                 return;

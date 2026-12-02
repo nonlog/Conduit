@@ -44,7 +44,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: windows/conduit-rune
-          key: conduit-rune-preview
+          key: conduit-rune
 
       - name: Render native app identity
         shell: pwsh
@@ -70,7 +70,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $binary = 'windows/conduit-rune/target/release/conduit-rune-preview.exe'
+          $binary = 'windows/conduit-rune/target/release/conduit-rune.exe'
           if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
             throw 'Native Rune executable missing'
           }
@@ -85,7 +85,7 @@ jobs:
       - name: Render native desktop acceptance scenes
         shell: pwsh
         timeout-minutes: 10
-        run: ./scripts/snapshot-rune-desktop.ps1 -Executable windows/conduit-rune/target/release/conduit-rune-preview.exe -OutputDir artifacts/rune-visual
+        run: ./scripts/snapshot-rune-desktop.ps1 -Executable windows/conduit-rune/target/release/conduit-rune.exe -OutputDir artifacts/rune-visual
 
       - name: Upload native visual acceptance images
         uses: actions/upload-artifact@v7
@@ -100,7 +100,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path artifacts/rune-preview | Out-Null
-          Copy-Item windows/conduit-rune/target/release/conduit-rune-preview.exe artifacts/rune-preview/
+          Copy-Item windows/conduit-rune/target/release/conduit-rune.exe artifacts/rune-preview/
           Copy-Item windows/conduit-rune/README.md artifacts/rune-preview/README.md
           Copy-Item windows/conduit-daemon/assets/conduit-icon-dark.ico artifacts/rune-preview/
           Copy-Item windows/conduit-daemon/assets/conduit-icon-light.ico artifacts/rune-preview/

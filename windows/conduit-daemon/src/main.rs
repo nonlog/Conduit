@@ -34,6 +34,7 @@ mod status;
 mod toast;
 mod transfer;
 mod tray;
+mod tray_menu;
 mod update;
 mod usb_adb;
 mod verification_code;

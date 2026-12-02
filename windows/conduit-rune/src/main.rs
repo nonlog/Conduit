@@ -26,8 +26,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use surfaces::{PaletteAction, ShelfItem, TimelineFilter, TimelineKind};
 
-const PREVIEW_TITLE: &str = "Conduit Rune Preview";
-const STABLE_TITLE: &str = "Conduit — Rune";
+const PREVIEW_TITLE: &str = "Conduit";
+const STABLE_TITLE: &str = "Conduit";
 const LAUNCH_NOTICE_PREFIX: &str = "rune-launch-error-";
 static HANDLE: OnceLock<AppHandle<Ui>> = OnceLock::new();
 
@@ -7156,8 +7156,9 @@ fn acquire_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
         }
         let is_bg_spawn = has_cli_flag("--background");
         if !is_bg_spawn {
+            let cls: Vec<u16> = "Window Class\0".encode_utf16().collect();
             let title: Vec<u16> = format!("{}\0", window_title()).encode_utf16().collect();
-            let window = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+            let window = unsafe { FindWindowW(cls.as_ptr(), title.as_ptr()) };
             if !window.is_null() {
                 unsafe {
                     let mut pid = 0u32;

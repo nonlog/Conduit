@@ -299,6 +299,29 @@ mod native {
         }
     }
 
+    unsafe fn hide_winit_helper_windows(main_hwnd: HWND) {
+        unsafe {
+            let mut main_pid = 0u32;
+            let _ = GetWindowThreadProcessId(main_hwnd, &mut main_pid);
+            if main_pid == 0 {
+                return;
+            }
+            let cls: Vec<u16> = "Winit Thread Event Target\0".encode_utf16().collect();
+            let mut cur: HWND = std::ptr::null_mut();
+            loop {
+                cur = FindWindowExW(std::ptr::null_mut(), cur, cls.as_ptr(), std::ptr::null());
+                if cur.is_null() {
+                    break;
+                }
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(cur, &mut pid);
+                if pid == main_pid {
+                    ShowWindow(cur, SW_HIDE);
+                }
+            }
+        }
+    }
+
     pub fn install(
         handle: &rune::WindowHandle,
         on_hotkey: fn(HotkeyAction),
@@ -313,8 +336,9 @@ mod native {
                 };
                 let hwnd = raw.hwnd.get() as HWND;
                 if window() == hwnd {
-                    if START_HIDDEN.load(Ordering::Acquire) {
-                        unsafe {
+                    unsafe {
+                        hide_winit_helper_windows(hwnd);
+                        if START_HIDDEN.load(Ordering::Acquire) {
                             ShowWindow(hwnd, SW_HIDE);
                         }
                     }
@@ -341,6 +365,7 @@ mod native {
                         flags |= SWP_HIDEWINDOW;
                     }
                     SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags);
+                    hide_winit_helper_windows(hwnd);
                     if START_HIDDEN.load(Ordering::Acquire) {
                         ShowWindow(hwnd, SW_HIDE);
                     }

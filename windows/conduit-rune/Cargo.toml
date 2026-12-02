@@ -1,9 +1,9 @@
 [package]
-name = "conduit-rune-preview"
-version = "0.1.38"
+name = "conduit-rune"
+version = "0.1.39"
 edition = "2024"
 publish = false
-description = "Experimental native Rune desktop for the Conduit companion"
+description = "Conduit"
 authors = ["Codex <codex@openai.com>"]
 
 [workspace]
