@@ -31,6 +31,7 @@ const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_ROUND: i32 = 2;
 const TME_LEAVE: u32 = 0x0000_0002;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 const DT_LEFT_VCENTER: u32 = 0x0000 | 0x0004 | 0x0020 | 0x0800 | 0x8000;
 const DT_RIGHT_VCENTER: u32 = 0x0002 | 0x0004 | 0x0020 | 0x0800;
@@ -594,8 +595,8 @@ unsafe fn make_font(height_px: i32, weight: i32) -> HFONT {
         0,
         0,
         0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
+        DEFAULT_CHARSET.into(),
+        OUT_DEFAULT_PRECIS.into(),
         0,
         CLEARTYPE_NATURAL_QUALITY,
         0,
@@ -614,8 +615,8 @@ unsafe fn make_font(height_px: i32, weight: i32) -> HFONT {
         0,
         0,
         0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
+        DEFAULT_CHARSET.into(),
+        OUT_DEFAULT_PRECIS.into(),
         0,
         CLEARTYPE_NATURAL_QUALITY,
         0,
@@ -873,7 +874,7 @@ pub unsafe fn show(owner_hwnd: HWND, icon: HICON, model: FlyoutModel) {
     let dark_mode: i32 = if model.light_theme { 0 } else { 1 };
     let _ = DwmSetWindowAttribute(
         hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
         &dark_mode as *const _ as *const _,
         4,
     );
@@ -973,7 +974,7 @@ unsafe extern "system" fn flyout_proc(
             }
             0
         }
-        WM_MOUSELEAVE => {
+        WM_MOUSELEAVE_MSG => {
             let mut changed = false;
             ACTIVE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
