@@ -215,6 +215,22 @@ pub struct PluginSlot {
     pub summary: String,
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct RemoteFileEntry {
+    pub is_dir: bool,
+    pub name: String,
+    pub size: u64,
+    pub rel_path: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct RemoteStorageView {
+    pub current_path: String,
+    pub storage_granted: bool,
+    pub loaded: bool,
+    pub entries: Vec<RemoteFileEntry>,
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
     pub connection: Connection,
@@ -232,6 +248,7 @@ pub struct Snapshot {
     pub elevated: ElevatedStatus,
     pub capabilities: Vec<CapabilityItem>,
     pub plugins: Vec<PluginSlot>,
+    pub remote_storage: RemoteStorageView,
     pub peers: Vec<PeerDevice>,
     pub daemon_available: bool,
 }
@@ -257,6 +274,7 @@ pub const OBSERVED_FILES: &[&str] = &[
     "elevated-status.txt",
     "plugins.tsv",
     "capabilities.tsv",
+    "remote-files.tsv",
     "link-intent.txt",
     "effective-settings.txt",
 ];
@@ -1189,6 +1207,7 @@ pub fn snapshot() -> Snapshot {
                 parsed
             }
         },
+        remote_storage: parse_remote_storage(&bounded(&dir.join("remote-files.tsv"), 64 * 1024)),
         peers,
         daemon_available: daemon_path().is_some(),
     }
@@ -1393,6 +1412,54 @@ pub fn plugin_action(action: &str, id: &str) -> Result<(), String> {
         return Err("Add-on identifier is missing".into());
     }
     daemon_command(&["plugins", action, id.trim()]).map(|_| ())
+}
+
+pub fn plugin_invoke(id: &str, subaction: &str, payload: &str) -> Result<(), String> {
+    let clean_id = id.trim();
+    let clean_sub = subaction.trim();
+    if clean_id.is_empty() || clean_sub.is_empty() {
+        return Err("Add-on command is incomplete".into());
+    }
+    if payload.is_empty() {
+        daemon_command(&["plugins", "invoke", clean_id, clean_sub]).map(|_| ())
+    } else {
+        daemon_command(&["plugins", "invoke", clean_id, clean_sub, payload]).map(|_| ())
+    }
+}
+
+fn parse_remote_storage(raw: &str) -> RemoteStorageView {
+    if raw.trim().is_empty() {
+        return RemoteStorageView::default();
+    }
+    let mut view = RemoteStorageView {
+        loaded: true,
+        ..Default::default()
+    };
+    for line in raw.lines().take(80) {
+        let cols: Vec<_> = line.split('\t').collect();
+        if cols.is_empty() {
+            continue;
+        }
+        if cols[0] == "PATH" {
+            view.current_path = cols.get(1).copied().unwrap_or_default().to_owned();
+            view.storage_granted = cols.get(2).copied().unwrap_or_default() == "1";
+            continue;
+        }
+        if cols.len() >= 4 && (cols[0] == "DIR" || cols[0] == "FILE") {
+            let name = cols[1].trim();
+            let rel_path = cols[3].trim();
+            if name.is_empty() || rel_path.is_empty() {
+                continue;
+            }
+            view.entries.push(RemoteFileEntry {
+                is_dir: cols[0] == "DIR",
+                name: name.to_owned(),
+                size: cols[2].trim().parse::<u64>().unwrap_or(0),
+                rel_path: rel_path.to_owned(),
+            });
+        }
+    }
+    view
 }
 
 pub fn desktop_open_handoff(raw: &str) -> String {

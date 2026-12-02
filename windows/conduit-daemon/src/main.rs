@@ -884,7 +884,8 @@ async fn run() -> Result<()> {
         }
         if command == "plugins" {
             let dir = config_dir()?;
-            let usage = "usage: conduit-daemon plugins <list|enable <id>|disable <id>|start <id>|stop <id>>";
+            let usage =
+                "usage: conduit-daemon plugins <list|enable|disable|start|stop|invoke>";
             let action = args.next().context(usage)?.to_string_lossy().into_owned();
             match action.as_str() {
                 "list" if args.next().is_none() => {
@@ -918,6 +919,17 @@ async fn run() -> Result<()> {
                         }
                         Err(err) => bail!("{err:#}"),
                     }
+                }
+                "invoke" => {
+                    let id = args.next().context(usage)?.to_string_lossy().into_owned();
+                    let subaction = args.next().context(usage)?.to_string_lossy().into_owned();
+                    let payload = args
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let slot = plugins::validate_plugin_id(&id)?;
+                    control::plugin_invoke(slot.id, &subaction, &payload).await?;
+                    println!("Add-on {}: {}", slot.id, subaction);
                 }
                 _ => bail!("{usage}"),
             }
@@ -2901,7 +2913,7 @@ async fn serve(
                         plugin_id: sig.plugin_id,
                         action: sig.action,
                         iroh_alpn: sig.iroh_alpn,
-                        payload: Vec::new(),
+                        payload: sig.payload,
                         timestamp_ms: now_ms(),
                     };
                     session

@@ -130,6 +130,7 @@ pub struct PluginControlSignal {
     pub plugin_id: String,
     pub action: String,
     pub iroh_alpn: String,
+    pub payload: Vec<u8>,
 }
 
 /// A user-shared web page for one peer (or the selected peer when `to` is unset).
@@ -480,16 +481,33 @@ async fn handle(
     }
     if let Some(rest) = request.strip_prefix(PLUGIN_ACTION_COMMAND) {
         let outcome: Result<()> = (|| {
-            let mut fields = rest.splitn(2, '\t');
+            let mut fields = rest.splitn(4, '\t');
             let action = fields.next().unwrap_or_default().trim();
             let plugin_id = fields.next().unwrap_or_default().trim();
+            let subaction = fields.next().unwrap_or_default().trim();
+            let raw_payload = fields.next().unwrap_or_default().replace('\x1f', "\n");
             match action {
                 "refresh" => {
                     plugin_manager.publish_files(&dir)?;
                     let _ = manifest_refresh_tx.send(());
                 }
                 "enable" => {
-                    plugin_manager.set_plugin_enabled(&dir, plugin_id, true)?;
+                    let slot = crate::plugins::validate_plugin_id(plugin_id)?;
+                    plugin_manager.set_plugin_enabled(&dir, slot.id, true)?;
+                    let _ = plugin_control_tx.send(PluginControlSignal {
+                        plugin_id: slot.id.to_owned(),
+                        action: "enable".to_owned(),
+                        iroh_alpn: slot.alpn.to_owned(),
+                        payload: Vec::new(),
+                    });
+                    if slot.id == "cloud-files" {
+                        let _ = plugin_control_tx.send(PluginControlSignal {
+                            plugin_id: slot.id.to_owned(),
+                            action: "list".to_owned(),
+                            iroh_alpn: slot.alpn.to_owned(),
+                            payload: Vec::new(),
+                        });
+                    }
                     let _ = manifest_refresh_tx.send(());
                 }
                 "disable" => {
@@ -499,6 +517,7 @@ async fn handle(
                         plugin_id: slot.id.to_owned(),
                         action: "stop".to_owned(),
                         iroh_alpn: slot.alpn.to_owned(),
+                        payload: Vec::new(),
                     });
                     let _ = manifest_refresh_tx.send(());
                 }
@@ -509,6 +528,7 @@ async fn handle(
                         plugin_id: slot.id.to_owned(),
                         action: "start".to_owned(),
                         iroh_alpn: slot.alpn.to_owned(),
+                        payload: Vec::new(),
                     });
                     let _ = manifest_refresh_tx.send(());
                 }
@@ -519,7 +539,27 @@ async fn handle(
                         plugin_id: slot.id.to_owned(),
                         action: "stop".to_owned(),
                         iroh_alpn: slot.alpn.to_owned(),
+                        payload: Vec::new(),
                     });
+                    let _ = manifest_refresh_tx.send(());
+                }
+                "invoke" => {
+                    let slot = crate::plugins::validate_plugin_id(plugin_id)?;
+                    if subaction.is_empty() || subaction.len() > 48 {
+                        bail!("invalid add-on subaction");
+                    }
+                    plugin_manager.set_plugin_enabled(&dir, slot.id, true)?;
+                    if matches!(subaction, "camera_front" | "camera_back") {
+                        plugin_manager.start_plugin_mode(&dir, slot.id, subaction)?;
+                    } else {
+                        let bytes: Vec<u8> = raw_payload.bytes().take(14 * 1024).collect();
+                        let _ = plugin_control_tx.send(PluginControlSignal {
+                            plugin_id: slot.id.to_owned(),
+                            action: subaction.to_owned(),
+                            iroh_alpn: slot.alpn.to_owned(),
+                            payload: bytes,
+                        });
+                    }
                     let _ = manifest_refresh_tx.send(());
                 }
                 other => bail!("unknown add-on action {other:?}"),
@@ -1068,6 +1108,18 @@ pub async fn plugin_action(action: &str, plugin_id: &str) -> Result<()> {
         plugin_id.replace(['\t', '\n', '\r'], " "),
     );
     simple_command(&command, "add-on action").await
+}
+
+pub async fn plugin_invoke(plugin_id: &str, subaction: &str, payload: &str) -> Result<()> {
+    let clean = payload.replace('\r', "").replace('\t', " ");
+    let encoded_payload = clean.replace('\n', "\x1f");
+    let command = format!(
+        "{PLUGIN_ACTION_COMMAND}invoke\t{}\t{}\t{}",
+        plugin_id.replace(['\t', '\n', '\r'], " "),
+        subaction.replace(['\t', '\n', '\r'], " "),
+        encoded_payload,
+    );
+    simple_command(&command, "add-on command").await
 }
 
 pub async fn share_url(to: Option<&str>, url: &str, title: &str) -> Result<()> {

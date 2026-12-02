@@ -22,6 +22,7 @@ use crate::wire::pb;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const PLUGINS_FILE: &str = "plugins.tsv";
 pub const CAPABILITIES_FILE: &str = "capabilities.tsv";
+pub const REMOTE_FILES_FILE: &str = "remote-files.tsv";
 pub const MAX_PLUGINS: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +212,76 @@ pub fn binary_path_for(dir: &Path, id: &str) -> PathBuf {
         .join(format!("conduit-plugin-{id}.exe"))
 }
 
+pub fn find_scrcpy() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CONDUIT_SCRCPY") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for entry in std::env::split_paths(&path_env) {
+            let candidate = entry.join("scrcpy.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut fallbacks = Vec::new();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let h = PathBuf::from(home);
+        fallbacks.push(h.join("scoop").join("shims").join("scrcpy.exe"));
+        fallbacks.push(
+            h.join("scoop")
+                .join("apps")
+                .join("scrcpy")
+                .join("current")
+                .join("scrcpy.exe"),
+        );
+    }
+    fallbacks.push(PathBuf::from(r"D:\Programs\Scoop\shims\scrcpy.exe"));
+    fallbacks.push(PathBuf::from(
+        r"D:\Programs\Scoop\apps\scrcpy\current\scrcpy.exe",
+    ));
+    fallbacks.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_adb_serial(dir: &Path) -> Result<String> {
+    let msg = "Android platform-tools (adb.exe) not found; install adb first";
+    let adb = crate::usb_adb::find_adb().context(msg)?;
+    let out = Command::new(&adb)
+        .args(["devices", "-l"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("running adb devices")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let devices = crate::usb_adb::parse_devices_output(&stdout);
+    if let Some(usb) = devices.iter().find(|d| d.is_usb && d.state == "device") {
+        return Ok(usb.serial.clone());
+    }
+    if let Some(any) = devices.iter().find(|d| d.state == "device") {
+        return Ok(any.serial.clone());
+    }
+    let cached = elevated::read_cached(dir).target_serial;
+    if !cached.is_empty() && cached.contains(':') {
+        let _ = Command::new(&adb)
+            .args(["connect", &cached])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let retry = Command::new(&adb)
+            .args(["devices", "-l"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("re-checking adb devices")?;
+        let retry_out = String::from_utf8_lossy(&retry.stdout);
+        let refreshed = crate::usb_adb::parse_devices_output(&retry_out);
+        if let Some(dev) = refreshed.iter().find(|d| d.state == "device") {
+            return Ok(dev.serial.clone());
+        }
+    }
+    bail!("No active USB or Wi-Fi debugging device found. Connect via USB or Wi-Fi setup.")
+}
+
 fn verify_sidecar_binary(exe_path: &Path) -> Result<String> {
     if !exe_path.is_file() {
         bail!(
@@ -357,34 +428,99 @@ impl PluginManager {
     }
 
     pub fn start_plugin(&self, dir: &Path, id: &str) -> Result<()> {
+        self.start_plugin_mode(dir, id, "start")
+    }
+
+    pub fn start_plugin_mode(&self, dir: &Path, id: &str, mode: &str) -> Result<()> {
         let slot = validate_plugin_id(id)?;
+        let _ = self.set_plugin_enabled(dir, slot.id, true);
         let exe = binary_path_for(dir, slot.id);
-        let _version = verify_sidecar_binary(&exe)?;
+        if exe.is_file() {
+            let _version = verify_sidecar_binary(&exe)?;
+            {
+                let mut inner = self.lock();
+                Self::reap_finished(&mut inner);
+                if !inner.children.contains_key(slot.id) {
+                    let pipe = pipe_name_for(slot.id);
+                    let child = Command::new(&exe)
+                        .args([
+                            "--pipe",
+                            &pipe,
+                            "--alpn",
+                            slot.alpn,
+                            "--data-dir",
+                            &dir.to_string_lossy(),
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .with_context(|| format!("spawning sidecar {}", exe.display()))?;
+                    inner.children.insert(slot.id.to_owned(), child);
+                }
+            }
+            return self.publish_files(dir);
+        }
+
+        if matches!(slot.id, "telephony-sms" | "cloud-files") {
+            return self.publish_files(dir);
+        }
+
+        let scrcpy_err = "scrcpy.exe is required for screen/camera/input streaming";
+        let scrcpy = find_scrcpy().context(scrcpy_err)?;
+        let serial = resolve_adb_serial(dir)?;
+        let mut cmd = Command::new(&scrcpy);
+        cmd.arg("-s").arg(&serial);
+        match slot.id {
+            "screen-mirror" => {
+                cmd.args(["--window-title", "Conduit · Screen Mirror"]);
+            }
+            "virtual-webcam" => {
+                let facing = if mode == "camera_front" {
+                    "front"
+                } else {
+                    "back"
+                };
+                let title = if facing == "front" {
+                    "Conduit · Phone Camera (Front)"
+                } else {
+                    "Conduit · Phone Camera (Back)"
+                };
+                cmd.args([
+                    "--video-source=camera",
+                    &format!("--camera-facing={facing}"),
+                    "--audio-source=mic",
+                    "--window-title",
+                    title,
+                ]);
+            }
+            "remote-input" => {
+                cmd.args([
+                    "--no-video",
+                    "--no-audio",
+                    "--keyboard=uhid",
+                    "--mouse=uhid",
+                    "--window-title",
+                    "Conduit · Phone Keyboard & Trackpad",
+                ]);
+            }
+            _ => {}
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         {
             let mut inner = self.lock();
             Self::reap_finished(&mut inner);
-            if !inner.enabled.contains(slot.id) {
-                inner.enabled.insert(slot.id.to_owned());
+            if let Some(mut prev) = inner.children.remove(slot.id) {
+                let _ = prev.kill();
+                let _ = prev.wait();
             }
-            if !inner.children.contains_key(slot.id) {
-                let pipe = pipe_name_for(slot.id);
-                let child = Command::new(&exe)
-                    .args([
-                        "--pipe",
-                        &pipe,
-                        "--alpn",
-                        slot.alpn,
-                        "--data-dir",
-                        &dir.to_string_lossy(),
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .with_context(|| format!("spawning sidecar {}", exe.display()))?;
-                inner.children.insert(slot.id.to_owned(), child);
-            }
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("launching {}", scrcpy.display()))?;
+            inner.children.insert(slot.id.to_owned(), child);
         }
         self.publish_files(dir)
     }
@@ -413,12 +549,16 @@ impl PluginManager {
     pub fn rows(&self, dir: &Path) -> Vec<PluginRow> {
         let mut inner = self.lock();
         Self::reap_finished(&mut inner);
+        let has_scrcpy = find_scrcpy().is_some();
         CATALOG
             .iter()
             .map(|slot| {
                 let exe = binary_path_for(dir, slot.id);
-                let installed = exe.is_file();
-                let version = if installed {
+                let sidecar_present = exe.is_file();
+                let builtin_ready =
+                    matches!(slot.id, "telephony-sms" | "cloud-files") || has_scrcpy;
+                let installed = sidecar_present || builtin_ready;
+                let version = if sidecar_present {
                     verify_sidecar_binary(&exe)
                         .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned())
                 } else {
@@ -516,17 +656,21 @@ impl PluginManager {
 
     pub fn handle_remote_control(&self, dir: &Path, ctrl: &pb::PluginControl) -> Result<()> {
         let slot = validate_plugin_id(&ctrl.plugin_id)?;
-        match ctrl.action.trim() {
-            "start" => {
-                let enabled = self.lock().enabled.contains(slot.id);
-                if !enabled {
-                    bail!("add-on {} is disabled on this PC", slot.id);
-                }
-                if binary_path_for(dir, slot.id).is_file() {
-                    self.start_plugin(dir, slot.id)?;
-                } else {
-                    self.publish_files(dir)?;
-                }
+        let act = ctrl.action.trim();
+        match act {
+            "list_reply" if slot.id == "cloud-files" => {
+                std::fs::create_dir_all(dir)?;
+                let body = String::from_utf8_lossy(&ctrl.payload);
+                let capped: String = body.chars().take(32 * 1024).collect();
+                let tmp = dir.join("remote-files.tsv.tmp");
+                std::fs::write(&tmp, capped)?;
+                std::fs::rename(&tmp, dir.join(REMOTE_FILES_FILE))?;
+            }
+            "start" | "camera_front" | "camera_back" => {
+                self.start_plugin_mode(dir, slot.id, act)?;
+            }
+            "enable" => {
+                self.set_plugin_enabled(dir, slot.id, true)?;
             }
             "stop" => {
                 self.stop_plugin(dir, slot.id)?;

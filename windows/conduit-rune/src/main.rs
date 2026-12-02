@@ -251,9 +251,12 @@ struct Ui {
     shelf_items: Vec<ShelfItem>,
     shelf_link: TextEdit,
     timeline_filter: TimelineFilter,
+    doctor_open: bool,
     wireless_open: bool,
     wireless_endpoint: TextEdit,
     wireless_code: TextEdit,
+    dial_number: TextEdit,
+    sms_body: TextEdit,
 }
 
 impl Ui {
@@ -311,9 +314,12 @@ impl Ui {
             shelf_items: Vec::new(),
             shelf_link: TextEdit::new(""),
             timeline_filter: TimelineFilter::All,
+            doctor_open: false,
             wireless_open: false,
             wireless_endpoint: TextEdit::new(""),
             wireless_code: TextEdit::new(""),
+            dial_number: TextEdit::new(""),
+            sms_body: TextEdit::new(""),
         }
     }
 
@@ -756,6 +762,7 @@ impl Ui {
     }
 
     fn run_doctor(&mut self) {
+        self.doctor_open = true;
         self.operation_as(
             "Running Connection Doctor",
             "Connection Doctor finished",
@@ -764,21 +771,21 @@ impl Ui {
     }
 
     fn refresh_usb_adb(&mut self) {
-        self.operation_as("Checking USB ADB", "USB ADB status refreshed", || {
+        self.operation_as("Checking USB cable", "USB cable status refreshed", || {
             bridge::usb_status()
         });
     }
 
     fn setup_usb_tunnel(&mut self) {
         self.operation_as(
-            "Setting up USB ADB tunnel",
-            "USB ADB tunnel active on tcp:41112",
+            "Setting up USB cable link",
+            "USB cable link ready",
             || bridge::usb_setup(),
         );
     }
 
     fn clear_usb_tunnel(&mut self) {
-        self.operation_as("Removing USB ADB tunnel", "USB ADB tunnel removed", || {
+        self.operation_as("Disconnecting USB link", "USB cable link disconnected", || {
             bridge::usb_clear()
         });
     }
@@ -1078,6 +1085,19 @@ impl Ui {
             _ => ("Stopping add-on", "Add-on stopped"),
         };
         self.operation_as(msg, done, move || bridge::plugin_action(action, &id));
+    }
+
+    fn invoke_plugin(
+        &mut self,
+        id: &'static str,
+        subaction: &'static str,
+        payload: String,
+        busy_msg: &'static str,
+        done_msg: &'static str,
+    ) {
+        self.operation_as(busy_msg, done_msg, move || {
+            bridge::plugin_invoke(id, subaction, &payload)
+        });
     }
 
     fn execute_palette_action(&mut self, action: PaletteAction) {
@@ -3552,6 +3572,24 @@ fn settings(ui: &Ui, paint: Paint) -> El {
 }
 
 fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
+    let has_checks = !ui.snap.doctor_checks.is_empty();
+    let mut doctor_btns = row().gap(6.0).center_y();
+    if has_checks {
+        doctor_btns = doctor_btns.child(button(
+            "toggle-doctor",
+            if ui.doctor_open { "Hide" } else { "Show" },
+            paint,
+            false,
+            |ui| ui.doctor_open = !ui.doctor_open,
+        ));
+    }
+    doctor_btns = doctor_btns.child(button(
+        "run-doctor",
+        "Run check",
+        paint,
+        !has_checks,
+        |ui| ui.run_doctor(),
+    ));
     let mut doctor_col = col().w_full().gap(8.0).child(
         row()
             .w_full()
@@ -3566,13 +3604,23 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
                         paint,
                     )),
             )
-            .child(button("run-doctor", "Run check", paint, false, |ui| {
-                ui.run_doctor()
-            })),
+            .child(doctor_btns),
     );
-    if ui.snap.doctor_checks.is_empty() {
+    if !has_checks {
         doctor_col = doctor_col.child(muted(
             "No diagnostics run yet. Click Run check whenever LAN or Relay behaves unexpectedly.",
+            paint,
+        ));
+    } else if !ui.doctor_open {
+        let ok_count = ui
+            .snap
+            .doctor_checks
+            .iter()
+            .filter(|c| c.severity == "ok")
+            .count();
+        let total = ui.snap.doctor_checks.len();
+        doctor_col = doctor_col.child(muted(
+            format!("{ok_count}/{total} checks passed · Click Show to view details"),
             paint,
         ));
     } else {
@@ -4714,19 +4762,222 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     ui.run_plugin_action(verb, target);
                 },
             ));
-            if installed || running {
-                actions = actions.child(button(
-                    format!("plugin-run-{}", slot.id),
-                    if running { "Stop" } else { "Open" },
-                    paint,
-                    running,
-                    move |ui| {
-                        let target = run_id.clone();
-                        let verb = if running { "stop" } else { "start" };
-                        ui.run_plugin_action(verb, target);
-                    },
-                ));
+            match slot.id.as_str() {
+                "screen-mirror" if installed || running => {
+                    actions = actions.child(button(
+                        format!("plugin-run-{}", slot.id),
+                        if running { "Stop" } else { "Mirror" },
+                        paint,
+                        running,
+                        move |ui| {
+                            let target = run_id.clone();
+                            let verb = if running { "stop" } else { "start" };
+                            ui.run_plugin_action(verb, target);
+                        },
+                    ));
+                }
+                "virtual-webcam" if installed || running => {
+                    if running {
+                        actions = actions.child(button(
+                            "plugin-run-virtual-webcam",
+                            "Stop",
+                            paint,
+                            true,
+                            move |ui| ui.run_plugin_action("stop", run_id.clone()),
+                        ));
+                    } else {
+                        actions = actions
+                            .child(button("plugin-cam-back", "Back cam", paint, false, |ui| {
+                                ui.invoke_plugin(
+                                    "virtual-webcam",
+                                    "camera_back",
+                                    String::new(),
+                                    "Starting back camera",
+                                    "Phone back camera opened",
+                                );
+                            }))
+                            .child(button("plugin-cam-front", "Front cam", paint, false, |ui| {
+                                ui.invoke_plugin(
+                                    "virtual-webcam",
+                                    "camera_front",
+                                    String::new(),
+                                    "Starting front camera",
+                                    "Phone front camera opened",
+                                );
+                            }));
+                    }
+                }
+                "remote-input" if installed || running => {
+                    actions = actions.child(button(
+                        format!("plugin-run-{}", slot.id),
+                        if running { "Stop" } else { "Trackpad" },
+                        paint,
+                        running,
+                        move |ui| {
+                            let target = run_id.clone();
+                            let verb = if running { "stop" } else { "start" };
+                            ui.run_plugin_action(verb, target);
+                        },
+                    ));
+                }
+                "cloud-files" => {
+                    let browse_btn = button("plugin-browse-files", "Browse", paint, false, |ui| {
+                        ui.invoke_plugin(
+                            "cloud-files",
+                            "list",
+                            String::new(),
+                            "Loading phone folders",
+                            "Phone folders updated",
+                        );
+                    });
+                    actions = actions.child(browse_btn);
+                }
+                _ => {}
             }
+            let extra_controls = if !enabled {
+                el()
+            } else if slot.id == "remote-input" {
+                row()
+                    .w_full()
+                    .gap(5.0)
+                    .center_y()
+                    .child(button("media-prev", "Prev", paint, false, |ui| {
+                        ui.invoke_plugin(
+                            "remote-input",
+                            "media",
+                            "prev".into(),
+                            "Previous track",
+                            "Previous track sent",
+                        );
+                    }))
+                    .child(button("media-play", "Play / Pause", paint, false, |ui| {
+                        ui.invoke_plugin(
+                            "remote-input",
+                            "media",
+                            "play_pause".into(),
+                            "Toggling playback",
+                            "Playback toggled",
+                        );
+                    }))
+                    .child(button("media-next", "Next", paint, false, |ui| {
+                        ui.invoke_plugin(
+                            "remote-input",
+                            "media",
+                            "next".into(),
+                            "Next track",
+                            "Next track sent",
+                        );
+                    }))
+                    .child(button("vol-down", "Vol -", paint, false, |ui| {
+                        ui.invoke_plugin(
+                            "remote-input",
+                            "volume",
+                            "down".into(),
+                            "Lowering volume",
+                            "Phone volume lowered",
+                        );
+                    }))
+                    .child(button("vol-up", "Vol +", paint, false, |ui| {
+                        ui.invoke_plugin(
+                            "remote-input",
+                            "volume",
+                            "up".into(),
+                            "Raising volume",
+                            "Phone volume raised",
+                        );
+                    }))
+            } else if slot.id == "telephony-sms" {
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .role("textbox")
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .h(32.0)
+                                    .px(10.0)
+                                    .center_y()
+                                    .radius(8.0)
+                                    .continuous_corners()
+                                    .fill(paint.inset)
+                                    .child(
+                                        text_input(&ui.dial_number, type_::BODY)
+                                            .key("telephony-number-input")
+                                            .w_full()
+                                            .single_line()
+                                            .placeholder("Phone number", paint.subdued)
+                                            .color(paint.t.text)
+                                            .caret(paint.accent, paint.accent.alpha(0.22))
+                                            .on_edit(|ui: &mut Ui| &mut ui.dial_number),
+                                    ),
+                            )
+                            .child(button("telephony-dial", "Dial", paint, true, |ui| {
+                                let num = ui.dial_number.text.trim().to_owned();
+                                if num.is_empty() {
+                                    ui.show_notice("Enter a phone number first", NoticeKind::Error);
+                                } else {
+                                    ui.invoke_plugin(
+                                        "telephony-sms",
+                                        "dial",
+                                        num,
+                                        "Opening phone dialer",
+                                        "Dialer opened on your phone",
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .role("textbox")
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .h(32.0)
+                                    .px(10.0)
+                                    .center_y()
+                                    .radius(8.0)
+                                    .continuous_corners()
+                                    .fill(paint.inset)
+                                    .child(
+                                        text_input(&ui.sms_body, type_::BODY)
+                                            .key("telephony-sms-input")
+                                            .w_full()
+                                            .single_line()
+                                            .placeholder("SMS message text", paint.subdued)
+                                            .color(paint.t.text)
+                                            .caret(paint.accent, paint.accent.alpha(0.22))
+                                            .on_edit(|ui: &mut Ui| &mut ui.sms_body),
+                                    ),
+                            )
+                            .child(button("telephony-sms", "Compose SMS", paint, false, |ui| {
+                                let num = ui.dial_number.text.trim().to_owned();
+                                let msg = ui.sms_body.text.trim().to_owned();
+                                if num.is_empty() {
+                                    ui.show_notice("Enter a phone number first", NoticeKind::Error);
+                                } else {
+                                    ui.invoke_plugin(
+                                        "telephony-sms",
+                                        "sms",
+                                        format!("{num}\n{msg}"),
+                                        "Opening SMS composer on phone",
+                                        "SMS composer opened on your phone",
+                                    );
+                                }
+                            })),
+                    )
+            } else {
+                el()
+            };
             let glyph = plugin_glyph(&slot.id);
             let card_tile = col()
                 .key(format!("plugin-row-{}", slot.id))
@@ -4769,6 +5020,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                         ),
                 )
                 .child(muted(clean_summary, paint).max_lines(2))
+                .child(extra_controls)
                 .child(
                     row()
                         .w_full()
@@ -4952,13 +5204,195 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
             .child(pillar_rows),
     );
 
+    let cloud_enabled = ui
+        .snap
+        .plugins
+        .iter()
+        .any(|p| p.id == "cloud-files" && p.enabled);
+    let storage_card = if cloud_enabled {
+        remote_storage_card(ui, paint)
+    } else {
+        el()
+    };
+
     col()
         .key("extensions")
         .w_full()
         .gap(16.0)
         .child(elevated_card)
         .child(plugins_card)
+        .child(storage_card)
         .child(capabilities_card)
+}
+
+fn remote_storage_card(ui: &Ui, paint: Paint) -> El {
+    let rs = &ui.snap.remote_storage;
+    let cur = rs.current_path.clone();
+    let parent_path = cur
+        .rsplit_once('/')
+        .map(|(p, _)| p.to_owned())
+        .unwrap_or_default();
+
+    let mut nav_bar = row().w_full().gap(6.0).center_y();
+    for (label, target) in [
+        ("Storage root", ""),
+        ("Download", "Download"),
+        ("DCIM", "DCIM"),
+        ("Pictures", "Pictures"),
+        ("Documents", "Documents"),
+    ] {
+        let path_str = target.to_owned();
+        let active = cur == target;
+        let jump_id = if target.is_empty() { "root" } else { target };
+        let jump_key = format!("rs-jump-{jump_id}");
+        nav_bar = nav_bar.child(button(jump_key, label, paint, active, move |ui| {
+            ui.invoke_plugin(
+                "cloud-files",
+                "list",
+                path_str.clone(),
+                "Opening phone folder",
+                "Phone folder loaded",
+            );
+        }));
+    }
+    if !cur.is_empty() {
+        let up = parent_path;
+        nav_bar = nav_bar.child(button("rs-up", "Up", paint, false, move |ui| {
+            ui.invoke_plugin(
+                "cloud-files",
+                "list",
+                up.clone(),
+                "Opening parent folder",
+                "Folder loaded",
+            );
+        }));
+    }
+
+    let mut list_col = col().w_full().gap(6.0);
+    if !rs.loaded {
+        list_col = list_col.child(muted(
+            "Click Browse or choose a folder shortcut above to list files on your connected phone.",
+            paint,
+        ));
+    } else if rs.entries.is_empty() {
+        let msg = if !rs.storage_granted {
+            "Folder appears empty or needs storage access — click Unlock phone access above or Grant folder access on your phone."
+        } else {
+            "This folder is empty."
+        };
+        list_col = list_col.child(muted(msg, paint));
+    } else {
+        for (idx, entry) in rs.entries.iter().take(24).enumerate() {
+            let rel = entry.rel_path.clone();
+            let is_dir = entry.is_dir;
+            let meta_label = if is_dir {
+                "Folder".to_owned()
+            } else {
+                byte_size(entry.size)
+            };
+            let act_key = format!("rs-act-{idx}");
+            let act_label = if is_dir { "Open" } else { "Save to PC" };
+            list_col = list_col.child(
+                row()
+                    .key(format!("rs-entry-{idx}"))
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(10.0)
+                    .px(12.0)
+                    .py(7.0)
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(paint.block)
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(9.0)
+                            .center_y()
+                            .child(
+                                icon(
+                                    if is_dir {
+                                        &icons::FOLDER
+                                    } else {
+                                        &icons::FILE_TEXT
+                                    },
+                                    16.0,
+                                )
+                                .color(if is_dir { paint.accent } else { paint.subdued }),
+                            )
+                            .child(
+                                text(&entry.name)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .font(rune::TextStyle::new(12.5, 560.0))
+                                    .color(paint.t.text)
+                                    .truncate_middle(),
+                            )
+                            .child(
+                                text(meta_label)
+                                    .font(rune::TextStyle::new(11.0, 450.0))
+                                    .color(paint.faint),
+                            ),
+                    )
+                    .child(button(act_key, act_label, paint, !is_dir, move |ui| {
+                        if is_dir {
+                            ui.invoke_plugin(
+                                "cloud-files",
+                                "list",
+                                rel.clone(),
+                                "Opening folder",
+                                "Phone folder loaded",
+                            );
+                        } else {
+                            ui.invoke_plugin(
+                                "cloud-files",
+                                "pull",
+                                rel.clone(),
+                                "Downloading file from phone",
+                                "Transfer started — check Transfers",
+                            );
+                        }
+                    })),
+            );
+        }
+    }
+
+    let refresh_cur = cur.clone();
+    card(
+        "extensions-remote-storage",
+        paint,
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(section_heading(
+                        &icons::FOLDER,
+                        "Phone folders",
+                        if cur.is_empty() {
+                            "Internal storage (/storage/emulated/0)"
+                        } else {
+                            cur.as_str()
+                        },
+                        paint,
+                    ))
+                    .child(button("rs-refresh", "Refresh", paint, false, move |ui| {
+                        ui.invoke_plugin(
+                            "cloud-files",
+                            "list",
+                            refresh_cur.clone(),
+                            "Refreshing phone folder",
+                            "Phone folder refreshed",
+                        );
+                    })),
+            )
+            .child(nav_bar)
+            .child(list_col),
+    )
 }
 
 fn content(ui: &Ui, paint: Paint, compact: bool) -> El {

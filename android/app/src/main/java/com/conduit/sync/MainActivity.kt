@@ -1169,7 +1169,32 @@ private fun SettingsTab(
         item {
             val ctx = LocalContext.current
             var doctorRunning by androidx.compose.runtime.remember { mutableStateOf(false) }
+            var doctorExpanded by rememberSaveable { mutableStateOf(false) }
             var doctorChecks by androidx.compose.runtime.remember { mutableStateOf<List<DoctorCheck>>(emptyList()) }
+            val runDoctorNow = {
+                if (!doctorRunning) {
+                    doctorRunning = true
+                    val enabledListeners =
+                        android.provider.Settings.Secure.getString(
+                            ctx.contentResolver,
+                            "enabled_notification_listeners",
+                        ).orEmpty()
+                    val notifGranted = enabledListeners.contains(ctx.packageName)
+                    ConnectionDoctor.runAsync(
+                        context = ctx,
+                        linkState = LinkStatus.state,
+                        linkPath = LinkStatus.path,
+                        paired = pairedDeviceId != null || devices.isNotEmpty(),
+                        batteryOptimizationIgnored = batteryOptimizationIgnored,
+                        notificationAccessGranted = notifGranted,
+                        clipboardMode = clipboardMode,
+                    ) { checks ->
+                        doctorChecks = checks
+                        doctorExpanded = true
+                        doctorRunning = false
+                    }
+                }
+            }
             val updateSnap = UpdateState.snapshot
             ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth()) {
@@ -1191,29 +1216,27 @@ private fun SettingsTab(
                             },
                         onClick = {
                             if (!doctorRunning) {
-                                doctorRunning = true
-                                val enabledListeners =
-                                    android.provider.Settings.Secure.getString(
-                                        ctx.contentResolver,
-                                        "enabled_notification_listeners",
-                                    ).orEmpty()
-                                val notifGranted = enabledListeners.contains(ctx.packageName)
-                                ConnectionDoctor.runAsync(
-                                    context = ctx,
-                                    linkState = LinkStatus.state,
-                                    linkPath = LinkStatus.path,
-                                    paired = pairedDeviceId != null || devices.isNotEmpty(),
-                                    batteryOptimizationIgnored = batteryOptimizationIgnored,
-                                    notificationAccessGranted = notifGranted,
-                                    clipboardMode = clipboardMode,
-                                ) { checks ->
-                                    doctorChecks = checks
-                                    doctorRunning = false
+                                if (doctorChecks.isEmpty()) {
+                                    runDoctorNow()
+                                } else {
+                                    doctorExpanded = !doctorExpanded
                                 }
                             }
                         },
+                        trailing = {
+                            StatusPill(
+                                text =
+                                    when {
+                                        doctorRunning -> "..."
+                                        doctorChecks.isEmpty() -> "Check"
+                                        doctorExpanded -> "Hide"
+                                        else -> "Show"
+                                    },
+                                active = doctorChecks.isEmpty() || doctorExpanded,
+                            )
+                        },
                     )
-                    if (doctorChecks.isNotEmpty()) {
+                    if (doctorChecks.isNotEmpty() && doctorExpanded) {
                         ExpressiveBlock(
                             modifier =
                                 Modifier
@@ -1257,6 +1280,24 @@ private fun SettingsTab(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
+                                    }
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Surface(
+                                        onClick = { runDoctorNow() },
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                    ) {
+                                        Text(
+                                            text = "Re-check",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        )
                                     }
                                 }
                             }
@@ -1613,11 +1654,24 @@ internal fun ElevatedModeAndExtensionsCard() {
                     }
                 }
                 slots.forEachIndexed { index, slot ->
+                    val sendPluginCmd = { act: String, payload: String, toastMsg: String ->
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        runCatching {
+                            ctx.startService(
+                                Intent(ctx, SyncService::class.java)
+                                    .setAction(ACTION_PLUGIN_CONTROL)
+                                    .putExtra(EXTRA_PLUGIN_ID, slot.spec.id)
+                                    .putExtra(EXTRA_PLUGIN_ACTION, act)
+                                    .putExtra(EXTRA_PLUGIN_PAYLOAD, payload),
+                            )
+                        }
+                        Toast.makeText(ctx, toastMsg, Toast.LENGTH_SHORT).show()
+                    }
                     val statusPrefix =
                         when {
-                            slot.running -> "Active · "
-                            slot.installed && slot.desktopReady -> "Ready on phone & PC · "
-                            slot.desktopReady -> "Ready on PC · "
+                            slot.desktopRunning || slot.running -> "Running on PC · "
+                            slot.enabled && slot.desktopReady -> "Ready · "
+                            slot.desktopReady -> "Available on PC · "
                             else -> ""
                         }
                     SwitchPreferenceRow(
@@ -1629,13 +1683,200 @@ internal fun ElevatedModeAndExtensionsCard() {
                             Settings.setAddonEnabled(slot.spec.id, next)
                             refreshTick++
                             runCatching {
-                                ctx.startService(
-                                    Intent(ctx, SyncService::class.java)
-                                        .setAction(ACTION_REFRESH_CAPABILITIES),
-                                )
+                                if (!next) {
+                                    ctx.startService(
+                                        Intent(ctx, SyncService::class.java)
+                                            .setAction(ACTION_PLUGIN_CONTROL)
+                                            .putExtra(EXTRA_PLUGIN_ID, slot.spec.id)
+                                            .putExtra(EXTRA_PLUGIN_ACTION, "stop"),
+                                    )
+                                } else if (slot.spec.id == "cloud-files") {
+                                    ctx.startService(
+                                        Intent(ctx, SyncService::class.java)
+                                            .setAction(ACTION_PLUGIN_CONTROL)
+                                            .putExtra(EXTRA_PLUGIN_ID, "cloud-files")
+                                            .putExtra(EXTRA_PLUGIN_ACTION, "push_root"),
+                                    )
+                                } else {
+                                    ctx.startService(
+                                        Intent(ctx, SyncService::class.java)
+                                            .setAction(ACTION_REFRESH_CAPABILITIES),
+                                    )
+                                }
                             }
                         },
                     )
+                    if (slot.enabled) {
+                        androidx.compose.foundation.layout.FlowRow(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 54.dp, end = 18.dp, bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            when (slot.spec.id) {
+                                "screen-mirror" -> {
+                                    Surface(
+                                        onClick = { sendPluginCmd("start", "", "Opening Screen Mirror on PC...") },
+                                        shape = CircleShape,
+                                        color = c.primaryContainer,
+                                    ) {
+                                        Text(
+                                            "Open mirror on PC",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = c.onPrimaryContainer,
+                                        )
+                                    }
+                                    if (slot.desktopRunning || slot.running) {
+                                        Surface(
+                                            onClick = { sendPluginCmd("stop", "", "Stopping Screen Mirror...") },
+                                            shape = CircleShape,
+                                            color = c.secondaryContainer,
+                                        ) {
+                                            Text(
+                                                "Stop",
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = c.onSecondaryContainer,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                "virtual-webcam" -> {
+                                    Surface(
+                                        onClick = { sendPluginCmd("start", "", "Streaming back camera to PC...") },
+                                        shape = CircleShape,
+                                        color = c.primaryContainer,
+                                    ) {
+                                        Text(
+                                            "Back camera -> PC",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = c.onPrimaryContainer,
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = { sendPluginCmd("camera_front", "", "Streaming front camera to PC...") },
+                                        shape = CircleShape,
+                                        color = c.secondaryContainer,
+                                    ) {
+                                        Text(
+                                            "Front camera -> PC",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = c.onSecondaryContainer,
+                                        )
+                                    }
+                                    if (slot.desktopRunning || slot.running) {
+                                        Surface(
+                                            onClick = { sendPluginCmd("stop", "", "Stopping camera stream...") },
+                                            shape = CircleShape,
+                                            color = c.surfaceContainerHighest,
+                                        ) {
+                                            Text(
+                                                "Stop",
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = c.onSurface,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                "telephony-sms" -> {
+                                    Surface(
+                                        onClick = {
+                                            runCatching {
+                                                ctx.startActivity(
+                                                    Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                                )
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        color = c.secondaryContainer,
+                                    ) {
+                                        Text(
+                                            "Phone dialer ready · Dial or text from Conduit on PC",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = c.onSecondaryContainer,
+                                        )
+                                    }
+                                }
+
+                                "remote-input" -> {
+                                    Surface(
+                                        onClick = { sendPluginCmd("start", "", "Opening keyboard & trackpad on PC...") },
+                                        shape = CircleShape,
+                                        color = c.primaryContainer,
+                                    ) {
+                                        Text(
+                                            "Open trackpad on PC",
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = c.onPrimaryContainer,
+                                        )
+                                    }
+                                    if (slot.desktopRunning || slot.running) {
+                                        Surface(
+                                            onClick = { sendPluginCmd("stop", "", "Closing trackpad on PC...") },
+                                            shape = CircleShape,
+                                            color = c.secondaryContainer,
+                                        ) {
+                                            Text(
+                                                "Stop",
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = c.onSecondaryContainer,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                "cloud-files" -> {
+                                    val allFiles = PluginBoundary.hasAllFilesAccess()
+                                    if (!allFiles && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        Surface(
+                                            onClick = {
+                                                runCatching {
+                                                    ctx.startActivity(
+                                                        Intent(
+                                                            AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                                            Uri.parse("package:${ctx.packageName}"),
+                                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                                    )
+                                                }
+                                            },
+                                            shape = CircleShape,
+                                            color = c.primaryContainer,
+                                        ) {
+                                            Text(
+                                                "Grant folder access",
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = c.onPrimaryContainer,
+                                            )
+                                        }
+                                    } else {
+                                        Surface(
+                                            onClick = { sendPluginCmd("push_root", "", "Synced folder list to PC") },
+                                            shape = CircleShape,
+                                            color = c.primaryContainer,
+                                        ) {
+                                            Text(
+                                                "Refresh folders on PC",
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = c.onPrimaryContainer,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (index < slots.lastIndex) {
                         SettingsDivider()
                     }

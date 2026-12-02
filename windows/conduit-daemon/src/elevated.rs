@@ -448,7 +448,7 @@ pub fn grant(dir: &Path, explicit_serial: Option<&str>) -> Result<ElevatedSnapsh
         ],
     );
 
-    // 2. Background clipboard read AppOp + Clipboard overlay suppression where supported.
+    // 2. Background clipboard read AppOp + All-files storage access for Remote Storage Browse.
     let _ = run_adb(
         &adb,
         &[
@@ -460,6 +460,20 @@ pub fn grant(dir: &Path, explicit_serial: Option<&str>) -> Result<ElevatedSnapsh
             "set",
             ANDROID_PACKAGE,
             "READ_CLIPBOARD_IN_BACKGROUND",
+            "allow",
+        ],
+    );
+    let _ = run_adb(
+        &adb,
+        &[
+            "-s",
+            s,
+            "shell",
+            "cmd",
+            "appops",
+            "set",
+            ANDROID_PACKAGE,
+            "MANAGE_EXTERNAL_STORAGE",
             "allow",
         ],
     );

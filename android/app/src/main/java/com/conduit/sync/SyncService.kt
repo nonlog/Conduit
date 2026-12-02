@@ -256,6 +256,7 @@ const val ACTION_REFRESH_CAPABILITIES = "com.conduit.sync.REFRESH_CAPABILITIES"
 const val ACTION_PLUGIN_CONTROL = "com.conduit.sync.PLUGIN_CONTROL"
 const val EXTRA_PLUGIN_ID = "plugin_id"
 const val EXTRA_PLUGIN_ACTION = "plugin_action"
+const val EXTRA_PLUGIN_PAYLOAD = "plugin_payload"
 const val EXTRA_FEATURE = "feature"
 const val FEATURE_NOTIFICATIONS = "notifications"
 const val FEATURE_CLIPBOARD = "clipboard"
@@ -1155,7 +1156,7 @@ class SyncService : Service() {
                     override fun onPluginControl(control: PluginControl) {
                         queueIo.execute {
                             if (!destroyed) {
-                                PluginBoundary.dispatchControl(this@SyncService, control)
+                                PluginBoundary.dispatchControl(this@SyncService, control, link)
                                 link.sendCapabilityManifest(PluginBoundary.buildManifest(this@SyncService))
                             }
                         }
@@ -1336,7 +1337,7 @@ class SyncService : Service() {
                 onPluginControl = { _, peerLink, ctrl ->
                     queueIo.execute {
                         if (!destroyed) {
-                            PluginBoundary.dispatchControl(this, ctrl)
+                            PluginBoundary.dispatchControl(this, ctrl, peerLink)
                             peerLink.sendCapabilityManifest(PluginBoundary.buildManifest(this))
                         }
                     }
@@ -1601,24 +1602,43 @@ class SyncService : Service() {
 
             intent?.action == ACTION_PLUGIN_CONTROL -> {
                 val pluginId = intent.getStringExtra(EXTRA_PLUGIN_ID).orEmpty()
-                val action = intent.getStringExtra(EXTRA_PLUGIN_ACTION).orEmpty()
+                val action = intent.getStringExtra(EXTRA_PLUGIN_ACTION).orEmpty().trim()
+                val payloadRaw = intent.getStringExtra(EXTRA_PLUGIN_PAYLOAD).orEmpty()
                 val spec = PluginBoundary.specFor(pluginId)
-                if (spec != null && action in setOf("start", "stop", "status")) {
+                if (spec != null && action.isNotEmpty() && action.length <= 48) {
                     queueIo.execute {
                         if (!destroyed) {
-                            val ctrl =
-                                PluginControl
-                                    .newBuilder()
-                                    .setPluginId(spec.id)
-                                    .setAction(action)
-                                    .setIrohAlpn(spec.alpn)
-                                    .setTimestampMs(System.currentTimeMillis())
-                                    .build()
-                            PluginBoundary.dispatchControl(this, ctrl)
-                            val manifest = PluginBoundary.buildManifest(this)
-                            connectedLinks().forEach { (_, peerLink) ->
-                                peerLink.sendPluginControl(ctrl)
-                                peerLink.sendCapabilityManifest(manifest)
+                            if (spec.id == "cloud-files" && action == "push_root") {
+                                val tsv = PluginBoundary.buildStorageListingTsv("")
+                                val reply =
+                                    PluginControl
+                                        .newBuilder()
+                                        .setPluginId("cloud-files")
+                                        .setAction("list_reply")
+                                        .setIrohAlpn(spec.alpn)
+                                        .setPayload(com.google.protobuf.ByteString.copyFromUtf8(tsv))
+                                        .setTimestampMs(System.currentTimeMillis())
+                                        .build()
+                                val manifest = PluginBoundary.buildManifest(this)
+                                connectedLinks().forEach { (_, peerLink) ->
+                                    peerLink.sendPluginControl(reply)
+                                    peerLink.sendCapabilityManifest(manifest)
+                                }
+                            } else {
+                                val ctrl =
+                                    PluginControl
+                                        .newBuilder()
+                                        .setPluginId(spec.id)
+                                        .setAction(action)
+                                        .setIrohAlpn(spec.alpn)
+                                        .setPayload(com.google.protobuf.ByteString.copyFromUtf8(payloadRaw.take(14 * 1024)))
+                                        .setTimestampMs(System.currentTimeMillis())
+                                        .build()
+                                val manifest = PluginBoundary.buildManifest(this)
+                                connectedLinks().forEach { (_, peerLink) ->
+                                    peerLink.sendPluginControl(ctrl)
+                                    peerLink.sendCapabilityManifest(manifest)
+                                }
                             }
                         }
                     }

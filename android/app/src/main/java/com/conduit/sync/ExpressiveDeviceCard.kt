@@ -188,26 +188,30 @@ internal fun ExpressiveDeviceCard(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (paired && cleanPath.isNotEmpty()) {
-                                    StatusPill(cleanPath, active = false)
+                            val subStatus =
+                                when {
+                                    allPaused -> "Paused"
+                                    linked -> ""
+                                    pairing -> "Pairing"
+                                    paired -> "Offline"
+                                    else -> "Tap + to pair"
                                 }
-                                Text(
-                                    when {
-                                        allPaused -> "Sync paused"
-                                        linked -> "Encrypted sync active"
-                                        pairing -> "Waiting for approval"
-                                        paired -> "Ready to reconnect"
-                                        else -> "Tap + to pair your computer"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = c.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            if ((paired && cleanPath.isNotEmpty()) || subStatus.isNotEmpty()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (paired && cleanPath.isNotEmpty()) {
+                                        StatusPill(cleanPath, active = false)
+                                    }
+                                    if (subStatus.isNotEmpty()) {
+                                        Text(
+                                            subStatus,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = c.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                             }
                         }
                         val description =

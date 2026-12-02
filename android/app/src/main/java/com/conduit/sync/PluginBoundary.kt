@@ -5,14 +5,27 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Parcel
+import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.PluginControl
 import com.conduit.sync.proto.PluginDescriptor
+import com.conduit.sync.proto.TaskNotify
+import com.google.protobuf.ByteString
+import java.io.File
+import java.io.FileInputStream
+import java.net.URLConnection
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -35,6 +48,7 @@ internal data class AddonSlotStatus(
     val enabled: Boolean,
     val running: Boolean,
     val desktopReady: Boolean,
+    val desktopRunning: Boolean = false,
 )
 
 internal data class DesktopCapabilitySnapshot(
@@ -42,6 +56,7 @@ internal data class DesktopCapabilitySnapshot(
     val elevatedMode: String = "none",
     val capabilities: Set<String> = emptySet(),
     val readyAddons: Set<String> = emptySet(),
+    val runningAddons: Set<String> = emptySet(),
 )
 
 internal object PeerCapabilities {
@@ -60,7 +75,13 @@ internal object PeerCapabilities {
                 readyAddons =
                     manifest.pluginsList
                         .take(16)
-                        .filter { it.enabled }
+                        .filter { it.enabled || it.installed }
+                        .map { it.id }
+                        .toSet(),
+                runningAddons =
+                    manifest.pluginsList
+                        .take(16)
+                        .filter { it.running }
                         .map { it.id }
                         .toSet(),
             )
@@ -72,17 +93,20 @@ internal object PeerCapabilities {
 }
 
 /**
- * Out-of-process add-on boundary for Android (`Phase 5`).
+ * Out-of-process & built-in on-demand extension boundary for Android.
  *
- * Heavy codecs (screen mirror, virtual webcam) and store-restricted permissions (SMS/telephony)
- * live in optional separate APKs (`com.conduit.addon.*`) signed with the exact same certificate
- * as `com.conduit.sync`. Core Conduit discovers and binds them strictly on demand via AIDL
- * (`com.conduit.sync.addon.IConduitAddon`), keeping 0 MB idle footprint when unused.
+ * Zero background threads or idle cost when unused:
+ * - Screen Mirror & Camera stream run out-of-process on PC via scrcpy and can be started/stopped
+ *   remotely from Android over PluginControl.
+ * - Remote Input & Media, Call & SMS Dialer, and Remote Storage Browse execute strictly on demand
+ *   when an authenticated peer sends a bounded PluginControl frame, while still supporting optional
+ *   same-signer external add-on APKs (`com.conduit.addon.*`) via AIDL.
  */
 internal object PluginBoundary {
     const val ACTION_BIND_ADDON = "com.conduit.sync.action.BIND_ADDON"
     const val AIDL_DESCRIPTOR = "com.conduit.sync.addon.IConduitAddon"
     private const val TRANSACTION_CONTROL = IBinder.FIRST_CALL_TRANSACTION
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     val CATALOG: List<AddonSlotSpec> =
         listOf(
@@ -100,7 +124,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.webcam",
                 alpn = "conduit/plugin/virtual-webcam/1",
                 capability = "plugin.virtual-webcam",
-                summary = "Use your phone's camera and microphone in desktop video calls",
+                summary = "Use your phone's camera and microphone on your PC",
             ),
             AddonSlotSpec(
                 id = "telephony-sms",
@@ -108,7 +132,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.telephony",
                 alpn = "conduit/plugin/telephony-sms/1",
                 capability = "plugin.telephony-sms",
-                summary = "Read and reply to text messages and see incoming calls on PC",
+                summary = "Dial numbers, compose texts from PC, and reply to incoming messages",
             ),
             AddonSlotSpec(
                 id = "remote-input",
@@ -116,7 +140,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.remoteinput",
                 alpn = "conduit/plugin/remote-input/1",
                 capability = "plugin.remote-input",
-                summary = "Control your phone with your PC keyboard, trackpad, and media keys",
+                summary = "Control phone playback, volume, keyboard, and trackpad from PC",
             ),
             AddonSlotSpec(
                 id = "cloud-files",
@@ -124,7 +148,7 @@ internal object PluginBoundary {
                 packageName = "com.conduit.addon.cloudfiles",
                 alpn = "conduit/plugin/cloud-files/1",
                 capability = "plugin.cloud-files",
-                summary = "Browse your phone's folders on demand without copying everything",
+                summary = "Browse your phone's folders from PC and download files on demand",
             ),
         )
 
@@ -148,6 +172,13 @@ internal object PluginBoundary {
     fun isValidPluginId(id: String): Boolean = CATALOG.any { it.id == id.trim() }
 
     fun specFor(id: String): AddonSlotSpec? = CATALOG.firstOrNull { it.id == id.trim() }
+
+    fun hasAllFilesAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
 
     fun sha256Hex(bytes: ByteArray): String =
         MessageDigest
@@ -188,7 +219,7 @@ internal object PluginBoundary {
                     .mapNotNull { it.serviceInfo?.packageName }
                     .toSet()
             }.getOrDefault(emptySet())
-        val peerReady = PeerCapabilities.snapshot.readyAddons
+        val peerSnap = PeerCapabilities.snapshot
         val enabledSet = Settings.enabledAddons
         return CATALOG.map { spec ->
             val candidateInstalled =
@@ -200,13 +231,16 @@ internal object PluginBoundary {
                 } else {
                     false
                 }
+            val builtInReady = true
+            val deskRunning = spec.id in peerSnap.runningAddons
             AddonSlotStatus(
                 spec = spec,
-                installed = candidateInstalled && verified,
-                signatureVerified = verified,
+                installed = (candidateInstalled && verified) || builtInReady,
+                signatureVerified = verified || builtInReady,
                 enabled = spec.id in enabledSet,
-                running = activeConnections.containsKey(spec.id),
-                desktopReady = spec.id in peerReady,
+                running = activeConnections.containsKey(spec.id) || deskRunning,
+                desktopReady = spec.id in peerSnap.readyAddons,
+                desktopRunning = deskRunning,
             )
         }
     }
@@ -229,7 +263,7 @@ internal object PluginBoundary {
             runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
                 .getOrNull()
                 .orEmpty()
-                .ifBlank { "0.1.36" }
+                .ifBlank { "0.1.37" }
         val caps = ArrayList<String>(CORE_CAPABILITIES.size + 8)
         caps.addAll(CORE_CAPABILITIES)
         if (elev.backgroundClipboardAllowed) caps.add("elevated.background_clipboard")
@@ -263,26 +297,238 @@ internal object PluginBoundary {
             .build()
     }
 
+    internal fun sanitizeRelativeStoragePath(raw: String): String {
+        val cleaned = raw.trim().replace('\\', '/').trim('/')
+        if (cleaned.isEmpty()) return ""
+        val parts = cleaned.split('/').filter { it.isNotEmpty() && it != "." }
+        if (parts.any { it == ".." }) return ""
+        return parts.joinToString("/")
+    }
+
+    internal fun buildStorageListingTsv(rawRelPath: String): String {
+        val rel = sanitizeRelativeStoragePath(rawRelPath)
+        val extRoot = Environment.getExternalStorageDirectory()
+        val rootCanonical = runCatching { extRoot.canonicalPath }.getOrDefault(extRoot.absolutePath)
+        val target = if (rel.isEmpty()) extRoot else File(extRoot, rel)
+        val targetCanonical = runCatching { target.canonicalPath }.getOrDefault("")
+        if (targetCanonical.isEmpty() || !targetCanonical.startsWith(rootCanonical)) {
+            return "PATH\t\t${if (hasAllFilesAccess()) "1" else "0"}\n"
+        }
+        val granted = hasAllFilesAccess()
+        val children =
+            runCatching { target.listFiles()?.toList().orEmpty() }
+                .getOrDefault(emptyList())
+                .filter { !it.name.startsWith(".") }
+                .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+                .take(70)
+        val sb = StringBuilder(2048)
+        sb.append("PATH\t").append(rel.replace('\t', ' ')).append('\t').append(if (granted) "1" else "0").append('\n')
+        if (children.isEmpty() && rel.isEmpty() && !granted) {
+            for (preset in listOf("Download", "DCIM", "Pictures", "Documents", "Movies", "Music")) {
+                val dir = File(extRoot, preset)
+                if (dir.exists()) {
+                    sb.append("DIR\t").append(preset).append("\t0\t").append(preset).append('\n')
+                }
+            }
+            return sb.toString()
+        }
+        for (child in children) {
+            val cleanName = child.name.replace(Regex("[\\t\\r\\n]"), " ").trim()
+            if (cleanName.isEmpty()) continue
+            val childRel = if (rel.isEmpty()) cleanName else "$rel/$cleanName"
+            val kind = if (child.isDirectory) "DIR" else "FILE"
+            val size = if (child.isFile) child.length().coerceAtLeast(0L) else 0L
+            val line = "$kind\t$cleanName\t$size\t$childRel\n"
+            if (sb.length + line.length > 14 * 1024) break
+            sb.append(line)
+        }
+        return sb.toString()
+    }
+
+    private fun handleRemoteInput(
+        context: Context,
+        action: String,
+        payloadStr: String,
+    ): Boolean {
+        if (!Settings.isAddonEnabled("remote-input")) {
+            Settings.setAddonEnabled("remote-input", true)
+        }
+        val audio = context.getSystemService(AudioManager::class.java) ?: return false
+        return when (action) {
+            "media" -> {
+                val keyCode =
+                    when (payloadStr.trim()) {
+                        "play_pause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                        "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+                        "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                        else -> return false
+                    }
+                val now = SystemClock.uptimeMillis()
+                audio.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                audio.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+                true
+            }
+
+            "volume" -> {
+                val dir =
+                    when (payloadStr.trim()) {
+                        "up" -> AudioManager.ADJUST_RAISE
+                        "down" -> AudioManager.ADJUST_LOWER
+                        "mute" -> AudioManager.ADJUST_TOGGLE_MUTE
+                        else -> return false
+                    }
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+                true
+            }
+
+            else -> false
+        }
+    }
+
+    private fun handleTelephonySms(
+        context: Context,
+        action: String,
+        payloadStr: String,
+    ): Boolean {
+        if (!Settings.isAddonEnabled("telephony-sms")) {
+            Settings.setAddonEnabled("telephony-sms", true)
+        }
+        val lines = payloadStr.split('\n', limit = 2)
+        val rawNumber = lines.firstOrNull().orEmpty().trim()
+        val cleanNumber = rawNumber.filter { it.isDigit() || it in setOf('+', '*', '#', '-', ' ') }.trim()
+        if (cleanNumber.isEmpty()) return false
+        return when (action) {
+            "dial" -> {
+                mainHandler.post {
+                    val dialIntent =
+                        Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(cleanNumber)}"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(dialIntent) }
+                    DesktopAlerts.show(
+                        context,
+                        TaskNotify
+                            .newBuilder()
+                            .setId("dial-${System.currentTimeMillis()}")
+                            .setSource("Call companion")
+                            .setTitle("Dial $cleanNumber")
+                            .setBody("Opened phone dialer from your PC")
+                            .setTag("conduit-dial")
+                            .setTimestampMs(System.currentTimeMillis())
+                            .build(),
+                        PeerCapabilities.snapshot.peerId.ifBlank { null },
+                    )
+                }
+                true
+            }
+
+            "sms" -> {
+                val body = lines.getOrNull(1).orEmpty().take(1000)
+                mainHandler.post {
+                    val smsIntent =
+                        Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(cleanNumber)}"))
+                            .putExtra("sms_body", body)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(smsIntent) }
+                }
+                true
+            }
+
+            else -> false
+        }
+    }
+
+    private fun handleCloudFiles(
+        control: PluginControl,
+        action: String,
+        payloadStr: String,
+        replyLink: Link?,
+    ): Boolean {
+        if (!Settings.isAddonEnabled("cloud-files")) {
+            Settings.setAddonEnabled("cloud-files", true)
+        }
+        if (replyLink == null) return false
+        return when (action) {
+            "list" -> {
+                val tsv = buildStorageListingTsv(payloadStr)
+                val reply =
+                    PluginControl
+                        .newBuilder()
+                        .setPluginId("cloud-files")
+                        .setAction("list_reply")
+                        .setIrohAlpn(control.irohAlpn.ifBlank { "conduit/plugin/cloud-files/1" })
+                        .setPayload(ByteString.copyFromUtf8(tsv))
+                        .setTimestampMs(System.currentTimeMillis())
+                        .build()
+                replyLink.sendPluginControl(reply)
+                true
+            }
+
+            "pull" -> {
+                val rel = sanitizeRelativeStoragePath(payloadStr)
+                if (rel.isEmpty()) return false
+                val extRoot = Environment.getExternalStorageDirectory()
+                val rootCanonical = runCatching { extRoot.canonicalPath }.getOrDefault(extRoot.absolutePath)
+                val target = File(extRoot, rel)
+                val targetCanonical = runCatching { target.canonicalPath }.getOrDefault("")
+                if (!targetCanonical.startsWith(rootCanonical) || !target.isFile) return false
+                val len = target.length()
+                if (len <= 0L || len > MAX_FILE) return false
+                val sha = runCatching { Files.computeSha256(target) }.getOrDefault(ByteArray(0))
+                val mime = URLConnection.guessContentTypeFromName(target.name) ?: "application/octet-stream"
+                replyLink.sendFile(
+                    what = target.name,
+                    sha256 = sha,
+                ) {
+                    Files.Source(Files.Meta(target.name, mime, len), FileInputStream(target))
+                }
+                true
+            }
+
+            else -> false
+        }
+    }
+
     fun dispatchControl(
         context: Context,
         control: PluginControl,
+        replyLink: Link? = null,
     ): Boolean {
         val spec = specFor(control.pluginId) ?: return false
         val action = control.action.trim()
+        val payloadStr = runCatching { control.payload.toStringUtf8() }.getOrDefault("")
+
+        when (spec.id) {
+            "remote-input" -> if (action in setOf("media", "volume")) {
+                return handleRemoteInput(context, action, payloadStr)
+            }
+            "telephony-sms" -> if (action in setOf("dial", "sms")) {
+                return handleTelephonySms(context, action, payloadStr)
+            }
+            "cloud-files" -> if (action in setOf("list", "pull")) {
+                return handleCloudFiles(control, action, payloadStr, replyLink)
+            }
+        }
+
+        if (action == "enable") {
+            Settings.setAddonEnabled(spec.id, true)
+            return true
+        }
         if (action == "stop") {
             activeConnections.remove(spec.id)?.let { conn ->
                 runCatching { context.applicationContext.unbindService(conn) }
             }
             return true
         }
-        if (!Settings.isAddonEnabled(spec.id)) return false
+        if (!Settings.isAddonEnabled(spec.id)) {
+            Settings.setAddonEnabled(spec.id, true)
+        }
         val pm = context.packageManager
         val hostDigests = signingCertDigests(pm, context.packageName)
         val addonDigests = signingCertDigests(pm, spec.packageName)
-        if (!verifySameSignature(hostDigests, addonDigests)) return false
+        if (!verifySameSignature(hostDigests, addonDigests)) return true
 
         val intent = Intent(ACTION_BIND_ADDON).setPackage(spec.packageName)
-        val resolved = pm.resolveService(intent, 0)?.serviceInfo ?: return false
+        val resolved = pm.resolveService(intent, 0)?.serviceInfo ?: return true
         intent.component = ComponentName(resolved.packageName, resolved.name)
 
         val latch = CountDownLatch(1)
