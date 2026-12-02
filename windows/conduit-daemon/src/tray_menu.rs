@@ -217,10 +217,10 @@ fn px(dip: f32, dpi: u32) -> i32 {
 }
 
 fn compute_layout(model: &FlyoutModel, dpi: u32) -> FlyoutLayout {
-    let width = px(256.0, dpi);
+    let width = px(268.0, dpi);
     let pad = px(6.0, dpi);
-    let header_h = px(42.0, dpi);
-    let row_h = px(35.0, dpi);
+    let header_h = px(44.0, dpi);
+    let row_h = px(36.0, dpi);
     let gap = px(5.0, dpi);
     let div_h = px(9.0, dpi);
 
@@ -508,7 +508,7 @@ impl<'a> Canvas<'a> {
     }
 }
 
-fn render_backdrop(state: &ActiveFlyout, pixels: &mut [u32]) {
+fn render_backdrop(state: &ActiveFlyout, pixels: &mut [u32], measured_status_w: Option<f32>) {
     let pal = palette(state.model.light_theme);
     let scale = (state.dpi.max(96) as f32) / 96.0;
     let mut cv = Canvas {
@@ -542,10 +542,13 @@ fn render_backdrop(state: &ActiveFlyout, pixels: &mut [u32]) {
         StatusTone::Idle => pal.dot_idle,
     };
     let h_cy = (state.layout.header_top + state.layout.header_bottom) as f32 * 0.5;
-    let status_chars = state.model.status_label.chars().count() as f32;
-    let approx_text_w = (status_chars * 6.4 + 4.0) * scale;
-    let dot_x = hx1 - 12.0 * scale - approx_text_w;
-    cv.fill_circle(dot_x, h_cy, 3.3 * scale, dot_color);
+    let status_w_px = measured_status_w.unwrap_or_else(|| {
+        let chars = state.model.status_label.chars().count() as f32;
+        chars * 7.2 * scale
+    });
+    let right_edge = (state.layout.width - state.layout.pad - px(11.0, state.dpi)) as f32;
+    let dot_x = right_edge - status_w_px - 7.5 * scale;
+    cv.fill_circle(dot_x, h_cy, 3.4 * scale, dot_color);
 
     for &div_y in &state.layout.dividers {
         let inset = px(14.0, state.dpi);
@@ -645,11 +648,21 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
         let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if !dib.is_null() && !bits.is_null() {
             let old_bmp = SelectObject(mem_dc, dib as HGDIOBJ);
-            let slice = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-            render_backdrop(state, slice);
-
             let pal = palette(state.model.light_theme);
             let dpi = state.dpi;
+            let font_semi = make_font(px(14.0, dpi), 600);
+            let font_reg = make_font(px(14.0, dpi), 450);
+            let font_small = make_font(px(12.0, dpi), 500);
+
+            let old_font = SelectObject(mem_dc, font_small as HGDIOBJ);
+            let status_w = wide(&state.model.status_label);
+            let mut calc_rc = RECT::default();
+            DrawTextW(mem_dc, status_w.as_ptr(), -1, &mut calc_rc, 0x0C20);
+            let exact_status_w = (calc_rc.right - calc_rc.left).max(0) as f32;
+
+            let slice = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+            render_backdrop(state, slice, Some(exact_status_w));
+
             if !state.icon.is_null() {
                 let ico_sz = px(16.0, dpi);
                 let ico_x = state.layout.pad + px(11.0, dpi);
@@ -668,16 +681,12 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
             }
 
             SetBkMode(mem_dc, TRANSPARENT as i32);
-            let font_semi = make_font(px(13.0, dpi), 600);
-            let font_reg = make_font(px(13.0, dpi), 450);
-            let font_small = make_font(px(11.5, dpi), 500);
-
-            let old_font = SelectObject(mem_dc, font_semi as HGDIOBJ);
+            SelectObject(mem_dc, font_semi as HGDIOBJ);
             SetTextColor(mem_dc, pal.text.colorref());
             let mut title_rc = RECT {
                 left: state.layout.pad + px(34.0, dpi),
                 top: state.layout.header_top,
-                right: w / 2 + px(10.0, dpi),
+                right: w / 2 + px(6.0, dpi),
                 bottom: state.layout.header_bottom,
             };
             let title_w = wide("Conduit");
@@ -692,12 +701,11 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
             };
             SetTextColor(mem_dc, status_c.colorref());
             let mut status_rc = RECT {
-                left: w / 2 - px(12.0, dpi),
+                left: w / 2 - px(24.0, dpi),
                 top: state.layout.header_top,
                 right: w - state.layout.pad - px(11.0, dpi),
                 bottom: state.layout.header_bottom,
             };
-            let status_w = wide(&state.model.status_label);
             DrawTextW(
                 mem_dc,
                 status_w.as_ptr(),
@@ -724,7 +732,7 @@ unsafe fn paint_flyout(hwnd: HWND, state: &ActiveFlyout) {
                 let right_limit = if item.hint.is_empty() {
                     w - state.layout.pad - px(10.0, dpi)
                 } else {
-                    w - state.layout.pad - px(82.0, dpi)
+                    w - state.layout.pad - px(90.0, dpi)
                 };
                 let mut rc = RECT {
                     left: state.layout.pad + px(34.0, dpi),
@@ -1163,7 +1171,7 @@ mod tests {
             tracking_leave: false,
         };
         let mut pixels = vec![0u32; (layout.width * layout.height) as usize];
-        render_backdrop(&state, &mut pixels);
+        render_backdrop(&state, &mut pixels, None);
         assert!(pixels.iter().all(|&p| (p >> 24) == 0xFF));
     }
 }
