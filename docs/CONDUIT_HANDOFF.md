@@ -1,6 +1,17 @@
 # Conduit handoff
 
-## v0.1.35 & v0.1.36 releases, M3E + Rune UI/UX overhaul, and full dual-device E2E verification - 2026-12-02
+## v0.1.42 release: Fluent Acrylic/Solid surfaces, Companion Studio redesign & cellular switch fix - 2026-12-05
+- [v0.1.42](https://github.com/nonlog/Conduit/releases/tag/v0.1.42) is tagged at `be10332` (`master`, `Codex <codex@openai.com>`, following `8cc9511` & `18c4330`). All GitHub Actions workflows passed with zero local compilation:
+  - `Build` run [`47377960070`](https://github.com/nonlog/Conduit/actions/runs/47377960070) (`v0.1.42`): `Windows x64`, `Android`, `Relay Linux x64`, and `GitHub Release` **passed**.
+  - `Android Expressive` run [`47370855001`](https://github.com/nonlog/Conduit/actions/runs/47370855001) (`8cc9511`): `Official Expressive build and tests` and `Android 16 visual and interaction tests` **passed**.
+  - Release artifacts & SHA-256:
+    - `Conduit-0.1.42-windows-x64.zip`: `d9fc4c16ed71f1b233fb3c8a1042a69032449136ed52b7e62307d80f780899c0`
+    - `Conduit-0.1.42-android.apk`: `16e811fd19dc21848eefc7066ce8f63a6b4cfb4b57604d40a40c7e82a5880364`
+    - `Conduit-0.1.42-relay-linux-x64`: `122060c78f575f6964de0300c4dd872e805c28319d691c14e81141bea649b84b`
+- **Shipped in v0.1.42**:
+  1. **Acrylic / Mica / Solid material system (`windows/conduit-rune/src/main.rs`)**: calibrated Windows 11 Fluent slate/alabaster solid palettes (eliminating harsh pure black/white) and translucent frosted glass cards with additive white-glass nested layers + 1px hairline borders when Acrylic/Mica is active (eliminating opaque black slabs on cards, rows, buttons, and the sidebar device pill).
+  2. **Extensions / Companion Studio redesign (`windows/conduit-rune/src/main.rs`)**: flattened nested dark boxes across all 5 studio tabs with 1px dividers, compact single-row `Phone access` utility bar, crisp bordered studio tabs, real cached PNG app icons (`data/icons/`) + deterministic 6-hue Fluent monograms, calm 2-column app launcher tiles without electric-blue button walls, compact plugin chip strip, and slimmed `Built-in sync` matrix.
+  3. **Overview cleanup (`windows/conduit-rune/src/main.rs`)**: removed the blue `Enhanced` badge (`phone-elevated`), removed `, M3E + Rune UI/UX overhaul, and full dual-device E2E verification - 2026-12-02
 - [v0.1.36](https://github.com/nonlog/Conduit/releases/tag/v0.1.36) is tagged at `e10acb7` (`master`, `Codex <codex@openai.com>`, following `v0.1.35` `87b3ae1`). All GitHub Actions workflows passed with zero local compilation:
   - `Build` run [`46802816396`](https://github.com/nonlog/Conduit/actions/runs/46802816396) (`v0.1.36`) & [`46802815448`](https://github.com/nonlog/Conduit/actions/runs/46802815448) (`master`): `Windows x64`, `Android` (signed release APK + `cargo-ndk` + 146/146 unit tests), `Relay Linux x64`, and `GitHub Release` **passed**.
   - `Android Expressive` run [`46802815436`](https://github.com/nonlog/Conduit/actions/runs/46802815436): signed release APK, R8, lint, unit tests, and 26/26 Android 16 visual/interaction emulator tests **passed**.
