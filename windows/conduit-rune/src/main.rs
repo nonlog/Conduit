@@ -1680,7 +1680,13 @@ fn sidebar_device(ui: &Ui, paint: Paint, collapsed: bool) -> El {
                     } else if ui.snap.connection.linked {
                         if !ui.snap.connection.device.is_empty() {
                             ui.snap.connection.device.clone()
-                        } else if ui.snap.connection.route.to_ascii_lowercase().contains("lan") {
+                        } else if ui
+                            .snap
+                            .connection
+                            .route
+                            .to_ascii_lowercase()
+                            .contains("lan")
+                        {
                             "Direct LAN".into()
                         } else {
                             "Connected".into()
@@ -4706,10 +4712,9 @@ fn launcher_app_icon(ui: &Ui, app: &bridge::PhoneApp, paint: Paint) -> El {
             "#2563eb", "#0f8a5f", "#b86b11", "#6d4aff", "#c93b60", "#0e7490",
         ]
     };
-    let hash = app
-        .package
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    let hash = app.package.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(b as usize)
+    });
     let tint = rune::color::hex(palette[hash % palette.len()]).expect("valid app monogram tint");
     let initial = app
         .name
@@ -4913,13 +4918,9 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
             !elev.is_active(),
             |ui| ui.grant_elevated(),
         ))
-        .child(button(
-            "elevated-refresh",
-            "Refresh",
-            paint,
-            false,
-            |ui| ui.refresh_elevated(),
-        ))
+        .child(button("elevated-refresh", "Refresh", paint, false, |ui| {
+            ui.refresh_elevated()
+        }))
         .child(action_button(
             "elevated-wireless-toggle",
             if ui.wireless_open {
@@ -5661,13 +5662,9 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
             },
         ));
     if mirror_running {
-        mirror_bar = mirror_bar.child(button(
-            "studio-mirror-stop",
-            "Stop",
-            paint,
-            true,
-            |ui| ui.run_plugin_action("stop", "screen-mirror".into()),
-        ));
+        mirror_bar = mirror_bar.child(button("studio-mirror-stop", "Stop", paint, true, |ui| {
+            ui.run_plugin_action("stop", "screen-mirror".into())
+        }));
     }
 
     let filter = ui.app_filter.text.trim().to_lowercase();
@@ -5803,33 +5800,29 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
         }
     }
 
-    let mut search_bar = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            row()
-                .role("textbox")
-                .grow(1.0)
-                .min_w(0.0)
-                .h(34.0)
-                .px(11.0)
-                .center_y()
-                .radius(9.0)
-                .continuous_corners()
-                .fill(paint.inset)
-                .border(1.0, paint.line)
-                .child(
-                    text_input(&ui.app_filter, type_::BODY)
-                        .key("phone-app-search")
-                        .w_full()
-                        .single_line()
-                        .placeholder("Filter phone apps...", paint.subdued)
-                        .color(paint.t.text)
-                        .caret(paint.accent, paint.accent.alpha(0.22))
-                        .on_edit(|ui: &mut Ui| &mut ui.app_filter),
-                ),
-        );
+    let mut search_bar = row().w_full().gap(8.0).center_y().child(
+        row()
+            .role("textbox")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(34.0)
+            .px(11.0)
+            .center_y()
+            .radius(9.0)
+            .continuous_corners()
+            .fill(paint.inset)
+            .border(1.0, paint.line)
+            .child(
+                text_input(&ui.app_filter, type_::BODY)
+                    .key("phone-app-search")
+                    .w_full()
+                    .single_line()
+                    .placeholder("Filter phone apps...", paint.subdued)
+                    .color(paint.t.text)
+                    .caret(paint.accent, paint.accent.alpha(0.22))
+                    .on_edit(|ui: &mut Ui| &mut ui.app_filter),
+            ),
+    );
     if !count_label.is_empty() {
         search_bar = search_bar.child(
             text(count_label)
@@ -6020,7 +6013,10 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                         .key("phone-type-input")
                         .w_full()
                         .single_line()
-                        .placeholder("Type into the focused field on your phone...", paint.subdued)
+                        .placeholder(
+                            "Type into the focused field on your phone...",
+                            paint.subdued,
+                        )
                         .color(paint.t.text)
                         .caret(paint.accent, paint.accent.alpha(0.22))
                         .on_edit(|ui: &mut Ui| &mut ui.phone_type_input),
@@ -6444,15 +6440,9 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                 }
             },
         ))
-        .child(button(
-            "rs-upload-btn",
-            "Send file",
-            paint,
-            false,
-            |ui| {
-                ui.open_picker();
-            },
-        ));
+        .child(button("rs-upload-btn", "Send file", paint, false, |ui| {
+            ui.open_picker();
+        }));
 
     let mut list_col = col().w_full().gap(6.0);
     if !rs.loaded {
@@ -8235,7 +8225,11 @@ mod tests {
         let mut rt = Runtime::new(overview_ui, view, (1020.0, 605.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.find("phone-elevated").is_none());
-        assert!(!texts(&rt).iter().any(|t| t.contains("End-to-end encrypted")));
+        assert!(
+            !texts(&rt)
+                .iter()
+                .any(|t| t.contains("End-to-end encrypted"))
+        );
         let (nx, ny) = rt.find("nav-Extensions").expect("extensions nav");
         rt.pointer_down(nx, ny);
         rt.pointer_up(nx, ny);
