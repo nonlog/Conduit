@@ -4691,7 +4691,7 @@ fn subtle_button(
     )
 }
 
-fn launcher_app_icon(ui: &Ui, app: &bridge::PhoneApp, paint: Paint) -> El {
+fn launcher_app_icon(ui: &Ui, app: &bridge::PhoneAppEntry, paint: Paint) -> El {
     let base = el()
         .size(32.0, 32.0)
         .min_w(32.0)
@@ -4748,12 +4748,12 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
             items.push("Shizuku");
         }
         if items.is_empty() {
-            clean_elevated_copy(elev)
+            clean_elevated_copy(elev).to_string()
         } else {
             items.join(" · ")
         }
     } else {
-        clean_elevated_copy(elev)
+        clean_elevated_copy(elev).to_string()
     };
 
     let wireless_panel = if !ui.wireless_open {
@@ -5036,7 +5036,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                 })
                 .border(1.0, paint.line)
                 .hover(paint.hover_wash)
-                .on_press(move |ui| {
+                .on_press(move |ui: &mut Ui| {
                     ui.studio_tab = target_tab;
                     if !enabled {
                         ui.run_plugin_action("enable", id.clone());
@@ -5729,7 +5729,7 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
                                 .continuous_corners()
                                 .hover(paint.hover_wash)
                                 .press(paint.press_wash)
-                                .on_press(move |ui| {
+                                .on_press(move |ui: &mut Ui| {
                                     ui.invoke_plugin(
                                         "screen-mirror",
                                         "launch_app",
