@@ -345,7 +345,8 @@ impl Ui {
     }
 
     fn sync(&mut self, next: bridge::Snapshot) {
-        let notifications_changed = self.snap.notifications != next.notifications;
+        let icons_changed = self.snap.notifications != next.notifications
+            || self.snap.phone_apps != next.phone_apps;
         let pairing_finished = self.snap.pairing.active
             && !next.pairing.active
             && next.pairing.paired
@@ -368,7 +369,7 @@ impl Ui {
         }
         self.snap = next;
         self.refresh_pairing_qr();
-        if notifications_changed {
+        if icons_changed {
             self.refresh_notification_icons();
         }
         if pairing_finished && self.notice.as_ref().is_some_and(|notice| notice.pairing) {
@@ -415,6 +416,7 @@ impl Ui {
             .notifications
             .iter()
             .map(|notification| notification.package.clone())
+            .chain(self.snap.phone_apps.iter().map(|app| app.package.clone()))
             .filter(|package| !package.is_empty())
             .collect();
         self.notification_icons
@@ -1168,6 +1170,7 @@ impl Ui {
 #[derive(Clone, Copy)]
 struct Paint {
     t: Theme,
+    dark: bool,
     accent: Color,
     primary_fill: Color,
     surface: Color,
@@ -1189,41 +1192,52 @@ impl Paint {
     fn new(dark: bool) -> Self {
         let color = |hex| rune::color::hex(hex).expect("valid Conduit design token");
         let t = tok::theme(dark);
-        // Four-step borderless tonal hierarchy (page -> card -> block -> inset).
-        // Cards separate from the translucent shell through clean surface lift
-        // rather than dark wireframe strokes.
-        let card = t.bg.mix(t.card, if dark { 0.88 } else { 0.88 });
-        let block = if dark {
-            t.bg.mix(t.card, 0.54)
+        // Calibrated Windows 11 Fluent neutral elevation (canvas -> card -> block -> inset)
+        // so Solid mode feels refined and balanced instead of stark pure black/white.
+        let (surface, card, block, inset, selected, line, subdued, faint) = if dark {
+            (
+                color("#1b1e24"),
+                color("#242830"),
+                color("#2c313b"),
+                color("#333946"),
+                color("#404859"),
+                Color::WHITE.alpha(0.085),
+                color("#a8b2c2"),
+                color("#7d8799"),
+            )
         } else {
-            t.bg.mix(t.card, 0.48)
+            (
+                color("#f1f3f7"),
+                color("#ffffff"),
+                color("#f6f8fb"),
+                color("#e8ecf3"),
+                color("#ffffff"),
+                color("#0f172a").alpha(0.085),
+                color("#505a6e"),
+                color("#717c90"),
+            )
         };
-        let inset = if dark {
-            t.bg.mix(t.card, 0.36)
-        } else {
-            t.bg.mix(t.text, 0.048)
-        };
-        let selected = t.bg.mix(t.card, if dark { 0.72 } else { 0.94 });
         Paint {
             t,
+            dark,
             accent: if dark {
-                color("#82a9ff")
+                color("#7aa7ff")
             } else {
-                color("#2d6fdb")
+                color("#2563eb")
             },
             primary_fill: if dark {
-                color("#315fbd")
+                color("#2f66d0")
             } else {
-                color("#2d6fdb")
+                color("#2563eb")
             },
-            surface: t.bg,
-            sidebar: t.bg,
+            surface,
+            sidebar: surface,
             card,
             block,
             inset,
-            line: t.text.alpha(if dark { 0.065 } else { 0.050 }),
-            subdued: t.text_secondary,
-            faint: t.text_secondary.alpha(0.70),
+            line,
+            subdued,
+            faint,
             green: if dark {
                 color("#66cfa9")
             } else {
@@ -1238,8 +1252,16 @@ impl Paint {
             // El::hover is an OVERLAY, not a replacement fill. Passing the
             // opaque theme hover tint (or giving it 65% opacity) bleaches
             // dark notification cards and destroys text contrast.
-            hover_wash: t.text.alpha(if dark { 0.055 } else { 0.040 }),
-            press_wash: t.text.alpha(if dark { 0.11 } else { 0.09 }),
+            hover_wash: if dark {
+                Color::WHITE.alpha(0.055)
+            } else {
+                color("#0f172a").alpha(0.040)
+            },
+            press_wash: if dark {
+                Color::WHITE.alpha(0.11)
+            } else {
+                color("#0f172a").alpha(0.09)
+            },
         }
     }
 }
@@ -1247,15 +1269,34 @@ impl Paint {
 impl Paint {
     fn with_backdrop(mut self, active: bool, transparency: u8) -> Self {
         if active {
+            let t_norm = f32::from(transparency.min(100)) / 100.0;
             // Paint the shell ONCE at the root. Its title bar, navigation and
             // content are transparent children, not differently tinted layers.
-            self.surface = self
-                .surface
-                .alpha(1.0 - f32::from(transparency.min(100)) / 100.0);
-            self.card = self.card.alpha(0.84);
-            self.block = self.block.alpha(0.76);
-            self.inset = self.inset.alpha(0.82);
-            self.selected = self.selected.alpha(0.88);
+            self.surface = self.surface.alpha(1.0 - t_norm);
+            if self.dark {
+                // Translucent frosted cards paired with additive white-glass nested
+                // surfaces so inner rows and sidebar pills stay luminous over Acrylic/Mica
+                // instead of compounding into opaque black bricks.
+                let card_a = (0.48 - 0.16 * t_norm).clamp(0.32, 0.48);
+                self.card = rune::color::hex("#232732")
+                    .expect("valid Conduit design token")
+                    .alpha(card_a);
+                self.block = Color::WHITE.alpha(0.055);
+                self.inset = Color::WHITE.alpha(0.085);
+                self.selected = Color::WHITE.alpha(0.155);
+                self.line = Color::WHITE.alpha(0.105);
+            } else {
+                let card_a = (0.68 - 0.22 * t_norm).clamp(0.46, 0.68);
+                self.card = Color::WHITE.alpha(card_a);
+                self.block = Color::WHITE.alpha(0.42);
+                self.inset = rune::color::hex("#0f172a")
+                    .expect("valid Conduit design token")
+                    .alpha(0.055);
+                self.selected = Color::WHITE.alpha(0.86);
+                self.line = rune::color::hex("#0f172a")
+                    .expect("valid Conduit design token")
+                    .alpha(0.095);
+            }
         }
         self.sidebar = self.surface;
         self
@@ -1307,6 +1348,9 @@ fn action_button(
             paint.press_wash
         })
         .on_press(f);
+    if !primary {
+        content = content.border(1.0, paint.line);
+    }
     if let Some(glyph) = glyph {
         content = content.child(icon(glyph, 17.0).color(if primary {
             Color::WHITE
@@ -1328,7 +1372,7 @@ fn segment(
     paint: Paint,
     action: impl Fn(&mut Ui) + 'static,
 ) -> El {
-    row()
+    let mut item = row()
         .key(key.into())
         .role("button")
         .label(label)
@@ -1343,19 +1387,22 @@ fn segment(
             Color::TRANSPARENT
         })
         .hover(paint.hover_wash)
-        .on_press(action)
-        .child(
-            text(label)
-                .font(rune::TextStyle::new(
-                    12.0,
-                    if selected { 630.0 } else { 480.0 },
-                ))
-                .color(if selected {
-                    paint.t.text
-                } else {
-                    paint.subdued
-                }),
-        )
+        .on_press(action);
+    if selected {
+        item = item.border(1.0, paint.line);
+    }
+    item.child(
+        text(label)
+            .font(rune::TextStyle::new(
+                12.0,
+                if selected { 630.0 } else { 480.0 },
+            ))
+            .color(if selected {
+                paint.t.text
+            } else {
+                paint.subdued
+            }),
+    )
 }
 
 fn preference_toggle(
@@ -1428,6 +1475,7 @@ fn card(key: impl Into<String>, paint: Paint, child: El) -> El {
         .radius(16.0)
         .continuous_corners()
         .fill(paint.card)
+        .border(1.0, paint.line)
         .child(child)
 }
 
@@ -1581,6 +1629,7 @@ fn sidebar_device(ui: &Ui, paint: Paint, collapsed: bool) -> El {
         .radius(11.0)
         .continuous_corners()
         .fill(paint.inset)
+        .border(1.0, paint.line)
         .hover(paint.hover_wash)
         .on_press(|ui: &mut Ui| ui.navigate(Page::Pairing));
     if collapsed {
@@ -1629,12 +1678,19 @@ fn sidebar_device(ui: &Ui, paint: Paint, collapsed: bool) -> El {
                     text(if online > 1 {
                         format!("{online} online")
                     } else if ui.snap.connection.linked {
-                        "Encrypted connection".into()
+                        if !ui.snap.connection.device.is_empty() {
+                            ui.snap.connection.device.clone()
+                        } else if ui.snap.connection.route.to_ascii_lowercase().contains("lan") {
+                            "Direct LAN".into()
+                        } else {
+                            "Connected".into()
+                        }
                     } else {
                         "Ready when you are".into()
                     })
                     .font(rune::TextStyle::new(10.0, 450.0))
-                    .color(paint.faint),
+                    .color(paint.faint)
+                    .truncate(),
                 ),
         );
     device.child(status)
@@ -1724,7 +1780,7 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
     } else if conn.linked && !conn.relay.is_empty() {
         conn.relay.clone()
     } else if conn.linked {
-        "End-to-end encrypted".into()
+        String::new()
     } else {
         "Pair a phone or reconnect your device".into()
     };
@@ -1791,33 +1847,16 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
     if let Some(pill) = battery_pill {
         route_row = route_row.child(pill);
     }
-    if ui.snap.elevated.is_active() {
+    if !endpoint.is_empty() {
         route_row = route_row.child(
-            row()
-                .key("phone-elevated")
-                .h(24.0)
-                .px(9.0)
-                .gap(5.0)
-                .radius(8.0)
-                .continuous_corners()
-                .fill(paint.accent.alpha(0.14))
-                .center_y()
-                .child(icon(&icons::SHIELD, 12.0).color(paint.accent))
-                .child(
-                    text("Enhanced")
-                        .font(rune::TextStyle::new(11.0, 600.0))
-                        .color(paint.accent),
-                ),
+            text(endpoint)
+                .grow(1.0)
+                .min_w(0.0)
+                .font(rune::TextStyle::new(11.0, 450.0))
+                .color(paint.faint)
+                .truncate_middle(),
         );
     }
-    route_row = route_row.child(
-        text(endpoint)
-            .grow(1.0)
-            .min_w(0.0)
-            .font(rune::TextStyle::new(11.0, 450.0))
-            .color(paint.faint)
-            .truncate_middle(),
-    );
     card(
         "connection",
         paint,
@@ -1971,6 +2010,7 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
         .radius(12.0)
         .continuous_corners()
         .fill(paint.block)
+        .border(1.0, paint.line)
         .hover(paint.hover_wash)
         .child(
             el().size(36.0, 36.0)
@@ -4553,256 +4593,419 @@ fn clean_elevated_copy<'a>(elev: &'a bridge::ElevatedStatus) -> &'a str {
     }
 }
 
+fn divider(paint: Paint) -> El {
+    el().w_full().h(1.0).fill(paint.line)
+}
+
+fn studio_tab_button(
+    key: &'static str,
+    glyph: &'static Icon,
+    label: &'static str,
+    selected: bool,
+    paint: Paint,
+    action: impl Fn(&mut Ui) + 'static,
+) -> El {
+    let mut item = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(32.0)
+        .px(11.0)
+        .gap(6.0)
+        .center()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(if selected {
+            paint.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(paint.hover_wash)
+        .on_press(action);
+    if selected {
+        item = item.border(1.0, paint.line);
+    }
+    item.child(icon(glyph, 14.0).color(if selected { paint.accent } else { paint.faint }))
+        .child(
+            text(label)
+                .font(rune::TextStyle::new(
+                    12.0,
+                    if selected { 630.0 } else { 480.0 },
+                ))
+                .color(if selected {
+                    paint.t.text
+                } else {
+                    paint.subdued
+                }),
+        )
+}
+
+fn subtle_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: Option<&'static Icon>,
+    paint: Paint,
+    accent: bool,
+    f: impl Fn(&mut Ui) + 'static,
+) -> El {
+    let title = label.into();
+    let mut btn = row()
+        .key(key.into())
+        .role("button")
+        .label(title.clone())
+        .h(28.0)
+        .px(10.0)
+        .gap(5.0)
+        .center()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(if accent {
+            paint.accent.alpha(if paint.dark { 0.16 } else { 0.11 })
+        } else {
+            paint.inset
+        })
+        .hover(if accent {
+            paint.accent.alpha(0.14)
+        } else {
+            paint.hover_wash
+        })
+        .press(paint.press_wash)
+        .on_press(f);
+    if !accent {
+        btn = btn.border(1.0, paint.line);
+    }
+    let fg = if accent { paint.accent } else { paint.subdued };
+    if let Some(glyph) = glyph {
+        btn = btn.child(icon(glyph, 13.0).color(fg));
+    }
+    btn.child(
+        text(title)
+            .font(rune::TextStyle::new(11.5, 600.0))
+            .color(fg),
+    )
+}
+
+fn launcher_app_icon(ui: &Ui, app: &bridge::PhoneApp, paint: Paint) -> El {
+    let base = el()
+        .size(32.0, 32.0)
+        .min_w(32.0)
+        .radius(9.0)
+        .continuous_corners()
+        .center();
+    if let Some((_, image)) = ui.notification_icons.get(&app.package) {
+        return base
+            .fill(paint.inset)
+            .pixels_fit(image.pixels(), SurfaceFit::Fit);
+    }
+    let palette: [&str; 6] = if paint.dark {
+        [
+            "#7aa7ff", "#57c7a0", "#e6a95c", "#b38cff", "#f0809b", "#56bfd8",
+        ]
+    } else {
+        [
+            "#2563eb", "#0f8a5f", "#b86b11", "#6d4aff", "#c93b60", "#0e7490",
+        ]
+    };
+    let hash = app
+        .package
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    let tint = rune::color::hex(palette[hash % palette.len()]).expect("valid app monogram tint");
+    let initial = app
+        .name
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .unwrap_or('A')
+        .to_uppercase()
+        .to_string();
+    base.fill(tint.alpha(if paint.dark { 0.16 } else { 0.11 }))
+        .child(
+            text(initial)
+                .font(rune::TextStyle::new(13.0, 640.0))
+                .color(tint),
+        )
+}
+
 fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
     let elev = &ui.snap.elevated;
-    let mut status_pills = row().w_full().gap(8.0).center_y();
-    for (label, ok) in [
-        ("OTP codes", elev.sensitive_notifications),
-        ("Background clipboard", elev.background_clipboard),
-        ("Battery sync", elev.doze_whitelisted),
-    ] {
-        status_pills = status_pills.child(tag(label, paint, ok));
-    }
-    if elev.shizuku_installed {
-        status_pills = status_pills.child(tag("Shizuku", paint, true));
-    }
+    let elev_summary = if elev.is_active() {
+        let mut items = Vec::new();
+        if elev.sensitive_notifications {
+            items.push("OTP codes");
+        }
+        if elev.background_clipboard {
+            items.push("Background clipboard");
+        }
+        if elev.doze_whitelisted {
+            items.push("Battery sync");
+        }
+        if elev.shizuku_installed {
+            items.push("Shizuku");
+        }
+        if items.is_empty() {
+            clean_elevated_copy(elev)
+        } else {
+            items.join(" · ")
+        }
+    } else {
+        clean_elevated_copy(elev)
+    };
 
     let wireless_panel = if !ui.wireless_open {
         el()
-    } else if compact {
-        tonal_block(
-            paint,
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(muted(
-                    "Open Wireless Debugging on your phone to pair over Wi-Fi without a cable.",
-                    paint,
-                ))
-                .child(
-                    row()
-                        .role("textbox")
-                        .w_full()
-                        .h(36.0)
-                        .px(11.0)
-                        .center_y()
-                        .radius(9.0)
-                        .continuous_corners()
-                        .fill(paint.inset)
-                        .child(
-                            text_input(&ui.wireless_endpoint, type_::BODY)
-                                .key("wireless-endpoint-input")
-                                .w_full()
-                                .single_line()
-                                .placeholder("Phone IP & port (192.168.1.25:38945)", paint.subdued)
-                                .color(paint.t.text)
-                                .caret(paint.accent, paint.accent.alpha(0.22))
-                                .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            row()
-                                .role("textbox")
-                                .grow(1.0)
-                                .h(36.0)
-                                .px(11.0)
-                                .center_y()
-                                .radius(9.0)
-                                .continuous_corners()
-                                .fill(paint.inset)
-                                .child(
-                                    text_input(&ui.wireless_code, type_::BODY)
-                                        .key("wireless-code-input")
-                                        .w_full()
-                                        .single_line()
-                                        .placeholder("6-digit pairing code", paint.subdued)
-                                        .color(paint.t.text)
-                                        .caret(paint.accent, paint.accent.alpha(0.22))
-                                        .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
-                                ),
-                        )
-                        .child(button(
-                            "elevated-wireless-pair",
-                            "Pair",
-                            paint,
-                            false,
-                            |ui| ui.pair_wireless_adb(),
-                        ))
-                        .child(button(
-                            "elevated-wireless-connect",
-                            "Connect",
-                            paint,
-                            false,
-                            |ui| ui.connect_wireless_adb(),
-                        )),
-                ),
-        )
     } else {
-        tonal_block(
-            paint,
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(muted(
-                    "Open Wireless Debugging in your phone's Developer Options to connect without a cable.",
-                    paint,
-                ))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            row()
-                                .role("textbox")
-                                .grow(1.2)
-                                .min_w(0.0)
-                                .h(36.0)
-                                .px(11.0)
-                                .center_y()
-                                .radius(9.0)
-                                .continuous_corners()
-                                .fill(paint.inset)
-                                .child(
-                                    text_input(&ui.wireless_endpoint, type_::BODY)
-                                        .key("wireless-endpoint-input")
-                                        .w_full()
-                                        .single_line()
-                                        .placeholder(
-                                            "Phone IP & port (192.168.1.25:38945)",
-                                            paint.subdued,
-                                        )
-                                        .color(paint.t.text)
-                                        .caret(paint.accent, paint.accent.alpha(0.22))
-                                        .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .role("textbox")
-                                .w(156.0)
-                                .h(36.0)
-                                .px(11.0)
-                                .center_y()
-                                .radius(9.0)
-                                .continuous_corners()
-                                .fill(paint.inset)
-                                .child(
-                                    text_input(&ui.wireless_code, type_::BODY)
-                                        .key("wireless-code-input")
-                                        .w_full()
-                                        .single_line()
-                                        .placeholder("6-digit code", paint.subdued)
-                                        .color(paint.t.text)
-                                        .caret(paint.accent, paint.accent.alpha(0.22))
-                                        .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
-                                ),
-                        )
-                        .child(button(
-                            "elevated-wireless-pair",
-                            "Pair",
-                            paint,
-                            false,
-                            |ui| ui.pair_wireless_adb(),
-                        ))
-                        .child(button(
-                            "elevated-wireless-connect",
-                            "Connect",
-                            paint,
-                            false,
-                            |ui| ui.connect_wireless_adb(),
-                        )),
-                ),
-        )
-    };
-
-    let elevated_card = card(
-        "extensions-elevated",
-        paint,
         col()
             .w_full()
-            .gap(12.0)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .center_y()
-                    .child(section_heading(
-                        &icons::SHIELD,
-                        "Enhanced phone access",
-                        "Copy verification codes and sync clipboard in the background",
-                        paint,
-                    ))
-                    .child(tag(elev.mode_label(), paint, elev.is_active())),
-            )
-            .child(tonal_block(
-                paint,
+            .gap(10.0)
+            .child(divider(paint))
+            .child(if compact {
                 col()
                     .w_full()
-                    .gap(12.0)
-                    .child(muted(clean_elevated_copy(elev), paint).max_lines(2))
-                    .child(if compact { el() } else { status_pills })
+                    .gap(8.0)
                     .child(
                         row()
+                            .role("textbox")
+                            .w_full()
+                            .h(34.0)
+                            .px(11.0)
+                            .center_y()
+                            .radius(9.0)
+                            .continuous_corners()
+                            .fill(paint.inset)
+                            .border(1.0, paint.line)
+                            .child(
+                                text_input(&ui.wireless_endpoint, type_::BODY)
+                                    .key("wireless-endpoint-input")
+                                    .w_full()
+                                    .single_line()
+                                    .placeholder(
+                                        "Phone IP & port (192.168.1.25:38945)",
+                                        paint.subdued,
+                                    )
+                                    .color(paint.t.text)
+                                    .caret(paint.accent, paint.accent.alpha(0.22))
+                                    .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
                             .gap(8.0)
                             .center_y()
-                            .child(action_button(
-                                "elevated-grant",
-                                if elev.is_active() {
-                                    "Re-apply access"
-                                } else {
-                                    "Unlock phone access"
-                                },
-                                Some(&icons::SHIELD),
+                            .child(
+                                row()
+                                    .role("textbox")
+                                    .grow(1.0)
+                                    .h(34.0)
+                                    .px(11.0)
+                                    .center_y()
+                                    .radius(9.0)
+                                    .continuous_corners()
+                                    .fill(paint.inset)
+                                    .border(1.0, paint.line)
+                                    .child(
+                                        text_input(&ui.wireless_code, type_::BODY)
+                                            .key("wireless-code-input")
+                                            .w_full()
+                                            .single_line()
+                                            .placeholder("6-digit pairing code", paint.subdued)
+                                            .color(paint.t.text)
+                                            .caret(paint.accent, paint.accent.alpha(0.22))
+                                            .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
+                                    ),
+                            )
+                            .child(button(
+                                "elevated-wireless-pair",
+                                "Pair",
                                 paint,
-                                true,
-                                |ui| ui.grant_elevated(),
+                                false,
+                                |ui| ui.pair_wireless_adb(),
                             ))
                             .child(button(
-                                "elevated-refresh",
-                                "Check status",
+                                "elevated-wireless-connect",
+                                "Connect",
                                 paint,
                                 false,
-                                |ui| ui.refresh_elevated(),
-                            ))
-                            .child(action_button(
-                                "elevated-wireless-toggle",
-                                if ui.wireless_open {
-                                    "Hide Wi-Fi setup"
-                                } else {
-                                    "Wi-Fi setup"
-                                },
-                                Some(&icons::WIFI),
-                                paint,
-                                false,
-                                |ui| ui.wireless_open = !ui.wireless_open,
+                                |ui| ui.connect_wireless_adb(),
                             )),
-                    ),
-            ))
-            .child(wireless_panel),
-    );
+                    )
+            } else {
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .role("textbox")
+                            .grow(1.2)
+                            .min_w(0.0)
+                            .h(34.0)
+                            .px(11.0)
+                            .center_y()
+                            .radius(9.0)
+                            .continuous_corners()
+                            .fill(paint.inset)
+                            .border(1.0, paint.line)
+                            .child(
+                                text_input(&ui.wireless_endpoint, type_::BODY)
+                                    .key("wireless-endpoint-input")
+                                    .w_full()
+                                    .single_line()
+                                    .placeholder(
+                                        "Phone IP & port (192.168.1.25:38945)",
+                                        paint.subdued,
+                                    )
+                                    .color(paint.t.text)
+                                    .caret(paint.accent, paint.accent.alpha(0.22))
+                                    .on_edit(|ui: &mut Ui| &mut ui.wireless_endpoint),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .role("textbox")
+                            .w(150.0)
+                            .h(34.0)
+                            .px(11.0)
+                            .center_y()
+                            .radius(9.0)
+                            .continuous_corners()
+                            .fill(paint.inset)
+                            .border(1.0, paint.line)
+                            .child(
+                                text_input(&ui.wireless_code, type_::BODY)
+                                    .key("wireless-code-input")
+                                    .w_full()
+                                    .single_line()
+                                    .placeholder("6-digit code", paint.subdued)
+                                    .color(paint.t.text)
+                                    .caret(paint.accent, paint.accent.alpha(0.22))
+                                    .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
+                            ),
+                    )
+                    .child(button(
+                        "elevated-wireless-pair",
+                        "Pair",
+                        paint,
+                        false,
+                        |ui| ui.pair_wireless_adb(),
+                    ))
+                    .child(button(
+                        "elevated-wireless-connect",
+                        "Connect",
+                        paint,
+                        false,
+                        |ui| ui.connect_wireless_adb(),
+                    ))
+            })
+    };
+
+    let elevated_actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(button(
+            "elevated-grant",
+            if elev.is_active() {
+                "Re-apply"
+            } else {
+                "Unlock"
+            },
+            paint,
+            !elev.is_active(),
+            |ui| ui.grant_elevated(),
+        ))
+        .child(button(
+            "elevated-refresh",
+            "Refresh",
+            paint,
+            false,
+            |ui| ui.refresh_elevated(),
+        ))
+        .child(action_button(
+            "elevated-wireless-toggle",
+            if ui.wireless_open {
+                "Hide Wi-Fi"
+            } else {
+                "Wi-Fi setup"
+            },
+            Some(&icons::WIFI),
+            paint,
+            false,
+            |ui| ui.wireless_open = !ui.wireless_open,
+        ));
+
+    let elevated_card = col()
+        .key("extensions-elevated")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(paint.card)
+        .border(1.0, paint.line)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            el().size(32.0, 32.0)
+                                .min_w(32.0)
+                                .radius(9.0)
+                                .continuous_corners()
+                                .fill(if elev.is_active() {
+                                    paint.green.alpha(0.14)
+                                } else {
+                                    paint.inset
+                                })
+                                .center()
+                                .child(icon(&icons::SHIELD, 16.0).color(if elev.is_active() {
+                                    paint.green
+                                } else {
+                                    paint.subdued
+                                })),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(3.0)
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .center_y()
+                                        .child(heading("Phone access", paint))
+                                        .child(tag(elev.mode_label(), paint, elev.is_active())),
+                                )
+                                .child(
+                                    text(elev_summary)
+                                        .font(rune::TextStyle::new(11.0, 450.0))
+                                        .color(paint.faint)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(elevated_actions),
+        )
+        .child(wireless_panel);
 
     let studio_panel = companion_studio_panel(ui, paint, compact);
-    let mut plugin_grid = col().key("plugin-list").w_full().gap(8.0);
-    let cols_per_row = if compact { 1 } else { 2 };
-    for chunk in ui.snap.plugins.chunks(cols_per_row) {
-        let mut line = row().w_full().gap(8.0);
+
+    let mut addon_strip = col().key("plugin-list").w_full().gap(8.0);
+    let strip_cols = if compact { 2 } else { 5 };
+    for chunk in ui.snap.plugins.chunks(strip_cols) {
+        let mut line = row().w_full().gap(6.0);
         for slot in chunk {
             let id = slot.id.clone();
             let enabled = slot.enabled;
             let running = slot.running;
-            let state_label = if running {
-                "Active"
-            } else if enabled || slot.peer_ready {
-                "Ready"
-            } else {
-                "Standby"
-            };
             let state_good = running || enabled || slot.peer_ready;
             let target_tab = match slot.id.as_str() {
                 "screen-mirror" => StudioTab::ScreenApps,
@@ -4811,61 +5014,56 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                 "telephony-sms" => StudioTab::MessagesCalls,
                 _ => StudioTab::PhoneStorage,
             };
+            let active_tab = ui.studio_tab == target_tab;
             let glyph = plugin_glyph(&slot.id);
-            let card_tile = row()
+            let chip = row()
                 .key(format!("plugin-row-{}", slot.id))
+                .role("button")
+                .label(slot.name.clone())
                 .grow(1.0)
                 .min_w(0.0)
-                .px(12.0)
-                .py(9.0)
-                .gap(10.0)
+                .h(34.0)
+                .px(10.0)
+                .gap(7.0)
                 .center_y()
-                .radius(11.0)
+                .radius(9.0)
                 .continuous_corners()
-                .fill(paint.block)
-                .child(
-                    el().size(30.0, 30.0)
-                        .radius(8.0)
-                        .continuous_corners()
-                        .fill(if state_good {
-                            paint.accent.alpha(0.14)
-                        } else {
-                            paint.inset
-                        })
-                        .center()
-                        .child(icon(glyph, 15.0).color(if state_good {
-                            paint.accent
-                        } else {
-                            paint.subdued
-                        })),
-                )
+                .fill(if active_tab {
+                    paint.selected
+                } else {
+                    paint.block
+                })
+                .border(1.0, paint.line)
+                .hover(paint.hover_wash)
+                .on_press(move |ui| {
+                    ui.studio_tab = target_tab;
+                    if !enabled {
+                        ui.run_plugin_action("enable", id.clone());
+                    }
+                })
+                .child(icon(glyph, 14.0).color(if state_good {
+                    paint.accent
+                } else {
+                    paint.faint
+                }))
                 .child(
                     text(&slot.name)
                         .grow(1.0)
                         .min_w(0.0)
-                        .font(rune::TextStyle::new(12.5, 600.0))
+                        .font(rune::TextStyle::new(11.5, 560.0))
                         .color(paint.t.text)
                         .truncate(),
                 )
-                .child(tag(state_label, paint, state_good))
-                .child(button(
-                    format!("plugin-open-{}", slot.id),
-                    "Open",
-                    paint,
-                    ui.studio_tab == target_tab,
-                    move |ui| {
-                        ui.studio_tab = target_tab;
-                        if !enabled {
-                            ui.run_plugin_action("enable", id.clone());
-                        }
-                    },
-                ));
-            line = line.child(card_tile);
+                .child(el().size(6.0, 6.0).radius(3.0).fill(if running {
+                    paint.accent
+                } else if state_good {
+                    paint.green
+                } else {
+                    paint.faint
+                }));
+            line = line.child(chip);
         }
-        if !compact && chunk.len() == 1 {
-            line = line.child(el().grow(1.0));
-        }
-        plugin_grid = plugin_grid.child(line);
+        addon_strip = addon_strip.child(line);
     }
 
     let studio_tabs = row()
@@ -4875,37 +5073,43 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         .radius(11.0)
         .continuous_corners()
         .fill(paint.inset)
-        .child(segment(
+        .border(1.0, paint.line)
+        .child(studio_tab_button(
             "studio-tab-screen",
+            &icons::CAST,
             "Screen & Apps",
             ui.studio_tab == StudioTab::ScreenApps,
             paint,
             |ui| ui.studio_tab = StudioTab::ScreenApps,
         ))
-        .child(segment(
+        .child(studio_tab_button(
             "studio-tab-camera",
-            "Camera & Snap",
+            &icons::CAMERA,
+            "Camera",
             ui.studio_tab == StudioTab::CameraSnap,
             paint,
             |ui| ui.studio_tab = StudioTab::CameraSnap,
         ))
-        .child(segment(
+        .child(studio_tab_button(
             "studio-tab-input",
+            &icons::MOUSE_POINTER,
             "Input & Media",
             ui.studio_tab == StudioTab::InputMedia,
             paint,
             |ui| ui.studio_tab = StudioTab::InputMedia,
         ))
-        .child(segment(
+        .child(studio_tab_button(
             "studio-tab-messages",
-            "Messages & Calls",
+            &icons::MESSAGE_SQUARE,
+            "Calls & SMS",
             ui.studio_tab == StudioTab::MessagesCalls,
             paint,
             |ui| ui.studio_tab = StudioTab::MessagesCalls,
         ))
-        .child(segment(
+        .child(studio_tab_button(
             "studio-tab-storage",
-            "Phone Storage",
+            &icons::FOLDER,
+            "Storage",
             ui.studio_tab == StudioTab::PhoneStorage,
             paint,
             |ui| {
@@ -4933,12 +5137,14 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .w_full()
                     .justify_between()
                     .center_y()
-                    .child(section_heading(
-                        &icons::BLOCKS,
-                        "Companion studio",
-                        "Screen & app windows, pro camera, live input, calls & SMS, and phone storage",
-                        paint,
-                    ))
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .gap(9.0)
+                            .center_y()
+                            .child(icon(&icons::BLOCKS, 18.0).color(paint.accent))
+                            .child(heading("Companion studio", paint)),
+                    )
                     .child(action_button(
                         "plugins-open-folder",
                         "Downloads",
@@ -4955,8 +5161,10 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     )),
             )
             .child(studio_tabs)
+            .child(divider(paint))
             .child(studio_panel)
-            .child(plugin_grid),
+            .child(divider(paint))
+            .child(addon_strip),
     );
 
     let has_cap = |prefix: &str| {
@@ -4965,101 +5173,74 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
             .iter()
             .any(|c| c.id.starts_with(prefix) && c.local_ready && c.peer_ready)
     };
-    let pillars: [(&str, &Icon, &str, &str, bool); 6] = [
+    let pillars: [(&str, &Icon, &str, bool); 6] = [
         (
             "pillar-clipboard",
             &icons::FILE_TEXT,
             "Clipboard & images",
-            "Instant text, screenshots, and copied files",
             has_cap("clipboard."),
         ),
         (
             "pillar-files",
             &icons::TRANSFER,
             "Files & folders",
-            "Resumable transfers with integrity verification",
             has_cap("files."),
         ),
         (
             "pillar-notifications",
             &icons::BELL,
-            "Notifications & codes",
-            "Live phone alerts and one-tap verification codes",
+            "Notifications & OTP",
             has_cap("notifications."),
         ),
         (
             "pillar-links",
             &icons::LINK,
-            "Links, maps & video",
-            "Send pages, coordinates, and video timestamps",
+            "Links & handoff",
             has_cap("handoff."),
         ),
         (
             "pillar-device",
             &icons::SMARTPHONE,
-            "Battery & Find device",
-            "Live battery status and two-way audible ring",
+            "Battery & ring",
             has_cap("device."),
         ),
         (
             "pillar-transport",
             &icons::WIFI,
-            "Direct Wi-Fi, Relay & USB",
-            "Automatic fastest route across networks or cable",
+            "LAN, Relay & USB",
             has_cap("transport."),
         ),
     ];
-    let ready_pillars = pillars.iter().filter(|p| p.4).count();
-    let mut pillar_rows = col().key("capability-list").w_full().gap(8.0);
+    let ready_pillars = pillars.iter().filter(|p| p.3).count();
+    let mut pillar_rows = col().key("capability-list").w_full().gap(6.0);
     let pillar_cols = if compact { 2 } else { 3 };
     for chunk in pillars.chunks(pillar_cols) {
-        let mut line = row().w_full().gap(8.0);
-        for &(key, glyph, title, desc, ready) in chunk {
+        let mut line = row().w_full().gap(6.0);
+        for &(key, glyph, title, ready) in chunk {
+            let status_color = if ready { paint.green } else { paint.faint };
             line = line.child(
-                col()
+                row()
                     .key(key)
                     .grow(1.0)
                     .min_w(0.0)
-                    .padding(12.0)
-                    .gap(6.0)
-                    .radius(12.0)
+                    .h(38.0)
+                    .px(11.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(10.0)
                     .continuous_corners()
                     .fill(paint.block)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .child(
-                                el().size(30.0, 30.0)
-                                    .radius(9.0)
-                                    .continuous_corners()
-                                    .fill(if ready {
-                                        paint.green.alpha(0.14)
-                                    } else {
-                                        paint.inset
-                                    })
-                                    .center()
-                                    .child(icon(glyph, 15.0).color(if ready {
-                                        paint.green
-                                    } else {
-                                        paint.subdued
-                                    })),
-                            )
-                            .child(tag(if ready { "Ready" } else { "Standby" }, paint, ready)),
-                    )
+                    .border(1.0, paint.line)
+                    .child(icon(glyph, 15.0).color(status_color))
                     .child(
                         text(title)
-                            .font(rune::TextStyle::new(12.5, 610.0))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(rune::TextStyle::new(12.0, 560.0))
                             .color(paint.t.text)
                             .truncate(),
                     )
-                    .child(
-                        text(desc)
-                            .font(rune::TextStyle::new(11.0, 450.0))
-                            .color(paint.subdued)
-                            .max_lines(2),
-                    ),
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(status_color)),
             );
         }
         pillar_rows = pillar_rows.child(line);
@@ -5070,18 +5251,19 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         paint,
         col()
             .w_full()
-            .gap(12.0)
+            .gap(10.0)
             .child(
                 row()
                     .w_full()
                     .justify_between()
                     .center_y()
-                    .child(section_heading(
-                        &icons::ZAP,
-                        "Built-in sync features",
-                        "Included out of the box with end-to-end encryption",
-                        paint,
-                    ))
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(icon(&icons::ZAP, 16.0).color(paint.subdued))
+                            .child(heading("Built-in sync", paint)),
+                    )
                     .child(tag(
                         format!("{ready_pillars} / {} ready", pillars.len()),
                         paint,
@@ -5094,7 +5276,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
     col()
         .key("extensions")
         .w_full()
-        .gap(16.0)
+        .gap(14.0)
         .child(elevated_card)
         .child(plugins_card)
         .child(capabilities_card)
@@ -5450,7 +5632,7 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
         ))
         .child(button(
             "studio-mirror-privacy",
-            "Privacy mirror (screen off)",
+            "Screen off",
             paint,
             false,
             |ui| {
@@ -5465,7 +5647,7 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
         ))
         .child(button(
             "studio-mirror-audio",
-            "Phone audio only",
+            "Audio only",
             paint,
             false,
             |ui| {
@@ -5481,7 +5663,7 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
     if mirror_running {
         mirror_bar = mirror_bar.child(button(
             "studio-mirror-stop",
-            "Stop active stream",
+            "Stop",
             paint,
             true,
             |ui| ui.run_plugin_action("stop", "screen-mirror".into()),
@@ -5489,7 +5671,7 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
     }
 
     let filter = ui.app_filter.text.trim().to_lowercase();
-    let filtered_apps: Vec<_> = ui
+    let matching_apps: Vec<_> = ui
         .snap
         .phone_apps
         .iter()
@@ -5498,67 +5680,81 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
                 || app.name.to_lowercase().contains(&filter)
                 || app.package.to_lowercase().contains(&filter)
         })
-        .take(18)
         .collect();
+    let total_matching = matching_apps.len();
+    let visible_apps: Vec<_> = matching_apps.into_iter().take(24).collect();
+    let count_label = if ui.snap.phone_apps.is_empty() {
+        String::new()
+    } else if total_matching > visible_apps.len() {
+        format!("{} of {}", visible_apps.len(), total_matching)
+    } else {
+        format!("{total_matching} apps")
+    };
 
     let mut apps_list = col().key("phone-apps-grid").w_full().gap(6.0);
     if ui.snap.phone_apps.is_empty() {
         apps_list = apps_list.child(muted(
-            "Connect your phone and click Refresh apps to launch individual Android apps in their own Windows desktop windows.",
+            "Connect your phone and refresh to launch Android apps in desktop windows.",
             paint,
         ));
-    } else if filtered_apps.is_empty() {
+    } else if visible_apps.is_empty() {
         apps_list = apps_list.child(muted("No phone apps match your search.", paint));
     } else {
         let per_row = if compact { 1 } else { 2 };
-        for chunk in filtered_apps.chunks(per_row) {
+        for chunk in visible_apps.chunks(per_row) {
             let mut r = row().w_full().gap(8.0);
             for app in chunk {
                 let pkg = app.package.clone();
+                let pkg_tile = app.package.clone();
                 let pkg_phone = app.package.clone();
                 let label = app.name.clone();
-                let initial = app
-                    .name
-                    .chars()
-                    .find(|c| !c.is_whitespace())
-                    .unwrap_or('A')
-                    .to_uppercase()
-                    .to_string();
+                let label_tile = app.name.clone();
                 r = r.child(
                     row()
-                        .key(format!("phone-app-{pkg}"))
+                        .key(format!("phone-app-{}", app.package))
                         .grow(1.0)
                         .min_w(0.0)
-                        .px(11.0)
-                        .py(8.0)
-                        .gap(9.0)
+                        .px(10.0)
+                        .py(7.0)
+                        .gap(8.0)
                         .center_y()
                         .radius(10.0)
                         .continuous_corners()
-                        .fill(paint.card)
+                        .fill(paint.block)
+                        .border(1.0, paint.line)
                         .child(
-                            el().size(30.0, 30.0)
-                                .radius(8.0)
-                                .continuous_corners()
-                                .fill(paint.accent.alpha(0.14))
-                                .center()
-                                .child(
-                                    text(initial)
-                                        .font(rune::TextStyle::new(12.5, 630.0))
-                                        .color(paint.accent),
-                                ),
-                        )
-                        .child(
-                            text(&app.name)
+                            row()
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .font(rune::TextStyle::new(12.5, 580.0))
-                                .color(paint.t.text)
-                                .truncate(),
+                                .gap(10.0)
+                                .center_y()
+                                .radius(8.0)
+                                .continuous_corners()
+                                .hover(paint.hover_wash)
+                                .press(paint.press_wash)
+                                .on_press(move |ui| {
+                                    ui.invoke_plugin(
+                                        "screen-mirror",
+                                        "launch_app",
+                                        format!("{pkg_tile}\n{label_tile}"),
+                                        "Launching phone app window",
+                                        "Opened phone app in its own desktop window",
+                                    );
+                                })
+                                .child(launcher_app_icon(ui, app, paint))
+                                .child(
+                                    text(&app.name)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .font(rune::TextStyle::new(12.5, 580.0))
+                                        .color(paint.t.text)
+                                        .truncate(),
+                                ),
                         )
-                        .child(button(
+                        .child(subtle_button(
                             format!("app-phone-{}", app.package),
                             "Phone",
+                            None,
                             paint,
                             false,
                             move |ui| {
@@ -5571,9 +5767,10 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
                                 );
                             },
                         ))
-                        .child(button(
+                        .child(subtle_button(
                             format!("app-win-{}", app.package),
-                            "PC window",
+                            "Window",
+                            Some(&icons::ARROW_UP_RIGHT),
                             paint,
                             true,
                             move |ui| {
@@ -5593,63 +5790,76 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
             }
             apps_list = apps_list.child(r);
         }
+        if total_matching > visible_apps.len() {
+            apps_list = apps_list.child(
+                text(format!(
+                    "Showing {} of {} apps · type above to filter",
+                    visible_apps.len(),
+                    total_matching
+                ))
+                .font(rune::TextStyle::new(11.0, 450.0))
+                .color(paint.faint),
+            );
+        }
     }
 
-    tonal_block(
+    let mut search_bar = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            row()
+                .role("textbox")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(34.0)
+                .px(11.0)
+                .center_y()
+                .radius(9.0)
+                .continuous_corners()
+                .fill(paint.inset)
+                .border(1.0, paint.line)
+                .child(
+                    text_input(&ui.app_filter, type_::BODY)
+                        .key("phone-app-search")
+                        .w_full()
+                        .single_line()
+                        .placeholder("Filter phone apps...", paint.subdued)
+                        .color(paint.t.text)
+                        .caret(paint.accent, paint.accent.alpha(0.22))
+                        .on_edit(|ui: &mut Ui| &mut ui.app_filter),
+                ),
+        );
+    if !count_label.is_empty() {
+        search_bar = search_bar.child(
+            text(count_label)
+                .font(rune::TextStyle::new(11.5, 520.0))
+                .color(paint.faint),
+        );
+    }
+    search_bar = search_bar.child(button(
+        "refresh-phone-apps",
+        "Refresh",
         paint,
-        col()
-            .key("studio-panel-screen")
-            .w_full()
-            .gap(12.0)
-            .child(mirror_bar)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        row()
-                            .role("textbox")
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h(34.0)
-                            .px(11.0)
-                            .center_y()
-                            .radius(9.0)
-                            .continuous_corners()
-                            .fill(paint.inset)
-                            .child(
-                                text_input(&ui.app_filter, type_::BODY)
-                                    .key("phone-app-search")
-                                    .w_full()
-                                    .single_line()
-                                    .placeholder(
-                                        "Search phone apps to open in a dedicated PC window...",
-                                        paint.subdued,
-                                    )
-                                    .color(paint.t.text)
-                                    .caret(paint.accent, paint.accent.alpha(0.22))
-                                    .on_edit(|ui: &mut Ui| &mut ui.app_filter),
-                            ),
-                    )
-                    .child(button(
-                        "refresh-phone-apps",
-                        "Refresh apps",
-                        paint,
-                        false,
-                        |ui| {
-                            ui.invoke_plugin(
-                                "screen-mirror",
-                                "list_apps",
-                                String::new(),
-                                "Syncing installed phone apps",
-                                "Phone apps list updated",
-                            );
-                        },
-                    )),
-            )
-            .child(apps_list),
-    )
+        false,
+        |ui| {
+            ui.invoke_plugin(
+                "screen-mirror",
+                "list_apps",
+                String::new(),
+                "Syncing installed phone apps",
+                "Phone apps list updated",
+            );
+        },
+    ));
+
+    col()
+        .key("studio-panel-screen")
+        .w_full()
+        .gap(12.0)
+        .child(mirror_bar)
+        .child(search_bar)
+        .child(apps_list)
 }
 
 fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
@@ -5665,7 +5875,7 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
         .center_y()
         .child(action_button(
             "studio-cam-back",
-            "Back camera (60fps + Mic)",
+            "Back camera (60fps)",
             Some(&icons::CAMERA),
             paint,
             !cam_running,
@@ -5696,7 +5906,7 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
         ))
         .child(button(
             "studio-cam-torch",
-            "Back camera + Torch",
+            "Back + Torch",
             paint,
             false,
             |ui| {
@@ -5743,7 +5953,7 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
         .center_y()
         .child(button(
             "studio-snap-photo",
-            "Snap photo on phone -> PC",
+            "Snap photo to PC",
             paint,
             false,
             |ui| {
@@ -5758,7 +5968,7 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
         ))
         .child(button(
             "studio-snap-screenshot",
-            "Capture phone screenshot -> PC",
+            "Phone screenshot",
             paint,
             false,
             |ui| {
@@ -5772,19 +5982,14 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
             },
         ));
 
-    tonal_block(
-        paint,
-        col()
-            .key("studio-panel-camera")
-            .w_full()
-            .gap(12.0)
-            .child(muted(
-                "Stream your phone's flagship camera lenses at 60fps or snap high-resolution photos straight to your PC.",
-                paint,
-            ))
-            .child(cam_row)
-            .child(capture_row),
-    )
+    col()
+        .key("studio-panel-camera")
+        .w_full()
+        .gap(12.0)
+        .child(cam_row)
+        .child(divider(paint))
+        .child(eyebrow("Quick capture", paint))
+        .child(capture_row)
 }
 
 fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
@@ -5803,21 +6008,19 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                 .role("textbox")
                 .grow(1.0)
                 .min_w(0.0)
-                .h(35.0)
+                .h(34.0)
                 .px(11.0)
                 .center_y()
                 .radius(9.0)
                 .continuous_corners()
                 .fill(paint.inset)
+                .border(1.0, paint.line)
                 .child(
                     text_input(&ui.phone_type_input, type_::BODY)
                         .key("phone-type-input")
                         .w_full()
                         .single_line()
-                        .placeholder(
-                            "Type text directly into the focused input box on your phone...",
-                            paint.subdued,
-                        )
+                        .placeholder("Type into the focused field on your phone...", paint.subdued)
                         .color(paint.t.text)
                         .caret(paint.accent, paint.accent.alpha(0.22))
                         .on_edit(|ui: &mut Ui| &mut ui.phone_type_input),
@@ -5885,7 +6088,7 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                 "Opened notification shade on phone",
             );
         }))
-        .child(button("pk-lock", "Lock phone", paint, false, |ui| {
+        .child(button("pk-lock", "Lock", paint, false, |ui| {
             ui.invoke_plugin(
                 "remote-input",
                 "phone_key",
@@ -5898,9 +6101,9 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
         .child(button(
             "pk-hid",
             if hid_running {
-                "Stop hardware trackpad"
+                "Stop trackpad"
             } else {
-                "Hardware mouse & keyboard"
+                "Mouse & keyboard"
             },
             paint,
             hid_running,
@@ -5913,27 +6116,24 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
         nav_keys = nav_keys.gap(4.0);
     }
 
-    tonal_block(
-        paint,
-        col()
-            .key("studio-panel-input")
-            .w_full()
-            .gap(12.0)
-            .child(now_playing_and_quick_controls(ui, paint, compact))
-            .child(type_bar)
-            .child(nav_keys),
-    )
+    col()
+        .key("studio-panel-input")
+        .w_full()
+        .gap(12.0)
+        .child(now_playing_and_quick_controls(ui, paint, compact))
+        .child(type_bar)
+        .child(nav_keys)
 }
 
 fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
     let ps = &ui.snap.phone_state;
     let sms_badge = if ps.sms_direct {
-        "Direct background SMS"
+        "Direct SMS"
     } else {
-        "Phone SMS composer"
+        "SMS composer"
     };
     let call_badge = if ps.call_direct {
-        "Direct call enabled"
+        "Direct call"
     } else {
         "Dialer handoff"
     };
@@ -5967,9 +6167,10 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                         .h(34.0)
                         .px(10.0)
                         .center_y()
-                        .radius(8.0)
+                        .radius(9.0)
                         .continuous_corners()
                         .fill(paint.inset)
+                        .border(1.0, paint.line)
                         .child(
                             text_input(&ui.dial_number, type_::BODY)
                                 .key("telephony-number-input")
@@ -5981,7 +6182,7 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                                 .on_edit(|ui: &mut Ui| &mut ui.dial_number),
                         ),
                 )
-                .child(button("telephony-dial", "Call now", paint, true, |ui| {
+                .child(button("telephony-dial", "Call", paint, false, |ui| {
                     let num = ui.dial_number.text.trim().to_owned();
                     if num.is_empty() {
                         ui.show_notice("Enter a phone number first", NoticeKind::Error);
@@ -6009,15 +6210,16 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                         .h(34.0)
                         .px(10.0)
                         .center_y()
-                        .radius(8.0)
+                        .radius(9.0)
                         .continuous_corners()
                         .fill(paint.inset)
+                        .border(1.0, paint.line)
                         .child(
                             text_input(&ui.sms_body, type_::BODY)
                                 .key("telephony-sms-input")
                                 .w_full()
                                 .single_line()
-                                .placeholder("Write an SMS text message...", paint.subdued)
+                                .placeholder("Write an SMS message...", paint.subdued)
                                 .color(paint.t.text)
                                 .caret(paint.accent, paint.accent.alpha(0.22))
                                 .on_edit(|ui: &mut Ui| &mut ui.sms_body),
@@ -6046,10 +6248,10 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
 
     let chat_notifs: Vec<_> = ui.snap.notifications.iter().take(6).collect();
     if !chat_notifs.is_empty() {
-        let mut threads = col().w_full().gap(6.0).child(muted(
-            "Recent messages & notifications (click Open in Notifications to reply inline):",
-            paint,
-        ));
+        let mut threads = col()
+            .w_full()
+            .gap(6.0)
+            .child(eyebrow("Recent notifications", paint));
         for item in chat_notifs {
             let nid = item.id.clone();
             threads = threads.child(
@@ -6061,7 +6263,8 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                     .center_y()
                     .radius(10.0)
                     .continuous_corners()
-                    .fill(paint.card)
+                    .fill(paint.block)
+                    .border(1.0, paint.line)
                     .child(
                         col()
                             .grow(1.0)
@@ -6075,9 +6278,10 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                             )
                             .child(muted(&item.body, paint).truncate()),
                     )
-                    .child(button(
+                    .child(subtle_button(
                         format!("msg-reply-jump-{nid}"),
                         "Reply",
+                        None,
                         paint,
                         false,
                         move |ui| {
@@ -6087,18 +6291,15 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                     )),
             );
         }
-        composer = composer.child(threads);
+        composer = composer.child(divider(paint)).child(threads);
     }
 
-    tonal_block(
-        paint,
-        col()
-            .key("studio-panel-messages")
-            .w_full()
-            .gap(10.0)
-            .child(call_alert_banner(ui, paint))
-            .child(composer),
-    )
+    col()
+        .key("studio-panel-messages")
+        .w_full()
+        .gap(10.0)
+        .child(call_alert_banner(ui, paint))
+        .child(composer)
 }
 
 fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
@@ -6112,7 +6313,13 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
         .map(|(p, _)| p.to_owned())
         .unwrap_or_default();
 
-    let mut nav_bar = row().w_full().gap(6.0).center_y();
+    let mut shortcuts = row()
+        .gap(2.0)
+        .padding(3.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(paint.inset)
+        .border(1.0, paint.line);
     for (label, target) in [
         ("Root", ""),
         ("Camera", "DCIM/Camera"),
@@ -6128,11 +6335,11 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
         } else {
             target.replace('/', "-")
         };
-        nav_bar = nav_bar.child(button(
+        shortcuts = shortcuts.child(segment(
             format!("rs-jump-{jump_id}"),
             label,
-            paint,
             active,
+            paint,
             move |ui| {
                 ui.invoke_plugin(
                     "cloud-files",
@@ -6144,6 +6351,7 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
             },
         ));
     }
+    let mut nav_bar = row().w_full().gap(6.0).center_y().child(shortcuts);
     if !cur.is_empty() {
         let up = parent_path;
         nav_bar = nav_bar.child(button("rs-up", "Up", paint, false, move |ui| {
@@ -6160,7 +6368,7 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
         .child(el().grow(1.0))
         .child(button(
             "rs-sync-explorer",
-            "Sync to File Explorer",
+            "Sync to Explorer",
             paint,
             true,
             move |ui| {
@@ -6192,18 +6400,19 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                 .role("textbox")
                 .grow(1.0)
                 .min_w(0.0)
-                .h(32.0)
+                .h(34.0)
                 .px(10.0)
                 .center_y()
-                .radius(8.0)
+                .radius(9.0)
                 .continuous_corners()
                 .fill(paint.inset)
+                .border(1.0, paint.line)
                 .child(
                     text_input(&ui.new_folder_input, type_::BODY)
                         .key("rs-mkdir-input")
                         .w_full()
                         .single_line()
-                        .placeholder("New folder name in current path...", paint.subdued)
+                        .placeholder("New folder name...", paint.subdued)
                         .color(paint.t.text)
                         .caret(paint.accent, paint.accent.alpha(0.22))
                         .on_edit(|ui: &mut Ui| &mut ui.new_folder_input),
@@ -6237,7 +6446,7 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
         ))
         .child(button(
             "rs-upload-btn",
-            "Send file to phone",
+            "Send file",
             paint,
             false,
             |ui| {
@@ -6248,12 +6457,12 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
     let mut list_col = col().w_full().gap(6.0);
     if !rs.loaded {
         list_col = list_col.child(muted(
-            "Choose a folder shortcut above or click Refresh to browse your phone's storage.",
+            "Choose a folder above or click Refresh to browse your phone's storage.",
             paint,
         ));
     } else if rs.entries.is_empty() {
         let msg = if !rs.storage_granted {
-            "Storage access needed — click Unlock phone access above or Grant folder access on your phone."
+            "Storage access needed — click Unlock above or grant folder access on your phone."
         } else {
             "This folder is empty."
         };
@@ -6274,11 +6483,12 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                     .center_y()
                     .justify_between()
                     .gap(10.0)
-                    .px(12.0)
+                    .px(11.0)
                     .py(7.0)
                     .radius(10.0)
                     .continuous_corners()
-                    .fill(paint.card)
+                    .fill(paint.block)
+                    .border(1.0, paint.line)
                     .child(
                         row()
                             .grow(1.0)
@@ -6314,9 +6524,10 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                                     .color(paint.faint),
                             ),
                     )
-                    .child(button(
+                    .child(subtle_button(
                         format!("rs-act-{idx}"),
-                        if is_dir { "Open" } else { "Save to PC" },
+                        if is_dir { "Open" } else { "Save" },
+                        None,
                         paint,
                         !is_dir,
                         move |ui| {
@@ -6343,24 +6554,22 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
         }
     }
 
-    tonal_block(
-        paint,
-        col()
-            .key("extensions-remote-storage")
-            .w_full()
-            .gap(10.0)
-            .child(muted(
-                if cur.is_empty() {
-                    "Current path: /storage/emulated/0"
-                } else {
-                    cur.as_str()
-                },
-                paint,
-            ))
-            .child(nav_bar)
-            .child(mkdir_bar)
-            .child(list_col),
-    )
+    col()
+        .key("extensions-remote-storage")
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(if cur.is_empty() {
+                "/storage/emulated/0"
+            } else {
+                cur.as_str()
+            })
+            .font(rune::TextStyle::new(11.5, 520.0))
+            .color(paint.faint),
+        )
+        .child(nav_bar)
+        .child(mkdir_bar)
+        .child(list_col)
 }
 
 fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
@@ -7346,7 +7555,12 @@ mod tests {
                 assert!(paint.hover_wash.a > 0.0 && paint.hover_wash.a <= 0.06);
                 assert!(paint.press_wash.a <= 0.12);
                 assert!(paint.line.a <= 0.19);
-                assert!(paint.card.a >= 0.80);
+                if backdrop {
+                    assert!(paint.card.a >= 0.30 && paint.card.a <= 0.75);
+                    assert!(paint.inset.a <= 0.25);
+                } else {
+                    assert!(paint.card.a >= 0.99);
+                }
                 assert_eq!(paint.hover_wash.a, Paint::new(dark).hover_wash.a);
             }
         }
@@ -8020,7 +8234,8 @@ mod tests {
         overview_ui.page = Page::Overview;
         let mut rt = Runtime::new(overview_ui, view, (1020.0, 605.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("phone-elevated").is_some());
+        assert!(rt.find("phone-elevated").is_none());
+        assert!(!texts(&rt).iter().any(|t| t.contains("End-to-end encrypted")));
         let (nx, ny) = rt.find("nav-Extensions").expect("extensions nav");
         rt.pointer_down(nx, ny);
         rt.pointer_up(nx, ny);

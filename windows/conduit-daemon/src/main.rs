@@ -156,6 +156,9 @@ struct CandidateSession {
     /// True when this side dialled. Two dialers can cross on one path, so the initiator role
     /// (not arrival order) decides which socket survives.
     initiator: bool,
+    /// Monotonic time the socket arrived (before handshake), used to distinguish a fresh phone
+    /// network-switch reconnect from a stale pre-upgrade Relay candidate.
+    accepted_at: Instant,
     negotiated: admission::Negotiated,
 }
 
@@ -166,6 +169,7 @@ struct ActiveSession {
     initiator: bool,
     /// Unique per session for one peer, so a replaced session cannot remove its successor.
     generation: u64,
+    established_at: Instant,
 }
 
 enum DaemonEvent {
@@ -1729,6 +1733,7 @@ async fn run() -> Result<()> {
                     continue;
                 }
                 let generation = admission_generation.ticket();
+                let accepted_at = Instant::now();
                 let private_key = identity.private.clone();
                 let hello_dir = dir.clone();
                 let hello_id = device_id.clone();
@@ -1753,6 +1758,7 @@ async fn run() -> Result<()> {
                         relay_endpoint,
                         generation,
                         initiator: false,
+                        accepted_at,
                         negotiated,
                     })
                 });
@@ -1781,8 +1787,9 @@ async fn run() -> Result<()> {
             }
         };
         // A duplicate socket for one peer is normal for a moment: a LAN upgrade replaces the
-        // Relay session it supersedes, and two dialers can cross on the same path. Only the
-        // winner may own that peer's session, transfers and clipboard ring.
+        // Relay session it supersedes, a newer phone Relay reconnect supersedes a half-open
+        // LAN socket after a Wi-Fi -> cellular switch, and two dialers can cross on one path.
+        // Only the winner may own that peer's session, transfers and clipboard ring.
         if let Some(existing) = active_sessions.get(&remote_id) {
             let replaces = replaces_session(
                 existing.path,
@@ -1792,6 +1799,8 @@ async fn run() -> Result<()> {
                 &device_id,
                 &remote_id,
                 desktop_status.transfers.has_active_for(&remote_id),
+                peer_kind == pairing::PeerKind::Phone,
+                candidate.accepted_at > existing.established_at,
             );
             if !replaces {
                 info!(
@@ -1929,6 +1938,7 @@ async fn run() -> Result<()> {
                 path: via,
                 initiator,
                 generation,
+                established_at: Instant::now(),
             },
         );
         refresh!();
@@ -3838,10 +3848,13 @@ fn refresh_dialers(
 /// Whether a freshly authenticated socket takes over from the live one for the same peer.
 ///
 /// A transfer in flight pins the current session. Otherwise a LAN socket always supersedes a
-/// Relay one, and two sockets that crossed on the same path resolve to the deterministic
+/// Relay one, a fresh inbound Relay reconnect from a paired phone (accepted after the existing
+/// LAN/USB session was established) replaces the half-open socket left behind by a Wi-Fi ->
+/// cellular switch, and two sockets that crossed on the same path resolve to the deterministic
 /// initiator — the smaller device id — however long the second one took to authenticate, so both
 /// machines always agree on the same survivor. Same-direction sockets are an ordinary reconnect,
 /// where the newest one replaces the dead old one.
+#[allow(clippy::too_many_arguments)]
 fn replaces_session(
     existing_path: &str,
     candidate_path: &str,
@@ -3850,12 +3863,16 @@ fn replaces_session(
     local_id: &str,
     remote_id: &str,
     existing_has_active_transfer: bool,
+    peer_is_phone: bool,
+    candidate_newer_than_existing: bool,
 ) -> bool {
     if existing_has_active_transfer {
         return false;
     }
-    // USB outranks LAN, which outranks Relay: a lower-ranked candidate never displaces a
-    // healthy higher-ranked session, and a higher-ranked candidate upgrades cleanly.
+    // USB outranks LAN, which outranks Relay: a higher-ranked candidate always upgrades cleanly.
+    // A lower-ranked candidate normally cannot displace a healthy higher-ranked session, except
+    // when a paired phone initiates a newer inbound reconnect (Android keeps only one socket per
+    // desktop, so a post-establishment Relay dial proves its old LAN socket already dropped).
     let rank = |p: &str| match p {
         "usb" => 3u8,
         "lan" => 2u8,
@@ -3865,7 +3882,10 @@ fn replaces_session(
         return true;
     }
     if rank(candidate_path) < rank(existing_path) {
-        return false;
+        return peer_is_phone
+            && !existing_initiator
+            && !candidate_initiator
+            && candidate_newer_than_existing;
     }
     if existing_path == candidate_path && existing_initiator != candidate_initiator {
         return candidate_initiator == (local_id < remote_id);
@@ -3980,6 +4000,7 @@ async fn dial_stream(
         relay_endpoint,
         generation: 0,
         initiator: true,
+        accepted_at: Instant::now(),
         negotiated,
     })
 }
@@ -4229,6 +4250,7 @@ mod peer_tests {
             path: "lan",
             initiator: false,
             generation: 1,
+            established_at: Instant::now(),
         }
     }
 
@@ -4274,28 +4296,47 @@ mod peer_tests {
     fn duplicate_sockets_keep_one_deterministic_survivor() {
         // A LAN socket replaces a Relay session unless a transfer pins the current one.
         assert!(replaces_session(
-            "relay", "lan", false, true, "a", "b", false
+            "relay", "lan", false, true, "a", "b", false, false, true
         ));
         assert!(!replaces_session(
-            "relay", "lan", false, true, "a", "b", true
+            "relay", "lan", false, true, "a", "b", true, false, true
         ));
-        // A relay candidate never displaces a healthy LAN session.
+        // A relay candidate never displaces a healthy desktop LAN session.
         assert!(!replaces_session(
-            "lan", "relay", false, true, "a", "b", false
+            "lan", "relay", false, true, "a", "b", false, false, true
+        ));
+        // A stale pre-upgrade Relay candidate never displaces a phone's newer LAN session.
+        assert!(!replaces_session(
+            "lan", "relay", false, false, "a", "b", false, true, false
+        ));
+        // A newer inbound Relay reconnect from a paired phone (e.g. Wi-Fi -> cellular switch)
+        // replaces the half-open LAN socket instead of causing a reconnect loop.
+        assert!(replaces_session(
+            "lan", "relay", false, false, "a", "b", false, true, true
+        ));
+        // An active file transfer still pins the existing LAN session.
+        assert!(!replaces_session(
+            "lan", "relay", false, false, "a", "b", true, true, true
         ));
 
         // Both sides dialled: the smaller id is the initiator, so its own socket survives however
         // late the crossed socket authenticated.
-        assert!(replaces_session("lan", "lan", false, true, "a", "b", false));
-        assert!(!replaces_session(
-            "lan", "lan", true, false, "a", "b", false
+        assert!(replaces_session(
+            "lan", "lan", false, true, "a", "b", false, false, true
         ));
         assert!(!replaces_session(
-            "lan", "lan", false, true, "b", "a", false
+            "lan", "lan", true, false, "a", "b", false, false, true
         ));
-        assert!(replaces_session("lan", "lan", true, false, "b", "a", false));
+        assert!(!replaces_session(
+            "lan", "lan", false, true, "b", "a", false, false, true
+        ));
+        assert!(replaces_session(
+            "lan", "lan", true, false, "b", "a", false, false, true
+        ));
         // Same direction is an ordinary reconnect: the newest socket replaces the dead one.
-        assert!(replaces_session("lan", "lan", true, true, "a", "b", false));
+        assert!(replaces_session(
+            "lan", "lan", true, true, "a", "b", false, false, true
+        ));
     }
 
     #[test]

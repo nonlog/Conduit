@@ -64,6 +64,9 @@ class ReconnectBackoffTest {
         assertEquals(false, shouldRecoverEstablishedLinkImmediately(true, false, true, false))
         assertEquals(false, shouldRecoverEstablishedLinkImmediately(true, true, false, false))
         assertEquals(false, shouldRecoverEstablishedLinkImmediately(true, true, true, true))
+        // One short-lived drop still gets immediate recovery; repeated flaps fall back to backoff.
+        assertEquals(true, shouldRecoverEstablishedLinkImmediately(true, true, true, false, 1))
+        assertEquals(false, shouldRecoverEstablishedLinkImmediately(true, true, true, false, 2))
     }
 
     @Test

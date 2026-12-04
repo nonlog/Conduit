@@ -197,17 +197,23 @@ internal fun shouldFallbackToRelayAfterLanFailure(
     !wasLinked && route == "LAN" && !relayAttemptActive &&
         networkUp && linkWanted && hasPairedPeer
 
+internal const val SHORT_SESSION_MS = 15_000L
+internal const val MAX_IMMEDIATE_SHORT_RECOVERIES = 1
+
 /**
  * A link that was genuinely established gets one immediate repair attempt before we demote the
- * service and enter notification-free offline backoff. This keeps a screen-off transient from
- * turning into a long outage while still removing the notification when the desktop is really gone.
+ * service and enter notification-free offline backoff. Bounded by [MAX_IMMEDIATE_SHORT_RECOVERIES]
+ * so a flapping or server-rejected connection cannot spin-loop connected -> idle -> redial.
  */
 internal fun shouldRecoverEstablishedLinkImmediately(
     wasLinked: Boolean,
     networkUp: Boolean,
     linkWanted: Boolean,
     pairingActive: Boolean,
-): Boolean = wasLinked && networkUp && linkWanted && !pairingActive
+    consecutiveShortSessions: Int = 0,
+): Boolean =
+    wasLinked && networkUp && linkWanted && !pairingActive &&
+        consecutiveShortSessions <= MAX_IMMEDIATE_SHORT_RECOVERIES
 
 /** Sent by the UI. A disconnect has to be remembered, or START_STICKY undoes the user's tap. */
 const val ACTION_CONNECT = "com.conduit.sync.CONNECT"
@@ -346,6 +352,10 @@ class SyncService : Service() {
     @Volatile private var relayAttemptConnected = false
 
     @Volatile private var relayConnectedAtMs = 0L
+
+    @Volatile private var sessionConnectedAtMs = 0L
+
+    private var consecutiveShortSessions = 0
 
     @Volatile private var relayAttemptStartedAtMs = 0L
 
@@ -613,6 +623,9 @@ class SyncService : Service() {
                     val previousDefault = defaultNetwork
                     defaultNetwork = net
                     networkUp = true
+                    if (previousDefault != null && previousDefault != net) {
+                        consecutiveShortSessions = 0
+                    }
                     cancelRetry()
                     // onAvailable can repeat the current default. Only a new default
                     // invalidates a Relay socket (including its indefinitely parked waiter).
@@ -856,12 +869,14 @@ class SyncService : Service() {
                             // A completed handshake is the only proof the path works, so it is
                             // the only thing that earns a reset back to the short interval.
                             LinkState.Connected -> {
+                                val nowElapsed = SystemClock.elapsedRealtime()
+                                sessionConnectedAtMs = nowElapsed
                                 relayAttempt?.let { endpoint ->
                                     relayAttemptConnected = true
                                     // A newly-established Relay session is a fresh opportunity to
                                     // discover the same desktop directly on the physical LAN.
                                     relayLanRecheckDone = false
-                                    relayConnectedAtMs = SystemClock.elapsedRealtime()
+                                    relayConnectedAtMs = nowElapsed
                                     val sessionUpMs = (relayConnectedAtMs - relayAttemptStartedAtMs).coerceAtLeast(1L)
                                     relayQuality.connected(
                                         relayNetworkClass,
@@ -897,16 +912,31 @@ class SyncService : Service() {
                                 val wasLinked = previousState == LinkState.Connected
                                 val endpoint = relayAttempt
                                 val wasConnected = relayAttemptConnected
+                                val nowElapsed = SystemClock.elapsedRealtime()
                                 val connectedFor =
                                     if (wasConnected) {
-                                        SystemClock.elapsedRealtime() - relayConnectedAtMs
+                                        (nowElapsed - relayConnectedAtMs).coerceAtLeast(0L)
                                     } else {
                                         0L
                                     }
+                                val sessionDurationMs =
+                                    if (wasLinked && sessionConnectedAtMs > 0L) {
+                                        (nowElapsed - sessionConnectedAtMs).coerceAtLeast(0L)
+                                    } else {
+                                        0L
+                                    }
+                                sessionConnectedAtMs = 0L
                                 main.post {
                                     if (!isCurrentLinkGeneration(eventGeneration, link.sessionGeneration)) {
                                         Log.d(TAG, "ignoring delayed Idle from superseded session $eventGeneration")
                                         return@post
+                                    }
+                                    if (wasLinked) {
+                                        if (sessionDurationMs >= SHORT_SESSION_MS) {
+                                            consecutiveShortSessions = 0
+                                        } else {
+                                            consecutiveShortSessions += 1
+                                        }
                                     }
                                     // The explicit unpair closes this transport on purpose. Its
                                     // old Idle event must not start an unwanted reconnect to the
@@ -992,6 +1022,7 @@ class SyncService : Service() {
                                             networkUp,
                                             Settings.linkWanted,
                                             pairingActive(),
+                                            consecutiveShortSessions,
                                         )
                                     ) {
                                         // Do not first demote and then wait five uptime seconds: in deep Doze that
@@ -1002,9 +1033,20 @@ class SyncService : Service() {
                                         retryMs = RETRY_MIN_MS
                                         showConnectingNotification()
                                         scheduleOfflineDemotion()
-                                        Log.i(TAG, "established session lost; trying one immediate recovery")
+                                        Log.i(
+                                            TAG,
+                                            "established session lost (duration=${sessionDurationMs}ms, " +
+                                                "flaps=$consecutiveShortSessions); trying one immediate recovery",
+                                        )
                                         redial()
                                         return@post
+                                    }
+                                    if (wasLinked && consecutiveShortSessions > MAX_IMMEDIATE_SHORT_RECOVERIES) {
+                                        Log.i(
+                                            TAG,
+                                            "session flapped $consecutiveShortSessions times; " +
+                                                "entering backoff instead of immediate redial",
+                                        )
                                     }
 
                                     // Either the immediate repair attempt failed, or this was never a proven
@@ -1671,6 +1713,7 @@ class SyncService : Service() {
             // the short interval, so the user never waits out a backoff they did not cause.
             intent?.action == ACTION_CONNECT -> {
                 Settings.linkWanted = true
+                consecutiveShortSessions = 0
                 // The master switch outranks per-computer pauses: a phone whose computers were
                 // all paused one by one must connect again on this tap.
                 if (PairedDesktops.list(filesDir).let { it.isNotEmpty() && it.none { peer -> peer.enabled } }) {
