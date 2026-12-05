@@ -1957,7 +1957,7 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
                             false,
                             |ui| ui.ring_phone(false),
                         ));
-                        if !ui.snap.pairing.paired {
+                        if !ui.snap.pairing.paired && !conn.linked {
                             secondary = secondary.child(action_button(
                                 "connection-pair",
                                 "Pair phone",
@@ -7915,6 +7915,7 @@ mod tests {
         assert!(rt.state.snap.pairing.paired);
         assert!(!rt.state.snap.connection.linked);
         rt.state.snap.pairing.paired = false;
+        rt.invalidate();
         rt.frame(2.0 / 60.0);
         assert!(rt.find("connection-pair").is_some());
     }
@@ -7929,6 +7930,7 @@ mod tests {
         let before_summary = rt.find("overview-summary").expect("overview summary");
         rt.state
             .show_notice("Checking phone access...", NoticeKind::Progress);
+        rt.invalidate();
         rt.frame(1.0 / 60.0);
         assert!(rt.find("notice").is_some());
         assert!(rt.find("dismiss-notice").is_some());
