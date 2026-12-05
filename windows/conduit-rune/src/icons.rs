@@ -157,6 +157,161 @@ lucide!(
     "lucide-wifi",
     r#"<path d="M2 8.82a15 15 0 0 1 20 0M5 12.85a10 10 0 0 1 14 0M8.5 16.43a5 5 0 0 1 7 0" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="20" r="1.2" fill="currentColor"/>"#
 );
+lucide!(
+    SEARCH,
+    "lucide-search",
+    r#"<circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="m21 21-4.35-4.35" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    LAYERS,
+    "lucide-layers",
+    r#"<path d="m12 2 10 5-10 5L2 7l10-5ZM2 12l10 5 10-5M2 17l10 5 10-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    POWER,
+    "lucide-power",
+    r#"<path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    REFRESH,
+    "lucide-refresh-cw",
+    r#"<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16M16 16h5v5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    EXTERNAL_LINK,
+    "lucide-external-link",
+    r#"<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    CHEVRON_RIGHT,
+    "lucide-chevron-right",
+    r#"<path d="m9 18 6-6-6-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    PLAY,
+    "lucide-play",
+    r#"<path d="m6 4 14 8-14 8V4Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    PAUSE,
+    "lucide-pause",
+    r#"<rect x="6" y="4" width="4" height="16" rx="1" fill="none" stroke="currentColor" stroke-width="1.75"/><rect x="14" y="4" width="4" height="16" rx="1" fill="none" stroke="currentColor" stroke-width="1.75"/>"#
+);
+lucide!(
+    SKIP_BACK,
+    "lucide-skip-back",
+    r#"<path d="M19 20 9 12l10-8v16ZM5 19V5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    SKIP_FORWARD,
+    "lucide-skip-forward",
+    r#"<path d="m5 4 10 8-10 8V4ZM19 5v14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    FLASHLIGHT,
+    "lucide-flashlight",
+    r#"<path d="M18 6c0 2-2 2-2 4v10a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2V10c0-2-2-2-2-4V2h12v4ZM6 6h12M12 12v2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    VOLUME_2,
+    "lucide-volume-2",
+    r#"<path d="M11 5 6 9H2v6h4l5 4V5ZM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    VOLUME_1,
+    "lucide-volume-1",
+    r#"<path d="M11 5 6 9H2v6h4l5 4V5ZM15.54 8.46a5 5 0 0 1 0 7.07" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    VOLUME_X,
+    "lucide-volume-x",
+    r#"<path d="M11 5 6 9H2v6h4l5 4V5ZM22 9l-6 6M16 9l6 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    VIBRATE,
+    "lucide-vibrate",
+    r#"<rect x="8" y="5" width="8" height="14" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="m2 8 2 2-2 2 2 2-2 2M22 8l-2 2 2 2-2 2 2 2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    CAMERA_STILL,
+    "lucide-camera",
+    r#"<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="13" r="3" fill="none" stroke="currentColor" stroke-width="1.75"/>"#
+);
+lucide!(
+    EYE_OFF,
+    "lucide-eye-off",
+    r#"<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M2 2l20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    SQUARE,
+    "lucide-square",
+    r#"<rect x="5" y="5" width="14" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.75"/>"#
+);
+lucide!(
+    KEYBOARD,
+    "lucide-keyboard",
+    r#"<rect x="2" y="5" width="20" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h.01M12 13h.01M16 13h.01M7 16h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#
+);
+lucide!(
+    ARROW_LEFT,
+    "lucide-arrow-left",
+    r#"<path d="m12 19-7-7 7-7M19 12H5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    ARROW_UP,
+    "lucide-arrow-up",
+    r#"<path d="m5 12 7-7 7 7M12 19V5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    LOCK,
+    "lucide-lock",
+    r#"<rect x="4" y="11" width="16" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M7 11V7a5 5 0 0 1 10 0v4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    PHONE,
+    "lucide-phone",
+    r#"<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    PHONE_OFF,
+    "lucide-phone-off",
+    r#"<path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07M14.5 2.5 2 15M6.59 6.59A19.79 19.79 0 0 1 2 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    DOWNLOAD,
+    "lucide-download",
+    r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    FOLDER_PLUS,
+    "lucide-folder-plus",
+    r#"<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/><path d="M12 11v6M9 14h6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#
+);
+lucide!(
+    TRASH,
+    "lucide-trash-2",
+    r#"<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    COPY,
+    "lucide-copy",
+    r#"<rect x="9" y="9" width="13" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    ALERT_CIRCLE,
+    "lucide-alert-circle",
+    r#"<circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M12 8v4M12 16h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+lucide!(
+    ROTATE_CCW,
+    "lucide-rotate-ccw",
+    r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    PLUS,
+    "lucide-plus",
+    r#"<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>"#
+);
 
 #[cfg(test)]
 mod tests {
@@ -200,6 +355,37 @@ mod tests {
             &MESSAGE_SQUARE,
             &MOUSE_POINTER,
             &WIFI,
+            &SEARCH,
+            &LAYERS,
+            &POWER,
+            &REFRESH,
+            &EXTERNAL_LINK,
+            &CHEVRON_RIGHT,
+            &PLAY,
+            &PAUSE,
+            &SKIP_BACK,
+            &SKIP_FORWARD,
+            &FLASHLIGHT,
+            &VOLUME_2,
+            &VOLUME_1,
+            &VOLUME_X,
+            &VIBRATE,
+            &CAMERA_STILL,
+            &EYE_OFF,
+            &SQUARE,
+            &KEYBOARD,
+            &ARROW_LEFT,
+            &ARROW_UP,
+            &LOCK,
+            &PHONE,
+            &PHONE_OFF,
+            &DOWNLOAD,
+            &FOLDER_PLUS,
+            &TRASH,
+            &COPY,
+            &ALERT_CIRCLE,
+            &ROTATE_CCW,
+            &PLUS,
         ] {
             assert!(
                 rune::text::icon_coverage(icon, 24)

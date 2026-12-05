@@ -16,8 +16,9 @@ use notices::{Kind as NoticeKind, Notice};
 use notify::{RecursiveMode, Watcher};
 use rune::tok::{self, Theme, type_};
 use rune::{
-    App, AppHandle, AppSpec, Color, Cx, El, Icon, Image, ImageCache, Key, KeyEvent, ScrollSpec,
-    SurfaceFit, TextEdit, Tx, Waker, col, el, icon, row, text, text_input,
+    App, AppHandle, AppSpec, Color, Cx, Edge, El, Icon, Image, ImageCache, Key, KeyEvent,
+    ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, Waker, col, el, icon, row, text,
+    text_input,
 };
 #[cfg(test)]
 use rune::{Env, Runtime};
@@ -1326,11 +1327,11 @@ fn action_button(
         .key(key.into())
         .role("button")
         .label(title.clone())
-        .h(36.0)
-        .px(14.0)
-        .gap(8.0)
+        .h(34.0)
+        .px(12.0)
+        .gap(7.0)
         .center()
-        .radius(11.0)
+        .radius(10.0)
         .continuous_corners()
         .fill(if primary {
             paint.primary_fill
@@ -1352,15 +1353,67 @@ fn action_button(
         content = content.border(1.0, paint.line);
     }
     if let Some(glyph) = glyph {
-        content = content.child(icon(glyph, 17.0).color(if primary {
+        content = content.child(icon(glyph, 15.0).color(if primary {
             Color::WHITE
         } else {
-            paint.t.text
+            paint.subdued
         }));
     }
     content.child(
         text(title)
             .font(rune::TextStyle::new(12.0, 580.0))
+            .color(if primary { Color::WHITE } else { paint.t.text }),
+    )
+}
+
+fn compact_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: Option<&'static Icon>,
+    paint: Paint,
+    primary: bool,
+    f: impl Fn(&mut Ui) + 'static,
+) -> El {
+    let title = label.into();
+    let mut content = row()
+        .key(key.into())
+        .role("button")
+        .label(title.clone())
+        .h(30.0)
+        .px(10.0)
+        .gap(6.0)
+        .center()
+        .radius(9.0)
+        .continuous_corners()
+        .fill(if primary {
+            paint.primary_fill
+        } else {
+            paint.inset
+        })
+        .hover(if primary {
+            Color::WHITE.alpha(0.08)
+        } else {
+            paint.hover_wash
+        })
+        .press(if primary {
+            Color::WHITE.alpha(0.15)
+        } else {
+            paint.press_wash
+        })
+        .on_press(f);
+    if !primary {
+        content = content.border(1.0, paint.line);
+    }
+    if let Some(glyph) = glyph {
+        content = content.child(icon(glyph, 14.0).color(if primary {
+            Color::WHITE
+        } else {
+            paint.subdued
+        }));
+    }
+    content.child(
+        text(title)
+            .font(rune::TextStyle::new(11.5, 580.0))
             .color(if primary { Color::WHITE } else { paint.t.text }),
     )
 }
@@ -1895,34 +1948,40 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
                         true,
                         |ui| ui.open_picker(),
                     ))
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .child(action_button(
-                                "connection-ring",
-                                "Ring phone",
-                                Some(&icons::BELL),
+                    .child({
+                        let mut secondary = row().gap(6.0).child(action_button(
+                            "connection-ring",
+                            "Ring phone",
+                            Some(&icons::BELL),
+                            paint,
+                            false,
+                            |ui| ui.ring_phone(false),
+                        ));
+                        if !ui.snap.pairing.paired {
+                            secondary = secondary.child(action_button(
+                                "connection-pair",
+                                "Pair phone",
+                                Some(&icons::QR_CODE),
                                 paint,
                                 false,
-                                |ui| ui.ring_phone(false),
-                            ))
-                            .child(button("connection-pair", "Pairing", paint, false, |ui| {
-                                ui.navigate(Page::Pairing)
-                            }))
-                            .child(button(
-                                "connection-toggle",
-                                if ui.link_busy {
-                                    "Working..."
-                                } else if conn.paused {
-                                    "Connect"
-                                } else {
-                                    "Disconnect"
-                                },
-                                paint,
-                                conn.paused,
-                                |ui| ui.toggle_connection(),
-                            )),
-                    ),
+                                |ui| ui.navigate(Page::Pairing),
+                            ));
+                        }
+                        secondary.child(action_button(
+                            "connection-toggle",
+                            if ui.link_busy {
+                                "Working..."
+                            } else if conn.paused {
+                                "Connect"
+                            } else {
+                                "Disconnect"
+                            },
+                            Some(&icons::POWER),
+                            paint,
+                            conn.paused,
+                            |ui| ui.toggle_connection(),
+                        ))
+                    }),
             ),
     )
 }
@@ -2030,9 +2089,10 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
     if !tr.terminal {
         let pause_id = tr.id.clone();
         let is_paused = tr.state == "paused";
-        body = body.child(button(
+        body = body.child(compact_button(
             format!("pause-{}", tr.id),
             if is_paused { "Resume" } else { "Pause" },
+            Some(if is_paused { &icons::PLAY } else { &icons::PAUSE }),
             paint,
             false,
             move |ui| {
@@ -2045,9 +2105,10 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
             },
         ));
         let id = tr.id.clone();
-        body = body.child(button(
+        body = body.child(compact_button(
             format!("cancel-{}", tr.id),
             "Cancel",
+            Some(&icons::CLOSE),
             paint,
             false,
             move |ui| {
@@ -2086,9 +2147,10 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
             let open_name = tr.name.clone();
             let reveal_name = tr.name.clone();
             body = body
-                .child(button(
+                .child(compact_button(
                     format!("open-{}", tr.id),
                     "Open",
+                    Some(&icons::EXTERNAL_LINK),
                     paint,
                     false,
                     move |ui| {
@@ -2096,9 +2158,10 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
                         ui.operation("Opening file", move || bridge::open_received_file(&name));
                     },
                 ))
-                .child(button(
+                .child(compact_button(
                     format!("reveal-{}", tr.id),
                     "Folder",
+                    Some(&icons::FOLDER),
                     paint,
                     false,
                     move |ui| {
@@ -2203,9 +2266,14 @@ fn overview(ui: &Ui, paint: Paint) -> El {
                     .center_y()
                     .justify_between()
                     .child(heading("Recent transfers", paint))
-                    .child(button("show-transfers", "View all", paint, false, |ui| {
-                        ui.navigate(Page::Transfers)
-                    })),
+                    .child(compact_button(
+                        "show-transfers",
+                        "View all",
+                        Some(&icons::CHEVRON_RIGHT),
+                        paint,
+                        false,
+                        |ui| ui.navigate(Page::Transfers),
+                    )),
             )
             .child(transfer_list(ui, paint, 4))
             .child(
@@ -2266,13 +2334,14 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
         |ui| ui.operation("Opening downloads", || bridge::open_folder("received")),
     ));
     if has_terminal {
-        actions = actions.child(button(
+        actions = actions.child(action_button(
             "clear-transfers",
             if ui.confirm.as_deref() == Some("transfers") {
                 "Confirm clear"
             } else {
                 "Clear history"
             },
+            Some(&icons::TRASH),
             paint,
             false,
             |ui| {
@@ -2665,9 +2734,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
         let mut actions = row().gap(8.0).center_y();
         if let Some(code) = otp_code {
             let copy_code = code.clone();
-            actions = actions.child(button(
+            actions = actions.child(compact_button(
                 format!("copy-otp-{}", notification.id),
                 format!("Copy {code}"),
+                Some(&icons::COPY),
                 paint,
                 true,
                 move |ui| {
@@ -2685,9 +2755,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
             } else {
                 format!("{}\n{}", notification.title, notification.body)
             };
-            actions = actions.child(button(
+            actions = actions.child(compact_button(
                 format!("copy-notif-{}", notification.id),
                 "Copy text",
+                Some(&icons::COPY),
                 paint,
                 false,
                 move |ui| {
@@ -2699,9 +2770,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
             ));
             if !notification.key.is_empty() {
                 let dismiss_key = notification.key.clone();
-                actions = actions.child(button(
+                actions = actions.child(compact_button(
                     format!("dismiss-notif-{}", notification.id),
                     "Dismiss",
+                    Some(&icons::CLOSE),
                     paint,
                     false,
                     move |ui| {
@@ -2716,9 +2788,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
             }
             if !notification.package.is_empty() {
                 let mute_pkg = notification.package.clone();
-                actions = actions.child(button(
+                actions = actions.child(compact_button(
                     format!("mute-notif-{}", notification.id),
                     "Mute app",
+                    Some(&icons::VOLUME_X),
                     paint,
                     false,
                     move |ui| {
@@ -2895,9 +2968,10 @@ fn links(ui: &Ui, paint: Paint) -> El {
                                     .truncate_middle(),
                             ),
                     )
-                    .child(button(
+                    .child(compact_button(
                         format!("copy-link-{}", item.id),
                         "Copy",
+                        Some(&icons::COPY),
                         paint,
                         false,
                         {
@@ -2940,13 +3014,14 @@ fn links(ui: &Ui, paint: Paint) -> El {
                         "Links received from your phone",
                         paint,
                     ))
-                    .child(button(
+                    .child(action_button(
                         "clear-links",
                         if ui.confirm.as_deref() == Some("links") {
                             "Confirm clear"
                         } else {
                             "Clear"
                         },
+                        Some(&icons::TRASH),
                         paint,
                         ui.confirm.as_deref() == Some("links"),
                         |ui| {
@@ -4437,9 +4512,14 @@ fn command_palette_panel(ui: &Ui, paint: Paint) -> El {
                                     .on_edit(|ui: &mut Ui| &mut ui.palette_query),
                             ),
                     )
-                    .child(button("palette-close", "Close", paint, false, |ui| {
-                        ui.palette_open = false;
-                    })),
+                    .child(compact_button(
+                        "palette-close",
+                        "Close",
+                        Some(&icons::CLOSE),
+                        paint,
+                        false,
+                        |ui| ui.palette_open = false,
+                    )),
             )
             .child(list),
     )
@@ -4503,20 +4583,35 @@ fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
                 .justify_between()
                 .center_y()
                 .child(heading(&format!("Shelf ({})", ui.shelf_items.len()), paint))
-                .child(button("shelf-close", "Close", paint, false, |ui| {
-                    ui.shelf_open = false;
-                })),
+                .child(compact_button(
+                    "shelf-close",
+                    "Close",
+                    Some(&icons::CLOSE),
+                    paint,
+                    false,
+                    |ui| ui.shelf_open = false,
+                )),
         )
         .child(
             row()
                 .w_full()
                 .gap(6.0)
-                .child(button("shelf-add-files", "+ Files", paint, false, |ui| {
-                    ui.pick_shelf_files();
-                }))
-                .child(button("shelf-add-folder", "+ Folder", paint, false, |ui| {
-                    ui.pick_shelf_folder();
-                })),
+                .child(compact_button(
+                    "shelf-add-files",
+                    "Files",
+                    Some(&icons::PLUS),
+                    paint,
+                    false,
+                    |ui| ui.pick_shelf_files(),
+                ))
+                .child(compact_button(
+                    "shelf-add-folder",
+                    "Folder",
+                    Some(&icons::FOLDER_PLUS),
+                    paint,
+                    false,
+                    |ui| ui.pick_shelf_folder(),
+                )),
         )
         .child(
             row()
@@ -4544,9 +4639,14 @@ fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
                                 .on_edit(|ui: &mut Ui| &mut ui.shelf_link),
                         ),
                 )
-                .child(button("shelf-add-link", "Add", paint, false, |ui| {
-                    ui.stage_shelf_link();
-                })),
+                .child(compact_button(
+                    "shelf-add-link",
+                    "Add",
+                    Some(&icons::LINK),
+                    paint,
+                    false,
+                    |ui| ui.stage_shelf_link(),
+                )),
         )
         .child(
             col()
@@ -4569,9 +4669,14 @@ fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
                     true,
                     |ui| ui.send_shelf_all(),
                 ))
-                .child(button("shelf-clear", "Clear", paint, false, |ui| {
-                    ui.clear_shelf();
-                })),
+                .child(action_button(
+                    "shelf-clear",
+                    "Clear",
+                    Some(&icons::TRASH),
+                    paint,
+                    false,
+                    |ui| ui.clear_shelf(),
+                )),
         )
 }
 
@@ -4819,16 +4924,18 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                                             .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
                                     ),
                             )
-                            .child(button(
+                            .child(action_button(
                                 "elevated-wireless-pair",
                                 "Pair",
+                                Some(&icons::QR_CODE),
                                 paint,
                                 false,
                                 |ui| ui.pair_wireless_adb(),
                             ))
-                            .child(button(
+                            .child(action_button(
                                 "elevated-wireless-connect",
                                 "Connect",
+                                Some(&icons::LINK),
                                 paint,
                                 false,
                                 |ui| ui.connect_wireless_adb(),
@@ -4887,16 +4994,18 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                                     .on_edit(|ui: &mut Ui| &mut ui.wireless_code),
                             ),
                     )
-                    .child(button(
+                    .child(action_button(
                         "elevated-wireless-pair",
                         "Pair",
+                        Some(&icons::QR_CODE),
                         paint,
                         false,
                         |ui| ui.pair_wireless_adb(),
                     ))
-                    .child(button(
+                    .child(action_button(
                         "elevated-wireless-connect",
                         "Connect",
+                        Some(&icons::LINK),
                         paint,
                         false,
                         |ui| ui.connect_wireless_adb(),
@@ -4907,20 +5016,26 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
     let elevated_actions = row()
         .gap(6.0)
         .center_y()
-        .child(button(
+        .child(action_button(
             "elevated-grant",
             if elev.is_active() {
                 "Re-apply"
             } else {
                 "Unlock"
             },
+            Some(&icons::SHIELD),
             paint,
             !elev.is_active(),
             |ui| ui.grant_elevated(),
         ))
-        .child(button("elevated-refresh", "Refresh", paint, false, |ui| {
-            ui.refresh_elevated()
-        }))
+        .child(action_button(
+            "elevated-refresh",
+            "Refresh",
+            Some(&icons::REFRESH),
+            paint,
+            false,
+            |ui| ui.refresh_elevated(),
+        ))
         .child(action_button(
             "elevated-wireless-toggle",
             if ui.wireless_open {
@@ -5301,19 +5416,27 @@ fn call_alert_banner(ui: &Ui, paint: Paint) -> El {
     };
     let mut actions = row().gap(8.0).center_y();
     if ringing {
-        actions = actions.child(button("call-answer-btn", "Answer", paint, true, |ui| {
-            ui.invoke_plugin(
-                "telephony-sms",
-                "answer_call",
-                String::new(),
-                "Answering phone call",
-                "Call answered",
-            );
-        }));
+        actions = actions.child(action_button(
+            "call-answer-btn",
+            "Answer",
+            Some(&icons::PHONE),
+            paint,
+            true,
+            |ui| {
+                ui.invoke_plugin(
+                    "telephony-sms",
+                    "answer_call",
+                    String::new(),
+                    "Answering phone call",
+                    "Call answered",
+                );
+            },
+        ));
     }
-    actions = actions.child(button(
+    actions = actions.child(action_button(
         "call-decline-btn",
         if ringing { "Decline" } else { "End call" },
+        Some(&icons::PHONE_OFF),
         paint,
         false,
         |ui| {
@@ -5418,18 +5541,26 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
             row()
                 .gap(6.0)
                 .center_y()
-                .child(button("np-prev", "Prev", paint, false, |ui| {
-                    ui.invoke_plugin(
-                        "remote-input",
-                        "media",
-                        "prev".into(),
-                        "Previous track",
-                        "Skipped to previous track",
-                    );
-                }))
-                .child(button(
+                .child(compact_button(
+                    "np-prev",
+                    "Prev",
+                    Some(&icons::SKIP_BACK),
+                    paint,
+                    false,
+                    |ui| {
+                        ui.invoke_plugin(
+                            "remote-input",
+                            "media",
+                            "prev".into(),
+                            "Previous track",
+                            "Skipped to previous track",
+                        );
+                    },
+                ))
+                .child(compact_button(
                     "np-play",
                     if ps.media_playing { "Pause" } else { "Play" },
+                    Some(if ps.media_playing { &icons::PAUSE } else { &icons::PLAY }),
                     paint,
                     ps.media_playing,
                     |ui| {
@@ -5442,15 +5573,22 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                         );
                     },
                 ))
-                .child(button("np-next", "Next", paint, false, |ui| {
-                    ui.invoke_plugin(
-                        "remote-input",
-                        "media",
-                        "next".into(),
-                        "Next track",
-                        "Skipped to next track",
-                    );
-                })),
+                .child(compact_button(
+                    "np-next",
+                    "Next",
+                    Some(&icons::SKIP_FORWARD),
+                    paint,
+                    false,
+                    |ui| {
+                        ui.invoke_plugin(
+                            "remote-input",
+                            "media",
+                            "next".into(),
+                            "Next track",
+                            "Skipped to next track",
+                        );
+                    },
+                )),
         );
 
     let torch_on = ps.torch_on;
@@ -5460,11 +5598,12 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
     let mut controls_row = row()
         .key("quick-phone-controls")
         .w_full()
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
-        .child(button(
+        .child(compact_button(
             "qc-torch",
             if torch_on { "Torch on" } else { "Flashlight" },
+            Some(&icons::FLASHLIGHT),
             paint,
             torch_on,
             move |ui| {
@@ -5482,9 +5621,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(compact_button(
             "qc-ring-normal",
             "Sound",
+            Some(&icons::VOLUME_2),
             paint,
             ringer == "normal",
             |ui| {
@@ -5497,9 +5637,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(compact_button(
             "qc-ring-vibrate",
             "Vibrate",
+            Some(&icons::VIBRATE),
             paint,
             ringer == "vibrate",
             |ui| {
@@ -5512,9 +5653,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(compact_button(
             "qc-ring-silent",
             "Silent",
+            Some(&icons::VOLUME_X),
             paint,
             ringer == "silent",
             |ui| {
@@ -5527,41 +5669,69 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(button("qc-vol-down", "Vol -", paint, false, |ui| {
-            ui.invoke_plugin(
-                "remote-input",
-                "volume",
-                "down".into(),
-                "Lowering volume",
-                "Phone volume lowered",
-            );
-        }))
+        .child(compact_button(
+            "qc-vol-down",
+            "Vol -",
+            Some(&icons::VOLUME_1),
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "remote-input",
+                    "volume",
+                    "down".into(),
+                    "Lowering volume",
+                    "Phone volume lowered",
+                );
+            },
+        ))
         .child(tag(vol_label, paint, false))
-        .child(button("qc-vol-up", "Vol +", paint, false, |ui| {
-            ui.invoke_plugin(
-                "remote-input",
-                "volume",
-                "up".into(),
-                "Raising volume",
-                "Phone volume raised",
-            );
-        }));
+        .child(compact_button(
+            "qc-vol-up",
+            "Vol +",
+            Some(&icons::VOLUME_2),
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "remote-input",
+                    "volume",
+                    "up".into(),
+                    "Raising volume",
+                    "Phone volume raised",
+                );
+            },
+        ));
 
     if !compact {
         controls_row = controls_row
             .child(el().grow(1.0))
-            .child(button("qc-snap", "Snap photo", paint, false, |ui| {
-                ui.invoke_plugin(
-                    "virtual-webcam",
-                    "snap_photo",
-                    String::new(),
-                    "Opening phone camera",
-                    "Take a photo on your phone — it syncs here automatically",
-                );
-            }))
-            .child(button("qc-mirror", "Mirror screen", paint, false, |ui| {
-                ui.run_plugin_action("start", "screen-mirror".into());
-            }));
+            .child(compact_button(
+                "qc-snap",
+                "Snap photo",
+                Some(&icons::CAMERA_STILL),
+                paint,
+                false,
+                |ui| {
+                    ui.invoke_plugin(
+                        "virtual-webcam",
+                        "snap_photo",
+                        String::new(),
+                        "Opening phone camera",
+                        "Take a photo on your phone — it syncs here automatically",
+                    );
+                },
+            ))
+            .child(compact_button(
+                "qc-mirror",
+                "Mirror screen",
+                Some(&icons::CAST),
+                paint,
+                false,
+                |ui| {
+                    ui.run_plugin_action("start", "screen-mirror".into());
+                },
+            ));
     }
 
     col()
@@ -5588,14 +5758,13 @@ fn overview_phone_hub(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .justify_between()
                     .center_y()
                     .child(heading("Now playing & quick controls", paint))
-                    .child(button(
+                    .child(compact_button(
                         "open-studio-btn",
                         "Companion studio",
+                        Some(&icons::CHEVRON_RIGHT),
                         paint,
                         false,
-                        |ui| {
-                            ui.navigate(Page::Extensions);
-                        },
+                        |ui| ui.navigate(Page::Extensions),
                     )),
             )
             .child(now_playing_and_quick_controls(ui, paint, compact)),
@@ -5631,9 +5800,10 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
             !mirror_running,
             |ui| ui.run_plugin_action("start", "screen-mirror".into()),
         ))
-        .child(button(
+        .child(action_button(
             "studio-mirror-privacy",
             "Screen off",
+            Some(&icons::EYE_OFF),
             paint,
             false,
             |ui| {
@@ -5646,9 +5816,10 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(action_button(
             "studio-mirror-audio",
             "Audio only",
+            Some(&icons::VOLUME_2),
             paint,
             false,
             |ui| {
@@ -5662,9 +5833,14 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
             },
         ));
     if mirror_running {
-        mirror_bar = mirror_bar.child(button("studio-mirror-stop", "Stop", paint, true, |ui| {
-            ui.run_plugin_action("stop", "screen-mirror".into())
-        }));
+        mirror_bar = mirror_bar.child(action_button(
+            "studio-mirror-stop",
+            "Stop",
+            Some(&icons::SQUARE),
+            paint,
+            true,
+            |ui| ui.run_plugin_action("stop", "screen-mirror".into()),
+        ));
     }
 
     let filter = ui.app_filter.text.trim().to_lowercase();
@@ -5751,7 +5927,7 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
                         .child(subtle_button(
                             format!("app-phone-{}", app.package),
                             "Phone",
-                            None,
+                            Some(&icons::SMARTPHONE),
                             paint,
                             false,
                             move |ui| {
@@ -5830,9 +6006,10 @@ fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
                 .color(paint.faint),
         );
     }
-    search_bar = search_bar.child(button(
+    search_bar = search_bar.child(action_button(
         "refresh-phone-apps",
         "Refresh",
+        Some(&icons::REFRESH),
         paint,
         false,
         |ui| {
@@ -5882,9 +6059,10 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(action_button(
             "studio-cam-front",
             "Front camera",
+            Some(&icons::CAMERA),
             paint,
             false,
             |ui| {
@@ -5897,9 +6075,10 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(action_button(
             "studio-cam-torch",
             "Back + Torch",
+            Some(&icons::FLASHLIGHT),
             paint,
             false,
             |ui| {
@@ -5912,9 +6091,10 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(action_button(
             "studio-cam-nomic",
             "Video only",
+            Some(&icons::VOLUME_X),
             paint,
             false,
             |ui| {
@@ -5929,14 +6109,13 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
         ));
 
     if cam_running {
-        cam_row = cam_row.child(button(
+        cam_row = cam_row.child(action_button(
             "studio-cam-stop",
             "Stop camera",
+            Some(&icons::SQUARE),
             paint,
             true,
-            |ui| {
-                ui.run_plugin_action("stop", "virtual-webcam".into());
-            },
+            |ui| ui.run_plugin_action("stop", "virtual-webcam".into()),
         ));
     }
 
@@ -5944,9 +6123,10 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(button(
+        .child(action_button(
             "studio-snap-photo",
             "Snap photo to PC",
+            Some(&icons::CAMERA_STILL),
             paint,
             false,
             |ui| {
@@ -5959,9 +6139,10 @@ fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(button(
+        .child(action_button(
             "studio-snap-screenshot",
             "Phone screenshot",
+            Some(&icons::SMARTPHONE),
             paint,
             false,
             |ui| {
@@ -6022,9 +6203,10 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                         .on_edit(|ui: &mut Ui| &mut ui.phone_type_input),
                 ),
         )
-        .child(button(
+        .child(action_button(
             "phone-type-send",
             "Type on phone",
+            Some(&icons::KEYBOARD),
             paint,
             true,
             |ui| {
@@ -6046,61 +6228,97 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
 
     let mut nav_keys = row()
         .w_full()
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
-        .child(button("pk-back", "Back", paint, false, |ui| {
-            ui.invoke_plugin(
-                "remote-input",
-                "phone_key",
-                "back".into(),
-                "Back",
-                "Sent Back",
-            );
-        }))
-        .child(button("pk-home", "Home", paint, false, |ui| {
-            ui.invoke_plugin(
-                "remote-input",
-                "phone_key",
-                "home".into(),
-                "Home",
-                "Sent Home",
-            );
-        }))
-        .child(button("pk-recents", "Recents", paint, false, |ui| {
-            ui.invoke_plugin(
-                "remote-input",
-                "phone_key",
-                "recents".into(),
-                "Recents",
-                "Opened Recents on phone",
-            );
-        }))
-        .child(button("pk-shade", "Notifications", paint, false, |ui| {
-            ui.invoke_plugin(
-                "remote-input",
-                "phone_key",
-                "notifications".into(),
-                "Opening shade",
-                "Opened notification shade on phone",
-            );
-        }))
-        .child(button("pk-lock", "Lock", paint, false, |ui| {
-            ui.invoke_plugin(
-                "remote-input",
-                "phone_key",
-                "lock".into(),
-                "Locking phone",
-                "Locked phone screen",
-            );
-        }))
+        .child(compact_button(
+            "pk-back",
+            "Back",
+            Some(&icons::ARROW_LEFT),
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "remote-input",
+                    "phone_key",
+                    "back".into(),
+                    "Back",
+                    "Sent Back",
+                );
+            },
+        ))
+        .child(compact_button(
+            "pk-home",
+            "Home",
+            Some(&icons::HOME),
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "remote-input",
+                    "phone_key",
+                    "home".into(),
+                    "Home",
+                    "Sent Home",
+                );
+            },
+        ))
+        .child(compact_button(
+            "pk-recents",
+            "Recents",
+            Some(&icons::LAYERS),
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "remote-input",
+                    "phone_key",
+                    "recents".into(),
+                    "Recents",
+                    "Opened Recents on phone",
+                );
+            },
+        ))
+        .child(compact_button(
+            "pk-shade",
+            "Notifications",
+            Some(&icons::BELL),
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "remote-input",
+                    "phone_key",
+                    "notifications".into(),
+                    "Opening shade",
+                    "Opened notification shade on phone",
+                );
+            },
+        ))
+        .child(compact_button(
+            "pk-lock",
+            "Lock",
+            Some(&icons::LOCK),
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "remote-input",
+                    "phone_key",
+                    "lock".into(),
+                    "Locking phone",
+                    "Locked phone screen",
+                );
+            },
+        ))
         .child(el().grow(1.0))
-        .child(button(
+        .child(compact_button(
             "pk-hid",
             if hid_running {
                 "Stop trackpad"
             } else {
                 "Mouse & keyboard"
             },
+            Some(&icons::MOUSE_POINTER),
             paint,
             hid_running,
             move |ui| {
@@ -6178,20 +6396,27 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                                 .on_edit(|ui: &mut Ui| &mut ui.dial_number),
                         ),
                 )
-                .child(button("telephony-dial", "Call", paint, false, |ui| {
-                    let num = ui.dial_number.text.trim().to_owned();
-                    if num.is_empty() {
-                        ui.show_notice("Enter a phone number first", NoticeKind::Error);
-                    } else {
-                        ui.invoke_plugin(
-                            "telephony-sms",
-                            "dial",
-                            num,
-                            "Placing phone call",
-                            "Call started on your phone",
-                        );
-                    }
-                })),
+                .child(action_button(
+                    "telephony-dial",
+                    "Call",
+                    Some(&icons::PHONE),
+                    paint,
+                    false,
+                    |ui| {
+                        let num = ui.dial_number.text.trim().to_owned();
+                        if num.is_empty() {
+                            ui.show_notice("Enter a phone number first", NoticeKind::Error);
+                        } else {
+                            ui.invoke_plugin(
+                                "telephony-sms",
+                                "dial",
+                                num,
+                                "Placing phone call",
+                                "Call started on your phone",
+                            );
+                        }
+                    },
+                )),
         )
         .child(
             row()
@@ -6221,25 +6446,32 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                                 .on_edit(|ui: &mut Ui| &mut ui.sms_body),
                         ),
                 )
-                .child(button("telephony-sms", "Send SMS", paint, true, |ui| {
-                    let num = ui.dial_number.text.trim().to_owned();
-                    let msg = ui.sms_body.text.trim().to_owned();
-                    if num.is_empty() || msg.is_empty() {
-                        ui.show_notice(
-                            "Enter both a phone number and message text",
-                            NoticeKind::Error,
-                        );
-                    } else {
-                        ui.sms_body.replace_text("");
-                        ui.invoke_plugin(
-                            "telephony-sms",
-                            "sms",
-                            format!("{num}\n{msg}"),
-                            "Sending SMS message",
-                            "SMS dispatched via your phone",
-                        );
-                    }
-                })),
+                .child(action_button(
+                    "telephony-sms",
+                    "Send SMS",
+                    Some(&icons::SEND),
+                    paint,
+                    true,
+                    |ui| {
+                        let num = ui.dial_number.text.trim().to_owned();
+                        let msg = ui.sms_body.text.trim().to_owned();
+                        if num.is_empty() || msg.is_empty() {
+                            ui.show_notice(
+                                "Enter both a phone number and message text",
+                                NoticeKind::Error,
+                            );
+                        } else {
+                            ui.sms_body.replace_text("");
+                            ui.invoke_plugin(
+                                "telephony-sms",
+                                "sms",
+                                format!("{num}\n{msg}"),
+                                "Sending SMS message",
+                                "SMS dispatched via your phone",
+                            );
+                        }
+                    },
+                )),
         );
 
     let chat_notifs: Vec<_> = ui.snap.notifications.iter().take(6).collect();
@@ -6277,7 +6509,7 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                     .child(subtle_button(
                         format!("msg-reply-jump-{nid}"),
                         "Reply",
-                        None,
+                        Some(&icons::MESSAGE_SQUARE),
                         paint,
                         false,
                         move |ui| {
@@ -6350,21 +6582,29 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
     let mut nav_bar = row().w_full().gap(6.0).center_y().child(shortcuts);
     if !cur.is_empty() {
         let up = parent_path;
-        nav_bar = nav_bar.child(button("rs-up", "Up", paint, false, move |ui| {
-            ui.invoke_plugin(
-                "cloud-files",
-                "list",
-                up.clone(),
-                "Opening parent folder",
-                "Folder loaded",
-            );
-        }));
+        nav_bar = nav_bar.child(compact_button(
+            "rs-up",
+            "Up",
+            Some(&icons::ARROW_UP),
+            paint,
+            false,
+            move |ui| {
+                ui.invoke_plugin(
+                    "cloud-files",
+                    "list",
+                    up.clone(),
+                    "Opening parent folder",
+                    "Folder loaded",
+                );
+            },
+        ));
     }
     nav_bar = nav_bar
         .child(el().grow(1.0))
-        .child(button(
+        .child(compact_button(
             "rs-sync-explorer",
             "Sync to Explorer",
+            Some(&icons::DOWNLOAD),
             paint,
             true,
             move |ui| {
@@ -6377,15 +6617,22 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(button("rs-refresh", "Refresh", paint, false, move |ui| {
-            ui.invoke_plugin(
-                "cloud-files",
-                "list",
-                refresh_cur.clone(),
-                "Refreshing phone folder",
-                "Phone folder refreshed",
-            );
-        }));
+        .child(compact_button(
+            "rs-refresh",
+            "Refresh",
+            Some(&icons::REFRESH),
+            paint,
+            false,
+            move |ui| {
+                ui.invoke_plugin(
+                    "cloud-files",
+                    "list",
+                    refresh_cur.clone(),
+                    "Refreshing phone folder",
+                    "Phone folder refreshed",
+                );
+            },
+        ));
 
     let mkdir_bar = row()
         .w_full()
@@ -6414,9 +6661,10 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                         .on_edit(|ui: &mut Ui| &mut ui.new_folder_input),
                 ),
         )
-        .child(button(
+        .child(action_button(
             "rs-mkdir-btn",
             "New folder",
+            Some(&icons::FOLDER_PLUS),
             paint,
             false,
             move |ui| {
@@ -6440,9 +6688,14 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                 }
             },
         ))
-        .child(button("rs-upload-btn", "Send file", paint, false, |ui| {
-            ui.open_picker();
-        }));
+        .child(action_button(
+            "rs-upload-btn",
+            "Send file",
+            Some(&icons::SEND),
+            paint,
+            false,
+            |ui| ui.open_picker(),
+        ));
 
     let mut list_col = col().w_full().gap(6.0);
     if !rs.loaded {
@@ -6517,7 +6770,7 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                     .child(subtle_button(
                         format!("rs-act-{idx}"),
                         if is_dir { "Open" } else { "Save" },
-                        None,
+                        Some(if is_dir { &icons::FOLDER } else { &icons::DOWNLOAD }),
                         paint,
                         !is_dir,
                         move |ui| {
@@ -6731,16 +6984,18 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         format!("Shelf ({})", ui.shelf_items.len())
     };
     right = right
-        .child(button(
+        .child(compact_button(
             "header-palette",
             "Palette",
+            Some(&icons::SEARCH),
             paint,
             ui.palette_open,
             |ui| ui.toggle_palette(),
         ))
-        .child(button(
+        .child(compact_button(
             "header-shelf",
             shelf_label,
+            Some(&icons::LAYERS),
             paint,
             ui.shelf_open,
             |ui| ui.toggle_shelf(),
@@ -6768,61 +7023,6 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     if ui.page == Page::Notifications {
         body = body.child(notification_toolbar(ui, paint));
-    }
-    if ui.palette_open {
-        body = body.child(command_palette_panel(ui, paint));
-    }
-    if let Some(notice) = &ui.notice {
-        let tint = if notice.kind == NoticeKind::Error {
-            paint.danger
-        } else {
-            paint.accent
-        };
-        let mut notice_bar = row()
-            .key("notice")
-            .w_full()
-            .padding(10.0)
-            .center_y()
-            .gap(10.0)
-            .radius(11.0)
-            .continuous_corners()
-            .fill(tint.alpha(0.12))
-            .child(
-                muted(notice.message.clone(), paint)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(3),
-            );
-        if ui.can_undo_notifications && notice.kind == NoticeKind::Success {
-            notice_bar =
-                notice_bar.child(button("undo-notifications", "Undo", paint, true, |ui| {
-                    ui.can_undo_notifications = false;
-                    ui.operation_as(
-                        "Restoring notifications",
-                        "Notifications restored",
-                        bridge::undo_notifications,
-                    );
-                }));
-        }
-        body = body.child(
-            notice_bar.child(
-                el().key("dismiss-notice")
-                    .size(28.0, 28.0)
-                    .center()
-                    .radius(8.0)
-                    .continuous_corners()
-                    .role("button")
-                    .label("Dismiss message")
-                    .focusable(true)
-                    .hover(paint.hover_wash)
-                    .child(
-                        text("×")
-                            .font(rune::TextStyle::new(18.0, 450.0))
-                            .color(paint.subdued),
-                    )
-                    .on_press(|ui: &mut Ui| ui.dismiss_notice()),
-            ),
-        );
     }
     let scroll_key = format!("page-scroll-{}", ui.page.name());
     body = body.child(
@@ -6857,6 +7057,118 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .fill(paint.surface)
         .child(caption(paint))
         .child(shell_body);
+    let overlay_shadow = Shadow {
+        x: 0.0,
+        y: 10.0,
+        blur: 26.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(if paint.dark { 0.44 } else { 0.14 }),
+        inset: false,
+    };
+    if ui.palette_open {
+        let palette_surface = if paint.dark {
+            rune::color::hex("#202530").expect("palette dark").alpha(0.96)
+        } else {
+            Color::WHITE.alpha(0.97)
+        };
+        let mut palette_overlay = col()
+            .pin(
+                Some(if compact { 82.0 } else { 244.0 }),
+                Some(78.0),
+                Some(if compact { 20.0 } else { 28.0 }),
+                None,
+            )
+            .radius(14.0)
+            .continuous_corners()
+            .fill(palette_surface)
+            .border(1.0, paint.line)
+            .box_shadow(overlay_shadow)
+            .child(command_palette_panel(ui, paint));
+        if ui.motion_allowed {
+            palette_overlay = palette_overlay.transition(Transition::move_edge(Edge::Top));
+        }
+        root = root.child(palette_overlay);
+    }
+    if let Some(notice) = &ui.notice {
+        let (tint, glyph) = match notice.kind {
+            NoticeKind::Error => (paint.danger, &icons::ALERT_CIRCLE),
+            NoticeKind::Success => (paint.green, &icons::CHECK),
+            NoticeKind::Progress => (paint.accent, &icons::REFRESH),
+        };
+        let toast_fill = if paint.dark {
+            rune::color::hex("#232833").expect("toast dark").alpha(0.95)
+        } else {
+            Color::WHITE.alpha(0.97)
+        };
+        let mut notice_bar = row()
+            .key("notice")
+            .role("status")
+            .min_w(240.0)
+            .max_w(440.0)
+            .px(12.0)
+            .py(10.0)
+            .center_y()
+            .gap(10.0)
+            .radius(12.0)
+            .continuous_corners()
+            .fill(toast_fill)
+            .border(1.0, tint.alpha(if paint.dark { 0.42 } else { 0.30 }))
+            .box_shadow(overlay_shadow)
+            .child(
+                el().size(24.0, 24.0)
+                    .min_w(24.0)
+                    .radius(7.0)
+                    .continuous_corners()
+                    .fill(tint.alpha(0.16))
+                    .center()
+                    .child(icon(glyph, 14.0).color(tint)),
+            )
+            .child(
+                text(notice.message.clone())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(rune::TextStyle::new(12.5, 520.0))
+                    .color(paint.t.text)
+                    .max_lines(3),
+            );
+        if ui.can_undo_notifications && notice.kind == NoticeKind::Success {
+            notice_bar = notice_bar.child(compact_button(
+                "undo-notifications",
+                "Undo",
+                Some(&icons::ROTATE_CCW),
+                paint,
+                true,
+                |ui| {
+                    ui.can_undo_notifications = false;
+                    ui.operation_as(
+                        "Restoring notifications",
+                        "Notifications restored",
+                        bridge::undo_notifications,
+                    );
+                },
+            ));
+        }
+        let mut toast = notice_bar
+            .child(
+                el().key("dismiss-notice")
+                    .size(26.0, 26.0)
+                    .min_w(26.0)
+                    .center()
+                    .radius(8.0)
+                    .continuous_corners()
+                    .role("button")
+                    .label("Dismiss message")
+                    .focusable(true)
+                    .hover(paint.hover_wash)
+                    .child(icon(&icons::CLOSE, 14.0).color(paint.subdued))
+                    .on_press(|ui: &mut Ui| ui.dismiss_notice()),
+            )
+            .pin(None, None, Some(22.0), Some(20.0));
+        if ui.motion_allowed {
+            toast = toast.transition(Transition::move_edge(Edge::Bottom));
+        }
+        root = root.child(toast);
+    }
     if ui.drop_over {
         root = root.outline(2.0, 0.0, paint.accent);
     }
@@ -7584,9 +7896,31 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("connection-toggle").is_some());
-        assert!(rt.find("connection-pair").is_some());
+        assert!(rt.find("nav-Pairing").is_some());
+        assert!(rt.find("connection-pair").is_none());
         assert!(rt.state.snap.pairing.paired);
         assert!(!rt.state.snap.connection.linked);
+        rt.state.snap.pairing.paired = false;
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("connection-pair").is_some());
+    }
+
+    #[test]
+    fn floating_notice_does_not_shift_page_layout() {
+        let mut ui = Ui::init();
+        connected_scene(&mut ui);
+        let mut rt = Runtime::new(ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let before_conn = rt.find("connection").expect("connection card");
+        let before_summary = rt.find("overview-summary").expect("overview summary");
+        rt.state.show_notice("Checking phone access...", NoticeKind::Progress);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("notice").is_some());
+        assert!(rt.find("dismiss-notice").is_some());
+        let after_conn = rt.find("connection").expect("connection card after notice");
+        let after_summary = rt.find("overview-summary").expect("overview summary after notice");
+        assert_eq!(before_conn, after_conn);
+        assert_eq!(before_summary, after_summary);
     }
 
     #[test]
@@ -7749,9 +8083,12 @@ mod tests {
                 let mut rt = Runtime::new(ui, view, size, Env::new(dark, 1.0));
                 rt.frame(0.0);
                 rt.frame(1.0 / 60.0);
+                assert!(rt.find("connection-pair").is_none());
                 for key in [
                     "connection-send",
-                    "connection-pair",
+                    "connection-ring",
+                    "connection-toggle",
+                    "nav-Pairing",
                     "show-transfers",
                     "sidebar-device",
                 ] {
