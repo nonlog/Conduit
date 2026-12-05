@@ -2119,8 +2119,7 @@ mod tests {
         let mut config = BTreeMap::new();
         let (nodes, mode) = relay_preferences(&config);
         assert_eq!(mode, "default");
-        assert_eq!(nodes.len(), 4);
-        assert!(nodes[0].starts_with("conduit-us."));
+        assert_eq!(nodes, split_relays(DEFAULT_RELAYS));
         config.insert("relays".into(), String::new());
         assert_eq!(relay_preferences(&config), (vec![], "off".into()));
         config.insert("relays".into(), "relay.example.org:41113".into());
