@@ -23,12 +23,7 @@ data class RelayEndpoint(
  * Android chooses one candidate at a time and learns only from real connection/transfer events.
  */
 object RelayCatalog {
-    val defaults = listOf(
-        RelayEndpoint("us", "conduit-us.414222.xyz", 41113),
-        RelayEndpoint("wa", "conduit-wa.414222.xyz", 41113),
-        RelayEndpoint("tyo", "conduit-tyo.414222.xyz", 41113),
-        RelayEndpoint("jp", "conduit-jp.414222.xyz", 41113),
-    )
+    val defaults: List<RelayEndpoint> = emptyList()
 
     fun load(dir: File): List<RelayEndpoint> {
         val file = File(dir, RELAYS_FILE)
@@ -38,23 +33,10 @@ object RelayCatalog {
                 .distinctBy(RelayEndpoint::id)
         }.onFailure { Log.w(RELAY_TAG, "could not read relay inventory", it) }
             .getOrDefault(emptyList())
-        return when {
-            parsed.isEmpty() -> defaults
-            isLegacyDefault(parsed) -> defaults
-            else -> parsed
-        }
+        return if (parsed.isEmpty()) defaults else parsed
     }
 
-    internal fun isLegacyDefault(endpoints: List<RelayEndpoint>): Boolean {
-        val legacy = mapOf(
-            "us" to "us.414222.xyz",
-            "tyo" to "tyo.414222.xyz",
-            "wa" to "wa.414222.xyz",
-        )
-        return endpoints.size == legacy.size && endpoints.all { endpoint ->
-            endpoint.port == 41113 && legacy[endpoint.id].equals(endpoint.host, ignoreCase = true)
-        }
-    }
+    internal fun isLegacyDefault(endpoints: List<RelayEndpoint>): Boolean = false
 
     internal fun parse(line: String): RelayEndpoint? {
         val clean = line.substringBefore('#').trim()

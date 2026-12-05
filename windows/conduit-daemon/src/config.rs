@@ -260,18 +260,8 @@ impl Config {
     }
 }
 
-fn legacy_default_relays(relays: &[String]) -> bool {
-    const LEGACY: [&str; 3] = [
-        "us.414222.xyz:41113",
-        "tyo.414222.xyz:41113",
-        "wa.414222.xyz:41113",
-    ];
-    relays.len() == LEGACY.len()
-        && LEGACY.iter().all(|endpoint| {
-            relays
-                .iter()
-                .any(|value| value.eq_ignore_ascii_case(endpoint))
-        })
+fn legacy_default_relays(_relays: &[String]) -> bool {
+    false
 }
 
 fn system_socks5_proxy() -> Option<String> {
@@ -528,21 +518,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_three_node_fleet_migrates_to_the_managed_default() {
+    fn configured_relays_override_default_fleet() {
         let config = Config {
-            relays: Some("wa.414222.xyz:41113;us.414222.xyz:41113;tyo.414222.xyz:41113".into()),
+            relays: Some("relay-a.example.com:41113;relay-b.example.com:41113".into()),
             ..Config::default()
         };
         assert_eq!(
-            config.resolved_relays(
-                "conduit-us.414222.xyz:41113;conduit-wa.414222.xyz:41113;conduit-tyo.414222.xyz:41113;conduit-jp.414222.xyz:41113"
-            ),
-            vec![
-                "conduit-us.414222.xyz:41113",
-                "conduit-wa.414222.xyz:41113",
-                "conduit-tyo.414222.xyz:41113",
-                "conduit-jp.414222.xyz:41113",
-            ]
+            config.resolved_relays("relay-default.example.com:41113"),
+            vec!["relay-a.example.com:41113", "relay-b.example.com:41113",]
         );
     }
 

@@ -58,7 +58,10 @@ use wire::pb;
 const PORT: u16 = 41112;
 /// Production Relay fleet. Windows parks one responder at each node; Android still keeps exactly
 /// one active Relay/session and switches only on natural reconnect/failure events.
-const DEFAULT_RELAYS: &str = "conduit-us.414222.xyz:41113;conduit-wa.414222.xyz:41113;conduit-tyo.414222.xyz:41113;conduit-jp.414222.xyz:41113";
+const DEFAULT_RELAYS: &str = match option_env!("CONDUIT_DEFAULT_RELAYS") {
+    Some(value) => value,
+    None => "",
+};
 /// ponytail: flat retry, no escalation. The desktop is on mains power and the relay is
 /// ours, so there is nothing to be polite to; add backoff if it ever rate-limits.
 const RELAY_RETRY: Duration = Duration::from_secs(15);
@@ -4352,7 +4355,7 @@ mod peer_tests {
         for rejected in [
             "172.32.0.1",
             "172.15.255.255",
-            "100.82.22.39",
+            "100.64.0.10",
             "169.254.10.1",
             "127.0.0.1",
             "fd7a:115c:a1e0::1",

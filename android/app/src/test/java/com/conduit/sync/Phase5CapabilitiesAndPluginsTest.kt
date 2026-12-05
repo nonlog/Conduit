@@ -29,7 +29,7 @@ class Phase5CapabilitiesAndPluginsTest {
         assertTrue(light.surfaceContainer.luminance() > light.surfaceContainerHigh.luminance())
         assertTrue(light.surfaceContainerHigh.luminance() > light.surfaceContainerHighest.luminance())
 
-        assertEquals("LAN · 192.168.31.192", cleanRouteLabel("LAN · /192.168.31.192:41112"))
+        assertEquals("LAN · 192.168.1.20", cleanRouteLabel("LAN · /192.168.1.20:41112"))
         assertEquals("LAN", cleanRouteLabel("LAN"))
         assertEquals("Relay · TYO", cleanRouteLabel("Relay · TYO"))
     }

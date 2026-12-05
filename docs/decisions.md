@@ -13,7 +13,7 @@ wrapper.
 
 | thing | value |
 |---|---|
-| repo root | `D:\Workspace\Conduit` |
+| repo root | `<repo-root>` |
 | Android appId | `com.conduit.sync` (changeable until first install; it's the LSPosed hook's match key) |
 | Windows daemon | `conduit-daemon.exe` |
 | Windows AUMID | `Conduit.Desktop` (constant for toast/taskbar identity) |
@@ -81,7 +81,7 @@ See `../docs/` memory notes; the two findings that change design:
 
 ## Other corrections
 
-- `targetSdk 36` (test device is OnePlus CPH2573, Android 16 / SDK 36). Synthesis said 35.
+- `targetSdk 36` (Android 16 / SDK 36). Synthesis said 35.
 - `minSdk 29` unchanged.
 - `READ_CLIPBOARD_IN_BACKGROUND` is not reachable by any grant — it is `signature|role`, and
   on this device only `/system/app` preloads hold it (`com.microsoftsdk.crossdeviceservicebroker`,
@@ -177,7 +177,7 @@ Two traps worth writing down:
   `Screenshots` `ContentObserver` accepts only new `Pictures/Screenshots/%` rows named
   `Screenshot_*`, deduped by MediaStore id; there is no poll or new worker. Camera photos and
   screenshots share one bounded Windows capture-toast/staged-file/shared-token slot. On the
-  target CPH2573, a real system screenshot produced one `New screenshot` toast, the click opened
+  target Android 16 device, a real system screenshot produced one `New screenshot` toast, the click opened
   that image in Snipping Tool, the Windows clipboard sequence stayed 979 → 979, and a scanner
   re-notification did not produce a duplicate toast.
 - Gradle stays at **8.14.3**: 8.14.4+ is not fetchable from this network (the
@@ -269,7 +269,7 @@ references.
 ## What real hardware added to the foreground-service rules
 
 Two platform requirements that no amount of reading the manifest reference produces, both
-found by the service refusing to start on an OPPO CPH2573 (Android 16 / API 36):
+found by the service refusing to start on an Android 16 / API 36 device:
 
 - **Android 12+ refuses a foreground service started from the background**
   (`ForegroundServiceStartNotAllowedException: mAllowStartForeground false`). The tempting
@@ -470,7 +470,7 @@ a rendezvous the relay refuses.
 
 ### Deployed
 
-`tyo.414222.xyz:41113`, a 1 MB static musl binary under systemd with `DynamicUser=yes`,
+`relay.example.com:41113`, a 1 MB static musl binary under systemd with `DynamicUser=yes`,
 `ProtectSystem=strict` and `MemoryMax=64M`. It holds no state on disk, so it needs no user,
 no home and no writable path. Cross-compiled from Windows with the toolchain's own
 `rust-lld` and `-C link-self-contained=yes` — the dependency tree is pure Rust, so no C

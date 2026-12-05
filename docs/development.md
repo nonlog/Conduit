@@ -1,13 +1,13 @@
 # Conduit development guide
 
-> **Current repository:** `D:\Workspace\Conduit`  
+> **Current repository:** `<repo-root>`  
 > **Primary targets:** Android API 29–36 and native Windows  
 > **Read first:** [architecture.md](architecture.md) and [decisions.md](decisions.md)
 
 GitHub Actions is the build authority. Normal development and release artifacts must be reproducible
-from the repository on clean GitHub-hosted runners; Log is not part of the build graph. Log remains
-the installation and real-integration test machine for Scoop updates, ADB installs, Windows shell/
-notification checks, UI inspection, and end-to-end Android <-> Windows validation.
+from the repository on clean GitHub-hosted runners; local workstations are not part of the build graph.
+A local Windows machine is used only for installation and real-integration testing (Scoop updates,
+ADB installs, Windows shell/notification checks, UI inspection, and end-to-end Android <-> Windows validation).
 
 Public-relay changes remain outward-facing operations; the compatible role-aware migration was
 deployed on 2026-08-26, so future relay changes still need explicit deployment intent and rollback
@@ -48,13 +48,13 @@ autoupdate path if the bucket chooses to consume a published hash directly.
 A change is build-complete only when this GitHub workflow succeeds. Local output under `target/`,
 Gradle build directories, `.tools`, Scoop, or machine-specific SDK caches is never a release input.
 
-### Install a successful GitHub development build on Log
+### Install a successful GitHub development build locally
 
-Log installs and tests artifacts but does not rebuild them. With GitHub CLI authenticated and the
+The local test machine installs and tests artifacts without rebuilding them. With GitHub CLI authenticated and the
 phone reachable over ADB, install the latest successful `master` run with:
 
 ```powershell
-Set-Location D:\Workspace\Conduit
+Set-Location <repo-root>
 pwsh .\scripts\install-github-build.ps1
 ```
 
@@ -125,14 +125,14 @@ because AGP 8.x is incompatible with recent Gradle 9.x releases.  Always invoke 
 Start at a clean, observed state:
 
 ```powershell
-Set-Location D:\Workspace\Conduit
+Set-Location <repo-root>
 git status --short
 ```
 
 ### Android
 
 ```powershell
-Set-Location D:\Workspace\Conduit\android
+Set-Location <repo-root>\android
 .\gradlew.bat assembleDebug testDebugUnitTest
 ```
 
@@ -156,7 +156,7 @@ not a substitute for a real Android notification-listener or clipboard-hook test
 ### Windows daemon
 
 ```powershell
-Set-Location D:\Workspace\Conduit
+Set-Location <repo-root>
 cargo test -p conduit-daemon
 ```
 
@@ -173,7 +173,7 @@ The photo-toast check expects a click to open Snipping Tool.  Do not run it unat
 ### Relay
 
 ```powershell
-Set-Location D:\Workspace\Conduit
+Set-Location <repo-root>
 cargo test -p conduit-relay
 ```
 
@@ -239,7 +239,7 @@ file/command path later.
 Use these before a Rust commit when the relevant source changed:
 
 ```powershell
-Set-Location D:\Workspace\Conduit
+Set-Location <repo-root>
 cargo fmt --check
 cargo test --workspace
 ```
@@ -257,7 +257,7 @@ and `created/closed` / `opened/closed` gaps.
 For an already-running daemon whose stdout is being captured:
 
 ```powershell
-Set-Location D:\Workspace\Conduit
+Set-Location <repo-root>
 .\scripts\soak.ps1 `
   -Attach `
   -AdbSerial <serial from adb devices -l> `
@@ -298,7 +298,7 @@ an unqualified command ambiguous.
 adb devices -l
 $serial = '<serial from adb devices -l>'
 adb -s $serial install -r `
-  D:\Workspace\Conduit\android\app\build\outputs\apk\debug\app-debug.apk
+  .\android\app\build\outputs\apk\debug\app-debug.apk
 ```
 
 On Android versions that redact notification content from listeners, re-grant the permission
@@ -380,7 +380,7 @@ Desktop→phone file send is deliberately an IPC command into the already-runnin
 second daemon instance:
 
 ```powershell
-D:\Workspace\Conduit\target\debug\conduit-daemon.exe send D:\path\to\file.bin
+.\target\debug\conduit-daemon.exe send <path-to-file>
 ```
 
 The CLI now stays attached to the resident daemon's named-pipe request until the upgraded Android

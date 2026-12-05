@@ -267,7 +267,7 @@ At install/first-run:
 Fresh project, no GPL reuse. Clean reimplementation, API-call granularity.
 
 ```
-D:\Workspace\general\companion\
+<repo-root>\
   README.md
   proto\
     companion.proto                # single source of truth, codegen both sides
@@ -406,14 +406,14 @@ adb shell svc wifi disable; sleep 3; adb shell svc wifi enable;  # repeat 20x vi
 
 Exit criteria: 48h continuous run (with screen off/on cycles) shows `fd`/`handle`/`thread` delta 0, no `FAILURE_ALREADY_ACTIVE`, no `allocReject`, and 100% text fidelity both directions. Then add `ClipImageChunk` (64 KiB) and `NotifNew/Remove` on same framing without new threads.
 
-**Absolute paths for M0 ownership:**
-- `D:\Workspace\general\companion\proto\companion.proto`
-- `D:\Workspace\general\companion\android\app\src\main\java\com\example\companion\connection\ConnectionManager.kt`
-- `D:\Workspace\general\companion\android\worker\src\main\java\com\example\companion\worker\FakeContext.java`
-- `D:\Workspace\general\companion\android\worker\src\main\java\com\example\companion\worker\WorkerService.java`
-- `D:\Workspace\general\companion\windows\daemon\src\manager.rs`
-- `D:\Workspace\general\companion\windows\daemon\src\transport.rs`
-- `D:\Workspace\general\companion\windows\daemon\src\clipboard.rs`
-- `D:\Workspace\general\companion\windows\daemon\src\mdns.rs`
+**Paths for M0 ownership:**
+- `proto/companion.proto`
+- `android/app/src/main/java/com/example/companion/connection/ConnectionManager.kt`
+- `android/worker/src/main/java/com/example/companion/worker/FakeContext.java`
+- `android/worker/src/main/java/com/example/companion/worker/WorkerService.java`
+- `windows/daemon/src/manager.rs`
+- `windows/daemon/src/transport.rs`
+- `windows/daemon/src/clipboard.rs`
+- `windows/daemon/src/mdns.rs`
 
 

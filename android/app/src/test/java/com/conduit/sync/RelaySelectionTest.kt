@@ -18,17 +18,7 @@ class RelaySelectionTest {
 
     @Test
     fun relayCatalogParserIsStrictAndKeepsFallbackOptional() {
-        assertEquals(listOf("us", "wa", "tyo", "jp"), RelayCatalog.defaults.map(RelayEndpoint::id))
-        assertEquals(
-            listOf(
-                "conduit-us.414222.xyz",
-                "conduit-wa.414222.xyz",
-                "conduit-tyo.414222.xyz",
-                "conduit-jp.414222.xyz",
-            ),
-            RelayCatalog.defaults.map(RelayEndpoint::host),
-        )
-        assertTrue(RelayCatalog.defaults.all { it.fallbackIpv4 == null })
+        assertTrue(RelayCatalog.defaults.isEmpty())
         assertEquals(
             RelayEndpoint("wa", "wa.example", 41113, "192.0.2.2"),
             RelayCatalog.parse("wa|wa.example|41113|192.0.2.2"),
@@ -42,13 +32,13 @@ class RelaySelectionTest {
     }
 
     @Test
-    fun oldGeneratedFleetIsRecognizedForOneTimeMigration() {
+    fun customRelayInventoryIsPreservedWithoutLegacyOverride() {
         assertTrue(
-            RelayCatalog.isLegacyDefault(
+            !RelayCatalog.isLegacyDefault(
                 listOf(
-                    RelayEndpoint("wa", "wa.414222.xyz", 41113),
-                    RelayEndpoint("us", "us.414222.xyz", 41113),
-                    RelayEndpoint("tyo", "tyo.414222.xyz", 41113),
+                    RelayEndpoint("wa", "wa.example", 41113),
+                    RelayEndpoint("us", "us.example", 41113),
+                    RelayEndpoint("tyo", "tyo.example", 41113),
                 ),
             ),
         )

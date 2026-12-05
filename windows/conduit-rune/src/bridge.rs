@@ -13,7 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 // Used only before the resident daemon publishes effective-settings.txt. A
 // missing override must never be confused with the explicit `relays=` off switch.
-pub const DEFAULT_RELAYS: &str = "conduit-us.414222.xyz:41113;conduit-wa.414222.xyz:41113;conduit-tyo.414222.xyz:41113;conduit-jp.414222.xyz:41113";
+pub const DEFAULT_RELAYS: &str = match option_env!("CONDUIT_DEFAULT_RELAYS") {
+    Some(value) => value,
+    None => "",
+};
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
 
 #[derive(Clone, Default, PartialEq, Debug)]

@@ -4,8 +4,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PeerSelectionTest {
-    private val offline = ConnectedDevice("old", "IOTFRESH", LinkState.Retrying, "Relay")
-    private val live = ConnectedDevice("live", "Log", LinkState.Connected, "LAN")
+    private val offline = ConnectedDevice("old", "Workstation", LinkState.Retrying, "Relay")
+    private val live = ConnectedDevice("live", "Laptop", LinkState.Connected, "LAN")
 
     @Test
     fun connectedPeerWinsOverStaleSelectedPeer() {

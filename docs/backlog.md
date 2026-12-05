@@ -78,9 +78,8 @@ toasts, notification filtering/privacy control, bidirectional explicit file tran
 desktop naming, searchable Android clipboard history, a Quick Settings link toggle, camera-photo
 toast activation, screenshot → native toast → Snipping Tool, Explorer send-to-phone integration,
 Windows sign-in autostart, the on-demand control surface, and notification actions/inline reply.
-The screenshot path was verified on the target CPH2573 with clipboard non-interference and a
-duplicate scanner callback check; consult [progress.md](progress.md) for the evidence level and
-caveats rather than treating feature presence as blanket milestone completion.
+The screenshot path was verified on an Android 16 test device with clipboard non-interference and a
+duplicate scanner callback check.
 
 Windows relay parking now enables TCP keepalive before waiting so a server-reaped responder cannot
 leave the desktop permanently stuck on a zombie local `ESTABLISHED` socket. The Windows relay dial

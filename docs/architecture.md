@@ -168,7 +168,7 @@ remains direct. A parked Windows responder enables kernel TCP keepalive before i
 this prevents a relay/NAT path that died silently from leaving `park()` blocked forever on a local
 socket that still appears `ESTABLISHED`.
 
-Relay endpoints remain configured by hostname (`us.414222.xyz`, `tyo.414222.xyz`, `wa.414222.xyz`).
+Relay endpoints remain configured by hostname (e.g. `relay-us.example.com`, `relay-tyo.example.com`, `relay-wa.example.com`).
 On the tested phone, Bettbox uses the benchmark range `198.18.0.0/15` as fake-IP DNS and maps
 those addresses back to the requested hostname. Android therefore preserves a `198.18/15`
 answer when no explicit fallback is configured; a user-supplied fallback still takes precedence

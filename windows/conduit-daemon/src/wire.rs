@@ -473,10 +473,10 @@ mod tests {
     #[test]
     fn socks_relay_endpoint_keeps_the_hostname_for_proxy_rules() {
         assert_eq!(
-            split_host_port("tyo.414222.xyz:41113").unwrap(),
-            ("tyo.414222.xyz", 41113)
+            split_host_port("relay.example.com:41113").unwrap(),
+            ("relay.example.com", 41113)
         );
-        assert!(split_host_port("tyo.414222.xyz").is_err());
+        assert!(split_host_port("relay.example.com").is_err());
         assert!(split_host_port("[::1]:41113").is_err());
     }
 
@@ -502,7 +502,7 @@ mod tests {
             );
             let mut host = vec![0u8; head[4] as usize];
             stream.read_exact(&mut host).await.unwrap();
-            assert_eq!(host, b"tyo.414222.xyz");
+            assert_eq!(host, b"relay.example.com");
             let mut port = [0u8; 2];
             stream.read_exact(&mut port).await.unwrap();
             assert_eq!(u16::from_be_bytes(port), 41113);
@@ -514,7 +514,7 @@ mod tests {
                 .unwrap();
         });
 
-        let stream = connect_socks5(&format!("socks5://{proxy}"), "tyo.414222.xyz:41113")
+        let stream = connect_socks5(&format!("socks5://{proxy}"), "relay.example.com:41113")
             .await
             .unwrap();
         drop(stream);

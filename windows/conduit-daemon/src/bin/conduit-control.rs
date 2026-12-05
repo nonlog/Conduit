@@ -62,7 +62,10 @@ const ID_LINKS_CAPTION: usize = 212;
 const ID_LINK_DETAIL: usize = 213;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STATIC_NO_PREFIX: u32 = 0x0080;
-const DEFAULT_RELAYS: &str = "us.414222.xyz:41113;tyo.414222.xyz:41113;wa.414222.xyz:41113";
+const DEFAULT_RELAYS: &str = match option_env!("CONDUIT_DEFAULT_RELAYS") {
+    Some(value) => value,
+    None => "",
+};
 
 #[derive(Clone, Copy)]
 struct Theme {
