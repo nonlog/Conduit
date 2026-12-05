@@ -2092,7 +2092,11 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
         body = body.child(compact_button(
             format!("pause-{}", tr.id),
             if is_paused { "Resume" } else { "Pause" },
-            Some(if is_paused { &icons::PLAY } else { &icons::PAUSE }),
+            Some(if is_paused {
+                &icons::PLAY
+            } else {
+                &icons::PAUSE
+            }),
             paint,
             false,
             move |ui| {
@@ -5560,7 +5564,11 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 .child(compact_button(
                     "np-play",
                     if ps.media_playing { "Pause" } else { "Play" },
-                    Some(if ps.media_playing { &icons::PAUSE } else { &icons::PLAY }),
+                    Some(if ps.media_playing {
+                        &icons::PAUSE
+                    } else {
+                        &icons::PLAY
+                    }),
                     paint,
                     ps.media_playing,
                     |ui| {
@@ -6770,7 +6778,11 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                     .child(subtle_button(
                         format!("rs-act-{idx}"),
                         if is_dir { "Open" } else { "Save" },
-                        Some(if is_dir { &icons::FOLDER } else { &icons::DOWNLOAD }),
+                        Some(if is_dir {
+                            &icons::FOLDER
+                        } else {
+                            &icons::DOWNLOAD
+                        }),
                         paint,
                         !is_dir,
                         move |ui| {
@@ -7067,7 +7079,9 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     };
     if ui.palette_open {
         let palette_surface = if paint.dark {
-            rune::color::hex("#202530").expect("palette dark").alpha(0.96)
+            rune::color::hex("#202530")
+                .expect("palette dark")
+                .alpha(0.96)
         } else {
             Color::WHITE.alpha(0.97)
         };
@@ -7913,12 +7927,15 @@ mod tests {
         rt.frame(0.0);
         let before_conn = rt.find("connection").expect("connection card");
         let before_summary = rt.find("overview-summary").expect("overview summary");
-        rt.state.show_notice("Checking phone access...", NoticeKind::Progress);
+        rt.state
+            .show_notice("Checking phone access...", NoticeKind::Progress);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("notice").is_some());
         assert!(rt.find("dismiss-notice").is_some());
         let after_conn = rt.find("connection").expect("connection card after notice");
-        let after_summary = rt.find("overview-summary").expect("overview summary after notice");
+        let after_summary = rt
+            .find("overview-summary")
+            .expect("overview summary after notice");
         assert_eq!(before_conn, after_conn);
         assert_eq!(before_summary, after_summary);
     }
