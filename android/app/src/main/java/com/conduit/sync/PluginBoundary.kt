@@ -258,7 +258,7 @@ internal object PluginBoundary {
             runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
                 .getOrNull()
                 .orEmpty()
-                .ifBlank { "0.1.43" }
+                .ifBlank { "0.1.44" }
         val caps = ArrayList<String>(CORE_CAPABILITIES.size + 8)
         caps.addAll(CORE_CAPABILITIES)
         if (elev.backgroundClipboardAllowed) caps.add("elevated.background_clipboard")

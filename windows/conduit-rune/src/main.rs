@@ -1208,14 +1208,14 @@ impl Paint {
             )
         } else {
             (
-                color("#f1f3f7"),
-                color("#ffffff"),
-                color("#f6f8fb"),
-                color("#e8ecf3"),
-                color("#ffffff"),
-                color("#0f172a").alpha(0.085),
-                color("#505a6e"),
-                color("#717c90"),
+                color("#edf0f5"),
+                color("#f7f9fc"),
+                color("#eef2f8"),
+                color("#e3e8f1"),
+                color("#fbfcfe"),
+                color("#0f172a").alpha(0.09),
+                color("#4b5568"),
+                color("#6b768a"),
             )
         };
         Paint {
@@ -1287,16 +1287,23 @@ impl Paint {
                 self.selected = Color::WHITE.alpha(0.155);
                 self.line = Color::WHITE.alpha(0.105);
             } else {
-                let card_a = (0.68 - 0.22 * t_norm).clamp(0.46, 0.68);
-                self.card = Color::WHITE.alpha(card_a);
-                self.block = Color::WHITE.alpha(0.42);
+                // Match Dark mode's frosted Acrylic/Mica depth: keep cards gently
+                // translucent over bright DWM glass and tint nested rows with a
+                // cool recessed wash instead of stacking opaque white slabs.
+                let card_a = (0.42 - 0.12 * t_norm).clamp(0.30, 0.42);
+                self.card = rune::color::hex("#f6f8fc")
+                    .expect("valid Conduit design token")
+                    .alpha(card_a);
+                self.block = rune::color::hex("#0f172a")
+                    .expect("valid Conduit design token")
+                    .alpha(0.036);
                 self.inset = rune::color::hex("#0f172a")
                     .expect("valid Conduit design token")
-                    .alpha(0.055);
-                self.selected = Color::WHITE.alpha(0.86);
+                    .alpha(0.068);
+                self.selected = Color::WHITE.alpha(0.48);
                 self.line = rune::color::hex("#0f172a")
                     .expect("valid Conduit design token")
-                    .alpha(0.095);
+                    .alpha(0.10);
             }
         }
         self.sidebar = self.surface;
@@ -1540,6 +1547,7 @@ fn tonal_block(paint: Paint, child: El) -> El {
         .radius(12.0)
         .continuous_corners()
         .fill(paint.block)
+        .border(1.0, paint.line)
         .child(child)
 }
 
@@ -1580,7 +1588,7 @@ fn section_heading(glyph: &'static Icon, label: &str, subtitle: &str, paint: Pai
 
 fn nav(page: Page, selected: bool, collapsed: bool, compact: bool, paint: Paint) -> El {
     let item_h = if collapsed || compact { 32.0 } else { 34.0 };
-    let item = row()
+    let mut item = row()
         .key(format!("nav-{}", page.name()))
         .role("button")
         .label(page.name())
@@ -1601,6 +1609,9 @@ fn nav(page: Page, selected: bool, collapsed: bool, compact: bool, paint: Paint)
                 .key(format!("nav-icon-{}", page.name()))
                 .color(if selected { paint.accent } else { paint.faint }),
         );
+    if selected {
+        item = item.border(1.0, paint.line);
+    }
     if collapsed {
         // The rail keeps the icon, its key and its accessible name.
         item.justify_center()
@@ -2876,6 +2887,7 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
         .radius(15.0)
         .continuous_corners()
         .fill(if expanded { paint.selected } else { paint.card })
+        .border(1.0, paint.line)
         .hover(paint.hover_wash)
         .press(paint.press_wash)
         .focusable(true)
@@ -7083,7 +7095,9 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 .expect("palette dark")
                 .alpha(0.96)
         } else {
-            Color::WHITE.alpha(0.97)
+            rune::color::hex("#f6f8fc")
+                .expect("palette light")
+                .alpha(0.93)
         };
         let mut palette_overlay = col()
             .pin(
@@ -7112,7 +7126,9 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         let toast_fill = if paint.dark {
             rune::color::hex("#232833").expect("toast dark").alpha(0.95)
         } else {
-            Color::WHITE.alpha(0.97)
+            rune::color::hex("#f7f9fc")
+                .expect("toast light")
+                .alpha(0.94)
         };
         let mut notice_bar = row()
             .key("notice")
@@ -7872,8 +7888,10 @@ mod tests {
                 assert!(paint.press_wash.a <= 0.12);
                 assert!(paint.line.a <= 0.19);
                 if backdrop {
-                    assert!(paint.card.a >= 0.30 && paint.card.a <= 0.75);
+                    assert!(paint.card.a >= 0.30 && paint.card.a <= 0.48);
+                    assert!(paint.block.a <= 0.12);
                     assert!(paint.inset.a <= 0.25);
+                    assert!(paint.selected.a <= 0.55);
                 } else {
                     assert!(paint.card.a >= 0.99);
                 }
