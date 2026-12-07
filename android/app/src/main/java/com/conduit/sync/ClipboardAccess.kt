@@ -31,8 +31,11 @@ internal fun selectClipboardSyncMode(
  * via ADB/Shizuku and fall back to Accessibility otherwise.
  */
 internal object ClipboardAccess {
+    @Volatile
+    private var lsposedActiveMarker: Boolean = false
+
     @JvmStatic
-    fun isLsposedActive(): Boolean = false
+    fun isLsposedActive(): Boolean = lsposedActiveMarker
 
     fun isAccessibilityEnabled(context: Context): Boolean {
         val expected = ComponentName(context, ClipboardAccessibilityService::class.java)

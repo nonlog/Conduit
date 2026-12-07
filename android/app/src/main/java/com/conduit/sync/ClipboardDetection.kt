@@ -57,22 +57,24 @@ internal data class ClipboardEventSnapshot(
 /** Pure, bounded event recognizer based on Sefirah/XClipper's copy heuristics. */
 internal class ClipboardDetection(copyLabel: String) {
     private val actionLabels = setOf(copyLabel, "Copy", "Cut", "复制", "複製", "剪切")
-        .map { it.lowercase() }
+        .map { it.trim().lowercase() }
         .filter { it.isNotBlank() }
         .toSet()
+    private val asciiActionPatterns = actionLabels
+        .filter { label -> label.all { it.code < 128 } }
+        .map { label -> Regex("\\b${Regex.escape(label)}\\b") }
+    private val nonAsciiActionLabels = actionLabels
+        .filter { label -> label.any { it.code >= 128 } }
     private var selectedText: ClipboardEventSnapshot? = null
-    private var windowCopyArmed = false
 
     fun reset() {
         selectedText = null
-        windowCopyArmed = false
     }
 
     fun isClipboardReadTrigger(event: ClipboardEventSnapshot): Boolean {
-        val copyAction = containsCopyAction(event)
         when (event.kind) {
             ClipboardEventKind.ViewClicked, ClipboardEventKind.ViewLongClicked -> {
-                if (copyAction) return true
+                if (containsCopyAction(event)) return true
             }
             ClipboardEventKind.ViewTextSelectionChanged -> {
                 val previous = selectedText
@@ -86,13 +88,6 @@ internal class ClipboardDetection(copyLabel: String) {
                     sameTextSource(previous, event)
                 ) {
                     selectedText = null
-                    return true
-                }
-            }
-            ClipboardEventKind.WindowStateChanged -> windowCopyArmed = copyAction
-            ClipboardEventKind.WindowContentChanged -> {
-                if (windowCopyArmed) {
-                    windowCopyArmed = false
                     return true
                 }
             }
@@ -110,7 +105,10 @@ internal class ClipboardDetection(copyLabel: String) {
             .map { it.trim() }
             .filter { it.isNotEmpty() && it.length <= 48 }
             .map { it.lowercase() }
-            .any { token -> actionLabels.any(token::contains) }
+            .any { token ->
+                nonAsciiActionLabels.any(token::contains) ||
+                    asciiActionPatterns.any { it.containsMatchIn(token) }
+            }
 
     private fun containsCopiedToast(event: ClipboardEventSnapshot): Boolean {
         val copied = listOf("copied", "clipboard", "已复制", "已複製", "剪贴板", "剪貼簿")

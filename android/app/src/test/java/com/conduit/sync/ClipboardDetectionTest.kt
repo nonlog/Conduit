@@ -46,4 +46,62 @@ class ClipboardDetectionTest {
             ),
         )
     }
+
+    @Test
+    fun popup_menu_open_and_content_update_do_not_hijack_focus() {
+        val detector = ClipboardDetection("Copy")
+        assertFalse(
+            detector.isClipboardReadTrigger(
+                ClipboardEventSnapshot(
+                    kind = ClipboardEventKind.WindowStateChanged,
+                    text = listOf("Copy", "Forward", "Delete"),
+                ),
+            ),
+        )
+        assertFalse(
+            detector.isClipboardReadTrigger(
+                ClipboardEventSnapshot(
+                    kind = ClipboardEventKind.WindowContentChanged,
+                    text = listOf("Pop-Up Window"),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun substring_false_positives_are_ignored_while_word_copy_actions_match() {
+        val detector = ClipboardDetection("Copy")
+        assertFalse(
+            detector.isClipboardReadTrigger(
+                ClipboardEventSnapshot(
+                    kind = ClipboardEventKind.ViewLongClicked,
+                    contentDescription = "App shortcut",
+                ),
+            ),
+        )
+        assertFalse(
+            detector.isClipboardReadTrigger(
+                ClipboardEventSnapshot(
+                    kind = ClipboardEventKind.ViewClicked,
+                    text = listOf("Copyright notice"),
+                ),
+            ),
+        )
+        assertTrue(
+            detector.isClipboardReadTrigger(
+                ClipboardEventSnapshot(
+                    kind = ClipboardEventKind.ViewClicked,
+                    text = listOf("Copy link"),
+                ),
+            ),
+        )
+        assertTrue(
+            detector.isClipboardReadTrigger(
+                ClipboardEventSnapshot(
+                    kind = ClipboardEventKind.ViewClicked,
+                    text = listOf("复制消息"),
+                ),
+            ),
+        )
+    }
 }

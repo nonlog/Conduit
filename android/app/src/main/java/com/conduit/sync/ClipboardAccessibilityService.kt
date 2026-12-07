@@ -31,8 +31,6 @@ class ClipboardAccessibilityService : AccessibilityService() {
                 AccessibilityEvent.TYPE_VIEW_SELECTED or
                 AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
                 AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED or
-                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
-                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                 AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
 
         @Volatile

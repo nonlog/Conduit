@@ -4,6 +4,9 @@
 # LSPosed loads this entry point by its literal name from assets/xposed_init.
 # It is not referenced by the Android manifest or normal app call graph.
 -keep class com.conduit.sync.ClipboardHook** { *; }
+# LSPosed reflects on ClipboardAccess.isLsposedActive() inside Conduit's own process
+# so Settings and ClipboardAccessibilityService detect that the root hook is active.
+-keep class com.conduit.sync.ClipboardAccess { *; }
 # The framework supplies this compileOnly API inside system_server.
 -dontwarn de.robv.android.xposed.**
 
