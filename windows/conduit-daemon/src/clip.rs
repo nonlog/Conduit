@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
@@ -57,6 +58,17 @@ fn to_crlf(s: &str) -> String {
     to_lf(s).replace('\n', "\r\n")
 }
 
+/// How long a remote write's `WM_CLIPBOARDUPDATE` echo is suppressed.
+const REMOTE_ECHO_WINDOW: Duration = Duration::from_secs(3);
+
+/// Duplicate `WM_CLIPBOARDUPDATE` bursts from a single `Ctrl+C` (e.g. multi-format writes)
+/// are suppressed within this window, while an intentional re-copy afterwards is sent again.
+const LOCAL_BURST_WINDOW: Duration = Duration::from_millis(1500);
+
+/// Bounded backoff delays when another clipboard monitor (Ditto, PowerToys, Chromium) holds
+/// `OpenClipboard` at the moment `WM_CLIPBOARDUPDATE` arrives. Fast path is 0 ms.
+const OPEN_RETRY_DELAYS_MS: &[u64] = &[0, 10, 20, 40, 60, 80, 100];
+
 /// Identifies clipboard content for echo suppression.
 ///
 /// Text is compared by value, images by length. A digest would be more precise, but the
@@ -72,10 +84,48 @@ enum Seen {
     Files(Vec<PathBuf>),
 }
 
+/// Separates remote-to-local echo suppression from local duplicate-event debouncing so
+/// intentional re-copies of the same text or image are never permanently locked out.
+#[derive(Debug, Default)]
+struct EchoGuard {
+    remote_write: Option<(Seen, Instant)>,
+    last_local: Option<(Seen, Instant)>,
+}
+
+impl EchoGuard {
+    /// Records an incoming remote write before touching the Windows clipboard.
+    /// Returns `false` only if an identical remote write was just applied within the burst window.
+    fn begin_remote_write(&mut self, seen: Seen, now: Instant) -> bool {
+        if let Some((prev, at)) = &self.remote_write {
+            if *prev == seen && now.saturating_duration_since(*at) <= LOCAL_BURST_WINDOW {
+                return false;
+            }
+        }
+        self.remote_write = Some((seen, now));
+        true
+    }
+
+    /// Returns `true` if a local `WM_CLIPBOARDUPDATE` should be broadcast to peers.
+    fn should_emit_local(&mut self, seen: &Seen, now: Instant) -> bool {
+        if let Some((remote, at)) = &self.remote_write {
+            if *remote == *seen && now.saturating_duration_since(*at) <= REMOTE_ECHO_WINDOW {
+                self.remote_write = None;
+                return false;
+            }
+        }
+        if let Some((local, at)) = &self.last_local {
+            if *local == *seen && now.saturating_duration_since(*at) <= LOCAL_BURST_WINDOW {
+                return false;
+            }
+        }
+        self.last_local = Some((seen.clone(), now));
+        true
+    }
+}
+
 pub struct Bridge {
-    /// Last content seen in either direction. An update equal to this is our own write
-    /// coming back, and dropping it is the whole of ping-pong prevention.
-    last: Arc<Mutex<Seen>>,
+    /// Tracks remote writes (echo suppression) and recent local emits (burst debounce).
+    guard: Arc<Mutex<EchoGuard>>,
     files_enabled: Arc<AtomicBool>,
     tx: broadcast::Sender<Clip>,
     /// Dropping this posts the monitor's close message, which unblocks the thread.
@@ -89,13 +139,13 @@ impl Bridge {
     /// Starts the listener thread.
     pub fn start() -> Result<Self> {
         let (tx, _) = broadcast::channel(QUEUE);
-        let last = Arc::new(Mutex::new(Seen::Nothing));
+        let guard = Arc::new(Mutex::new(EchoGuard::default()));
         let files_enabled = Arc::new(AtomicBool::new(false));
 
         // `Monitor` is not Send, so the thread builds it and hands back only the
         // shutdown handle. This channel also carries the construction error out.
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let thread_last = last.clone();
+        let thread_guard = guard.clone();
         let thread_files = files_enabled.clone();
         let thread_tx = tx.clone();
         let thread = std::thread::Builder::new()
@@ -111,7 +161,7 @@ impl Bridge {
                 if ready_tx.send(Ok(monitor.shutdown_channel())).is_err() {
                     return; // caller gave up; drop the monitor and unwind
                 }
-                pump(&mut monitor, &thread_last, &thread_files, &thread_tx);
+                pump(&mut monitor, &thread_guard, &thread_files, &thread_tx);
             })?;
 
         let shutdown = match ready_rx.recv() {
@@ -124,7 +174,7 @@ impl Bridge {
         };
         info!("clipboard listener up");
         Ok(Self {
-            last,
+            guard,
             files_enabled,
             tx,
             shutdown: Mutex::new(Some(shutdown)),
@@ -150,12 +200,11 @@ impl Bridge {
         {
             // Recorded before the write, because the listener fires on another thread
             // and may observe the change before `set_clipboard_string` even returns.
-            let mut last = self.last.lock().expect("clipboard mutex poisoned");
-            if *last == Seen::Text(normalised.clone()) {
-                debug!("remote clip already on the clipboard");
+            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+            if !guard.begin_remote_write(Seen::Text(normalised.clone()), Instant::now()) {
+                debug!("duplicate remote clip within burst window, skipped");
                 return Ok(());
             }
-            *last = Seen::Text(normalised.clone());
         }
         clipboard_win::set_clipboard_string(&to_crlf(&normalised))
             .map_err(|e| anyhow!("SetClipboardData failed: {e}"))
@@ -167,12 +216,11 @@ impl Bridge {
     pub fn apply_private(&self, text: &str) -> Result<()> {
         let normalised = to_lf(text);
         {
-            let mut last = self.last.lock().expect("clipboard mutex poisoned");
-            if *last == Seen::Text(normalised.clone()) {
-                debug!("remote private clip already on the clipboard");
+            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+            if !guard.begin_remote_write(Seen::Text(normalised.clone()), Instant::now()) {
+                debug!("duplicate remote private clip within burst window, skipped");
                 return Ok(());
             }
-            *last = Seen::Text(normalised.clone());
         }
         let crlf = to_crlf(&normalised);
         let zero = 0u32.to_le_bytes();
@@ -205,12 +253,11 @@ impl Bridge {
     /// encode — so callers hand this to `spawn_blocking` rather than run it on a worker.
     pub fn apply_image(&self, png: &[u8]) -> Result<()> {
         {
-            let mut last = self.last.lock().expect("clipboard mutex poisoned");
-            if *last == Seen::Image(png.len()) {
-                debug!("remote image already on the clipboard");
+            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+            if !guard.begin_remote_write(Seen::Image(png.len()), Instant::now()) {
+                debug!("duplicate remote image within burst window, skipped");
                 return Ok(());
             }
-            *last = Seen::Image(png.len());
         }
         let dib = image::png_to_dib(png)?;
         let png_format =
@@ -285,46 +332,68 @@ fn has_private_marker_format() -> bool {
     false
 }
 
+/// Opens the Windows clipboard once with bounded sleep backoff so concurrent clipboard
+/// managers (Ditto, PowerToys, Chromium) holding `OpenClipboard` for a few milliseconds
+/// do not cause silent drops.
+fn with_clipboard_backoff<R>(mut f: impl FnMut() -> R) -> Result<R> {
+    let mut last_err = None;
+    for &delay_ms in OPEN_RETRY_DELAYS_MS {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let mut out = None;
+        match clipboard_win::with_clipboard_attempts(1, || {
+            out = Some(f());
+        }) {
+            Ok(()) => {
+                if let Some(value) = out {
+                    return Ok(value);
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(anyhow!(
+        "OpenClipboard remained busy after {} attempts: {}",
+        OPEN_RETRY_DELAYS_MS.len(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".into())
+    ))
+}
+
 fn read_clipboard(files_enabled: bool) -> Option<Clip> {
     if has_private_marker_format() {
         debug!("clipboard marked private by password manager, skipped");
         return None;
     }
-    if files_enabled {
-        if let Ok(list) = clipboard_win::get_clipboard::<Vec<String>, _>(formats::FileList) {
-            let paths: Vec<PathBuf> = list.into_iter().take(32).map(PathBuf::from).collect();
-            if !paths.is_empty() {
-                return Some(Clip::Files(paths));
-            }
-        }
-    }
-    // `Getter::read_clipboard` is intentionally low-level in clipboard-win: unlike
-    // `get_clipboard_string`, it does not call OpenClipboard for us. The old image path
-    // called the getters directly, so text sync worked while every image read failed.
-    // A clipboard-update event can also arrive while the producer is still finishing its
-    // write, hence a few bounded OpenClipboard attempts here. This is event-driven work,
-    // never an idle timer/poll.
-    let mut image_clip = None;
-    let mut marked_private = false;
-    if let Err(e) = clipboard_win::with_clipboard_attempts(8, || {
-        if image_clip.is_some() || marked_private {
-            return;
-        }
+    // Single OpenClipboard lock for private-history check, files, images, and Unicode text.
+    // Opening twice raced with third-party clipboard managers (e.g. Ditto) and silently
+    // dropped text copies when the second open hit ERROR_ACCESS_DENIED.
+    match with_clipboard_backoff(|| {
         if let Some(id) =
             clipboard_win::raw::register_format("CanIncludeInClipboardHistory").map(|f| f.get())
         {
             let mut flag = Vec::new();
             if formats::RawData(id).read_clipboard(&mut flag).is_ok() && is_dword_zero(&flag) {
-                marked_private = true;
-                return;
+                debug!("clipboard marked excluded from history, skipped");
+                return None;
+            }
+        }
+        if files_enabled {
+            let mut list: Vec<String> = Vec::new();
+            if formats::FileList.read_clipboard(&mut list).is_ok() {
+                let paths: Vec<PathBuf> = list.into_iter().take(32).map(PathBuf::from).collect();
+                if !paths.is_empty() {
+                    return Some(Clip::Files(paths));
+                }
             }
         }
         if let Some(format) = png_format() {
             let mut png = Vec::new();
             if formats::RawData(format).read_clipboard(&mut png).is_ok() && !png.is_empty() {
                 debug!(bytes = png.len(), "clipboard carried a PNG");
-                image_clip = Some(Clip::Image(Arc::new(png)));
-                return;
+                return Some(Clip::Image(Arc::new(png)));
             }
         }
         for (format, name) in [(formats::CF_DIBV5, "DIBV5"), (formats::CF_DIB, "DIB")] {
@@ -332,10 +401,7 @@ fn read_clipboard(files_enabled: bool) -> Option<Clip> {
             if formats::RawData(format).read_clipboard(&mut dib).is_ok() && !dib.is_empty() {
                 debug!(bytes = dib.len(), format = name, "clipboard carried a DIB");
                 match image::dib_to_png(&dib) {
-                    Ok(png) => {
-                        image_clip = Some(Clip::Image(Arc::new(png)));
-                        return;
-                    }
+                    Ok(png) => return Some(Clip::Image(Arc::new(png))),
                     Err(e) => {
                         warn!(error = %e, format = name, "could not transcode the clipboard DIB")
                     }
@@ -348,31 +414,31 @@ fn read_clipboard(files_enabled: bool) -> Option<Clip> {
         if formats::Bitmap.read_clipboard(&mut bitmap).is_ok() && !bitmap.is_empty() {
             debug!(bytes = bitmap.len(), "clipboard carried a CF_BITMAP");
             match image::to_png(&bitmap) {
-                Ok(png) => image_clip = Some(Clip::Image(Arc::new(png.into_owned()))),
+                Ok(png) => return Some(Clip::Image(Arc::new(png.into_owned()))),
                 Err(e) => warn!(error = %e, "could not transcode clipboard CF_BITMAP"),
             }
         }
+        // No text either is the normal case for a copied file or a custom format.
+        let mut raw = String::new();
+        if formats::Unicode.read_clipboard(&mut raw).is_ok() {
+            let text = to_lf(&raw);
+            return (!text.is_empty()).then_some(Clip::Text(text));
+        }
+        None
     }) {
-        debug!(error = %e, "clipboard was busy after an image update");
+        Ok(clip) => clip,
+        Err(e) => {
+            warn!(error = %e, "clipboard busy across all retry attempts; update skipped");
+            None
+        }
     }
-    if marked_private {
-        debug!("clipboard marked excluded from history, skipped");
-        return None;
-    }
-    if image_clip.is_some() {
-        return image_clip;
-    }
-    // No text either is the normal case for a copied file or a custom format.
-    let raw = clipboard_win::get_clipboard_string().ok()?;
-    let text = to_lf(&raw);
-    (!text.is_empty()).then_some(Clip::Text(text))
 }
 
 /// Blocks in `GetMessage` until shutdown. Returning drops the `Monitor`, which
 /// removes the format listener and destroys the window.
 fn pump(
     monitor: &mut Monitor,
-    last: &Mutex<Seen>,
+    guard: &Mutex<EchoGuard>,
     files_enabled: &AtomicBool,
     tx: &broadcast::Sender<Clip>,
 ) {
@@ -408,12 +474,11 @@ fn pump(
             Clip::Files(paths) => Seen::Files(paths.clone()),
         };
         {
-            let mut last = last.lock().expect("clipboard mutex poisoned");
-            if *last == seen {
-                debug!("echo of our own write, dropped");
+            let mut guard = guard.lock().expect("clipboard mutex poisoned");
+            if !guard.should_emit_local(&seen, Instant::now()) {
+                debug!("clipboard echo or burst duplicate dropped");
                 continue;
             }
-            *last = seen;
         }
         // No subscriber means no session is up, which is not an error: the clip is
         // simply not going anywhere.
@@ -466,5 +531,22 @@ mod tests {
         assert!(is_dword_zero(&0u32.to_le_bytes()));
         assert!(!is_dword_zero(&1u32.to_le_bytes()));
         assert!(!is_dword_zero(&[0, 0]));
+    }
+
+    #[test]
+    fn echo_guard_suppresses_remote_echo_and_burst_but_allows_recopy() {
+        let mut guard = EchoGuard::default();
+        let t0 = Instant::now();
+        let hello = Seen::Text("hello".into());
+
+        // Remote write suppresses the immediate WM_CLIPBOARDUPDATE echo once.
+        assert!(guard.begin_remote_write(hello.clone(), t0));
+        assert!(!guard.should_emit_local(&hello, t0 + Duration::from_millis(50)));
+        // A deliberate local re-copy afterwards is emitted.
+        assert!(guard.should_emit_local(&hello, t0 + Duration::from_millis(100)));
+        // Duplicate OS notification burst within 1.5s is dropped.
+        assert!(!guard.should_emit_local(&hello, t0 + Duration::from_millis(500)));
+        // Deliberate re-copy after 1.5s is emitted again (never permanently locked out).
+        assert!(guard.should_emit_local(&hello, t0 + Duration::from_millis(2000)));
     }
 }

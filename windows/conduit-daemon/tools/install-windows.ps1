@@ -94,17 +94,51 @@ if ($running.Count -gt 0) {
 }
 New-Item -ItemType Directory -Force -Path $installDir, $programs | Out-Null
 
-# Remove the old self-contained WinUI/.NET/WebView payload while preserving Conduit's data and
-# installer support directories. This is an allowlist because old language folders and framework
-# DLLs have no stable name to enumerate safely.
+function Remove-StaleEntry([IO.FileSystemInfo]$Entry) {
+    $isReparse = ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+    if ($isReparse) {
+        # Scoop marks junctions read-only (+R /L). Strip the link attribute and unlink only
+        # the reparse point itself so we never recurse into persisted data or fail with Access Denied.
+        & attrib.exe -R /L $Entry.FullName 2>$null | Out-Null
+        if ($Entry.PSIsContainer) {
+            [IO.Directory]::Delete($Entry.FullName, $false)
+        } else {
+            [IO.File]::Delete($Entry.FullName)
+        }
+        return
+    }
+    Remove-Item -LiteralPath $Entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Remove the old self-contained WinUI/.NET/WebView payload while preserving Conduit's data,
+# Scoop metadata, and installer support directories. This is an allowlist because old language
+# folders and framework DLLs have no stable name to enumerate safely.
 $runtimeKeep = @(
     'data', 'tools', 'assets', 'README.md',
+    'scoop-install.json', 'scoop-manifest.json', 'install.json', 'manifest.json',
     'conduit-rune.exe', 'conduit-daemon.exe', 'conduit-send.exe', 'conduit-share-target.exe',
     'Conduit.ShareTarget.msix', 'Conduit.ShareTarget.cer'
 )
 foreach ($entry in @(Get-ChildItem -LiteralPath $installDir -Force)) {
     if ($runtimeKeep -ccontains $entry.Name) { continue }
-    Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    try { Remove-StaleEntry $entry } catch { }
+}
+# If Scoop ever moved an existing read-only `data` junction to `data.original` in a sibling
+# version directory, `scoop cleanup` cannot remove it because Scoop only unlinks names listed
+# in `persist`. Unlink any stale `data.original` reparse points across sibling Scoop versions.
+$scoopAppRoot = Split-Path -Path $installDir -Parent
+if ($scoopAppRoot -and ([IO.Path]::GetFileName($scoopAppRoot) -ieq 'conduit') -and
+    ([IO.Path]::GetFileName((Split-Path -Path $scoopAppRoot -Parent)) -ieq 'apps')) {
+    foreach ($verDir in @(Get-ChildItem -LiteralPath $scoopAppRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+        if ($verDir.Name -ieq 'current') { continue }
+        $staleBackup = Join-Path $verDir.FullName 'data.original'
+        if (Test-Path -LiteralPath $staleBackup) {
+            $staleItem = Get-Item -LiteralPath $staleBackup -Force -ErrorAction SilentlyContinue
+            if ($staleItem -and (($staleItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                try { Remove-StaleEntry $staleItem } catch { }
+            }
+        }
+    }
 }
 foreach ($entry in @(Get-ChildItem -LiteralPath $source -Force)) {
     if ($entry.Name -eq 'data') { continue }

@@ -362,10 +362,14 @@ class SyncService : Service() {
     @Volatile private var relayNetworkClass = "other"
 
     /**
-     * Last text seen in either direction, LF-normalised. A change equal to this is our
-     * own write coming back, and dropping it is the whole of ping-pong prevention.
+     * Tracks remote-to-local writes (echo suppression) separately from recent local sends
+     * (duplicate callback burst debounce) so an intentional re-copy of the same text on either
+     * device is never permanently dropped.
      */
-    @Volatile private var lastText = ""
+    @Volatile private var lastRemoteText = ""
+    @Volatile private var lastRemoteTextAtMs = 0L
+    @Volatile private var lastLocalText = ""
+    @Volatile private var lastLocalTextAtMs = 0L
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { onLocalClip() }
 
@@ -1576,7 +1580,8 @@ class SyncService : Service() {
             ACTION_PUSH_CLIP_TEXT -> {
                 val raw = intent.getStringExtra("text")?.replace("\r\n", "\n").orEmpty()
                 if (raw.isNotEmpty() && raw.length <= MAX_TEXT) {
-                    lastText = raw
+                    lastLocalText = raw
+                    lastLocalTextAtMs = SystemClock.elapsedRealtime()
                     clipboardLinks().forEach { (_, destination) -> destination.sendText(raw) }
                 }
                 if (!Settings.linkWanted) {
@@ -2493,8 +2498,9 @@ class SyncService : Service() {
                 Log.w(TAG, "shared text of ${text.length} chars is too large for one frame")
                 return
             }
-            // Recorded as our own write, so the copy the desktop makes does not come back.
-            lastText = text
+            // Recorded as our own send so duplicate local callbacks within the burst window drop.
+            lastLocalText = text
+            lastLocalTextAtMs = SystemClock.elapsedRealtime()
             History.record(Direction.Sent, text)
             destination.sendText(text)
             return
@@ -2558,7 +2564,8 @@ class SyncService : Service() {
                 when (item.kind) {
                     OfflineKind.CLIPBOARD -> {
                         if (item.text.length <= MAX_TEXT) {
-                            lastText = item.text
+                            lastLocalText = item.text
+                            lastLocalTextAtMs = SystemClock.elapsedRealtime()
                             History.record(Direction.Sent, item.text)
                             destination.sendText(item.text)
                         }
@@ -2650,15 +2657,22 @@ class SyncService : Service() {
             return
         }
         if (text.isEmpty()) return
-        if (text == lastText) {
+        val now = SystemClock.elapsedRealtime()
+        if (text == lastRemoteText && now - lastRemoteTextAtMs <= 3_000L) {
+            lastRemoteText = ""
             Log.d(TAG, "echo of our own write, dropped")
+            return
+        }
+        if (text == lastLocalText && now - lastLocalTextAtMs <= 1_500L) {
+            Log.d(TAG, "duplicate local clip burst dropped")
             return
         }
         if (text.length > MAX_TEXT) {
             Log.w(TAG, "clip of ${text.length} chars is too large for one frame, skipped")
             return
         }
-        lastText = text
+        lastLocalText = text
+        lastLocalTextAtMs = now
         History.record(Direction.Sent, text)
         clipboardLinks().forEach { (_, destination) -> destination.sendText(text) }
     }
@@ -2725,11 +2739,13 @@ class SyncService : Service() {
     ) {
         if (!isClipboardEnabledFor(origin)) return
         val normalised = text.replace("\r\n", "\n")
-        if (normalised == lastText) return
+        val now = SystemClock.elapsedRealtime()
+        if (normalised == lastRemoteText && now - lastRemoteTextAtMs <= 1_500L) return
         Log.i(TAG, "clip text in: ${normalised.length} chars")
         // Recorded before the write, because the listener fires on the main thread and
         // may observe the change before setPrimaryClip has returned here.
-        lastText = normalised
+        lastRemoteText = normalised
+        lastRemoteTextAtMs = now
         History.record(Direction.Received, normalised)
         // Relay a change arriving from one trusted computer to the other
         // simultaneously connected computers, but never echo it to its origin.
