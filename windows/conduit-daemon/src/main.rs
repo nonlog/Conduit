@@ -1744,7 +1744,7 @@ async fn run() -> Result<()> {
                 candidates.spawn(async move {
                     stream.set_nodelay(true)?;
                     set_keepalive(&stream)?;
-                    let lan_hint = lan_hint_for(stream.local_addr()?, PORT);
+                    let lan_hint = resolved_lan_hint(stream.local_addr()?, PORT);
                     let hello_for = |remote_id: &str| {
                         inbound_hello(&hello_dir, &hello_id, remote_id, lan_hint, &hello_iroh_id)
                     };
@@ -3907,6 +3907,22 @@ fn lan_hint_for(local: SocketAddr, listen_port: u16) -> Option<String> {
         IpAddr::V4(ip) if ip.is_private() => Some(format!("{ip}:{listen_port}")),
         _ => None,
     }
+}
+
+/// Zero-packet OS route lookup for the active private IPv4 (Wi-Fi / Hotspot / Ethernet)
+/// when the inbound transport itself is bridged over loopback (iroh or local proxy).
+fn primary_private_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if ip.is_private() => Some(ip),
+        _ => None,
+    }
+}
+
+fn resolved_lan_hint(local: SocketAddr, listen_port: u16) -> Option<String> {
+    lan_hint_for(local, listen_port)
+        .or_else(|| primary_private_ipv4().map(|ip| format!("{ip}:{listen_port}")))
 }
 
 /// This side's identity hello. The pairing proof binds the dialling peer as initiator and this

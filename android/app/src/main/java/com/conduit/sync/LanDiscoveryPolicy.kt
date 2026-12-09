@@ -3,6 +3,7 @@ package com.conduit.sync
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 
 /** Pure address selection: the desktop LAN listener currently accepts IPv4 only. */
 internal object LanDiscoveryPolicy {
@@ -76,6 +77,46 @@ internal object LanDiscoveryPolicy {
 
     private fun ipv4(address: InetAddress): Long =
         address.address.fold(0L) { value, byte -> (value shl 8) or (byte.toLong() and 255) }
+
+    /** Excludes cellular, VPN, tunnel, and synthetic interfaces from local SoftAP/tether scans. */
+    fun isNonLanInterfaceName(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.startsWith("rmnet") ||
+            lower.startsWith("ccmni") ||
+            lower.startsWith("pdp") ||
+            lower.startsWith("tun") ||
+            lower.startsWith("tap") ||
+            lower.startsWith("wg") ||
+            lower.startsWith("tailscale") ||
+            lower.startsWith("vgate") ||
+            lower.startsWith("dummy") ||
+            lower.startsWith("clat") ||
+            lower == "lo"
+    }
+
+    /**
+     * Discovers private IPv4 subnets hosted on local Wi-Fi Hotspot (SoftAP) or USB tethering
+     * interfaces (e.g. `wlan2`, `ap0`, `swlan0`, `rndis0`) that Android does not expose as a
+     * `TRANSPORT_WIFI` Network in `ConnectivityManager`.
+     */
+    fun localSoftApSubnets(): List<Subnet> =
+        runCatching {
+            val out = ArrayList<Subnet>()
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback || nif.isPointToPoint || nif.isVirtual) continue
+                if (isNonLanInterfaceName(nif.name)) continue
+                for (ia in nif.interfaceAddresses) {
+                    val addr = ia.address as? Inet4Address ?: continue
+                    val prefix = ia.networkPrefixLength.toInt()
+                    if (!addr.isSiteLocalAddress || ia.broadcast == null || prefix !in 8..29) continue
+                    if (isSynthetic(addr)) continue
+                    out.add(Subnet(addr, prefix))
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
 }
 
 /** Stops late resolve/deadline callbacks from completing or cancelling a newer burst. */

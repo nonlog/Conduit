@@ -107,4 +107,21 @@ class LanDiscoveryPolicyTest {
         assertNull(LanDiscoveryPolicy.hintTarget("fd00::1:45999", listOf(subnet("192.0.2.30"))))
         assertNull(LanDiscoveryPolicy.hintTarget("198.18.0.1:45999", listOf(subnet("198.18.0.30"))))
     }
+
+    @Test
+    fun softApInterfaceFilterAcceptsHotspotAndRejectsCellularOrVpn() {
+        assertFalse(LanDiscoveryPolicy.isNonLanInterfaceName("wlan2"))
+        assertFalse(LanDiscoveryPolicy.isNonLanInterfaceName("ap0"))
+        assertFalse(LanDiscoveryPolicy.isNonLanInterfaceName("swlan0"))
+        assertFalse(LanDiscoveryPolicy.isNonLanInterfaceName("rndis0"))
+        assertTrue(LanDiscoveryPolicy.isNonLanInterfaceName("rmnet_data5"))
+        assertTrue(LanDiscoveryPolicy.isNonLanInterfaceName("tun0"))
+        assertTrue(LanDiscoveryPolicy.isNonLanInterfaceName("tailscale0"))
+        assertTrue(LanDiscoveryPolicy.isNonLanInterfaceName("vgate0"))
+        assertTrue(LanDiscoveryPolicy.isNonLanInterfaceName("wg0"))
+        val hotspot = listOf(subnet("192.168.43.1", 24))
+        val target = LanDiscoveryPolicy.hintTarget("192.168.43.100:41112", hotspot)
+        assertEquals(ip("192.168.43.100"), target?.address)
+        assertEquals(41112, target?.port)
+    }
 }

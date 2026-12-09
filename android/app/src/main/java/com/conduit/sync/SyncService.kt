@@ -875,7 +875,8 @@ class SyncService : Service() {
                             LinkState.Connected -> {
                                 val nowElapsed = SystemClock.elapsedRealtime()
                                 sessionConnectedAtMs = nowElapsed
-                                relayAttempt?.let { endpoint ->
+                                val activeRelay = relayAttempt
+                                if (activeRelay != null) {
                                     relayAttemptConnected = true
                                     // A newly-established Relay session is a fresh opportunity to
                                     // discover the same desktop directly on the physical LAN.
@@ -884,10 +885,14 @@ class SyncService : Service() {
                                     val sessionUpMs = (relayConnectedAtMs - relayAttemptStartedAtMs).coerceAtLeast(1L)
                                     relayQuality.connected(
                                         relayNetworkClass,
-                                        endpoint,
+                                        activeRelay,
                                         System.currentTimeMillis(),
                                         sessionUpMs,
                                     )
+                                } else if (irohAttempted) {
+                                    relayAttemptConnected = true
+                                    relayLanRecheckDone = false
+                                    relayConnectedAtMs = nowElapsed
                                 }
                                 cancelRetry()
                                 main.post {
@@ -1260,6 +1265,13 @@ class SyncService : Service() {
                         // Authenticated by the Noise handshake, so an unusable hint is only a
                         // failed dial; every callback replaces the previous address.
                         relayLanHint = hint.takeIf { it.isNotBlank() }
+                        if (relayLanHint != null) {
+                            main.post {
+                                if (!destroyed && relayAttemptConnected && !relayLanRecheckDone) {
+                                    maybeRecheckLanAfterRelay()
+                                }
+                            }
+                        }
                     }
 
                     override fun onPeerIrohId(irohId: String) {
@@ -2019,19 +2031,32 @@ class SyncService : Service() {
      * multicast/advertisement race without turning discovery into a periodic background activity.
      */
     private fun maybeRecheckLanAfterRelay(preferredLan: Network? = null) {
-        val viaRelay = relayAttemptConnected && relayAttempt != null
+        val viaRelay = relayAttemptConnected && (relayAttempt != null || irohAttempted)
         val lan = physicalLanNetwork(preferredLan)
-        if (!shouldRecheckLanAfterRelay(viaRelay, lan != null, relayLanRecheckDone) || lan == null) return
-        relayLanRecheckDone = true
-        Log.i(TAG, "relay linked with physical LAN available; opening bounded direct-handoff discovery on $lan")
-        discovery.burst(lan, RELAY_LAN_HANDOFF_DISCOVERY_MS)
-        // The desktop's own address beats waiting for multicast. The burst above stays armed as the
-        // one-shot fallback: a stale hint fails one dial and the same window can still answer.
-        val hinted = LanDiscoveryPolicy.hintTarget(relayLanHint, lanSubnets(lan))
-        if (hinted != null) {
-            Log.i(TAG, "dialling the desktop's LAN hint at $hinted")
-            beginLanHandoff(LanTarget(hinted, lan))
+        if (lan != null) {
+            if (!shouldRecheckLanAfterRelay(viaRelay, true, relayLanRecheckDone)) return
+            relayLanRecheckDone = true
+            Log.i(TAG, "relay linked with physical LAN available; opening bounded direct-handoff discovery on $lan")
+            discovery.burst(lan, RELAY_LAN_HANDOFF_DISCOVERY_MS)
+            // The desktop's own address beats waiting for multicast. The burst above stays armed as the
+            // one-shot fallback: a stale hint fails one dial and the same window can still answer.
+            val hinted = LanDiscoveryPolicy.hintTarget(relayLanHint, lanSubnets(lan))
+            if (hinted != null) {
+                Log.i(TAG, "dialling the desktop's LAN hint at $hinted")
+                beginLanHandoff(LanTarget(hinted, lan))
+            }
+            return
         }
+        // Mobile Hotspot (SoftAP) and USB tethering interfaces do not appear as TRANSPORT_WIFI in
+        // ConnectivityManager. If the desktop's authenticated LAN hint is on our local hotspot
+        // subnet, hand off directly to it so traffic stays 100% local (zero cellular data).
+        if (!shouldRecheckLanAfterRelay(viaRelay, true, relayLanRecheckDone)) return
+        val softApSubnets = LanDiscoveryPolicy.localSoftApSubnets()
+        if (softApSubnets.isEmpty()) return
+        val hinted = LanDiscoveryPolicy.hintTarget(relayLanHint, softApSubnets) ?: return
+        relayLanRecheckDone = true
+        Log.i(TAG, "relay linked with local hotspot/tether subnet; dialling desktop directly at $hinted")
+        beginLanHandoff(LanTarget(hinted, null))
     }
 
     private fun beginLanHandoff(target: LanTarget) {
@@ -2055,6 +2080,8 @@ class SyncService : Service() {
         discovery.stop()
         LinkStatus.path = "LAN"
         clearRelayPlan()
+        irohAttempted = false
+        irohAttempted = false
         // The new dial owns a distinct generation; any delayed old Idle callback
         // cannot schedule a second retry or suppress fallback if this LAN dial fails.
         link.connect(target.address, target.network)
