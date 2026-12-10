@@ -1294,8 +1294,8 @@ mod tests {
         assert_eq!(fields.next(), Some("https://example.com"));
     }
 
-    #[test]
-    fn pipe_sddl_grants_current_user_at_medium_integrity() {
+    #[tokio::test]
+    async fn pipe_sddl_grants_current_user_at_medium_integrity() {
         assert_eq!(
             build_pipe_sddl("S-1-5-21-1-2-3"),
             "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-1-2-3)S:(ML;;NW;;;ME)"
