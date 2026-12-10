@@ -189,8 +189,7 @@ pub async fn serve(
             .acquire_owned()
             .await
             .context("local client gate stopped")?;
-        let pipe = create_pipe_server(PIPE)
-            .context("creating the Conduit local control pipe")?;
+        let pipe = create_pipe_server(PIPE).context("creating the Conduit local control pipe")?;
         pipe.connect()
             .await
             .context("accepting a Conduit control client")?;
@@ -1313,9 +1312,9 @@ fn build_pipe_sddl(user_sid: &str) -> String {
 fn current_user_sid_string() -> Option<String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     unsafe {
