@@ -40,8 +40,12 @@ impl Material {
 mod native {
     use super::Material;
     use rune::raw_window_handle::RawWindowHandle;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicIsize, Ordering};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
         DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_SYSTEMBACKDROP_TYPE,
         DWMWA_USE_IMMERSIVE_DARK_MODE, DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea,
@@ -50,18 +54,111 @@ mod native {
     use windows_sys::Win32::Graphics::Gdi::{
         BLACKNESS, CreateRectRgn, DeleteObject, GetDC, HDC, PatBlt, ReleaseDC,
     };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Controls::MARGINS;
     use windows_sys::Win32::UI::HiDpi::{
         GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext,
     };
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, RemoveWindowSubclass,
+        SetWindowSubclass,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, SystemParametersInfoW, WM_DPICHANGED, WM_ERASEBKGND, WM_NCDESTROY, WM_SIZE,
+        ChangeWindowMessageFilterEx, GetClientRect, MSGFLT_ALLOW, SystemParametersInfoW,
+        WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_NCDESTROY, WM_SIZE,
     };
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn RevokeDragDrop(hwnd: HWND) -> i32;
+    }
+
     static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static ON_DROP_FILES: OnceLock<fn(Vec<PathBuf>)> = OnceLock::new();
     const BACKING_SUBCLASS: usize = 0x4344_4d41;
+
+    pub fn register_file_drop(callback: fn(Vec<PathBuf>)) {
+        let _ = ON_DROP_FILES.set(callback);
+    }
+
+    fn is_process_elevated() -> bool {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut returned = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+
+    unsafe fn extract_dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
+        unsafe {
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            let mut files = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let len = DragQueryFileW(hdrop, index, std::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = DragQueryFileW(hdrop, index, buf.as_mut_ptr(), len + 1);
+                if copied > 0 {
+                    buf.truncate(copied as usize);
+                    files.push(PathBuf::from(OsString::from_wide(&buf)));
+                }
+            }
+            DragFinish(hdrop);
+            files
+        }
+    }
+
+    /// When Conduit happens to run elevated, Windows UIPI blocks standard-privilege
+    /// OLE drag-and-drop (Explorer / third-party file managers). Switching that window
+    /// to WM_DROPFILES with an explicit UIPI message filter lets drops still land.
+    unsafe fn enable_elevated_file_drop(hwnd: HWND) {
+        if !is_process_elevated() {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(backing_proc), BACKING_SUBCLASS, 0);
+            let _ = RevokeDragDrop(hwnd);
+            let _ = ChangeWindowMessageFilterEx(
+                hwnd,
+                WM_DROPFILES,
+                MSGFLT_ALLOW,
+                std::ptr::null_mut(),
+            );
+            let _ = ChangeWindowMessageFilterEx(
+                hwnd,
+                WM_COPYDATA,
+                MSGFLT_ALLOW,
+                std::ptr::null_mut(),
+            );
+            let _ = ChangeWindowMessageFilterEx(
+                hwnd,
+                WM_COPYGLOBALDATA,
+                MSGFLT_ALLOW,
+                std::ptr::null_mut(),
+            );
+            DragAcceptFiles(hwnd, 1);
+        }
+    }
 
     /// Clear only the native backing bitmap, never the Rune GPU surface. Winit
     /// has a null class brush; its uninitialized white backing otherwise leaks
@@ -106,6 +203,15 @@ mod native {
         _: usize,
     ) -> LRESULT {
         unsafe {
+            if message == WM_DROPFILES {
+                let files = extract_dropped_files(wparam as HDROP);
+                if !files.is_empty()
+                    && let Some(callback) = ON_DROP_FILES.get()
+                {
+                    callback(files);
+                }
+                return 0;
+            }
             if message == WM_ERASEBKGND && clear_backing_dc(hwnd, wparam as HDC) {
                 return 1;
             }
@@ -277,8 +383,13 @@ mod native {
                 let RawWindowHandle::Win32(handle) = handle.as_raw() else {
                     return false;
                 };
+                let hwnd = handle.hwnd.get() as HWND;
                 WINDOW.store(handle.hwnd.get(), Ordering::Release);
-                apply(material, appearance)
+                let active = apply(material, appearance);
+                unsafe {
+                    enable_elevated_file_drop(hwnd);
+                }
+                active
             })
             .unwrap_or(false)
     }
@@ -396,7 +507,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{animations_enabled, apply, effective_dark, install};
+pub use native::{animations_enabled, apply, effective_dark, install, register_file_drop};
 
 #[cfg(not(windows))]
 pub fn animations_enabled() -> bool {
@@ -414,6 +525,8 @@ pub fn apply(_: Material, _: &str) -> bool {
 pub fn install(_: &rune::WindowHandle, _: Material, _: &str) -> bool {
     false
 }
+#[cfg(not(windows))]
+pub fn register_file_drop(_: fn(Vec<std::path::PathBuf>)) {}
 
 #[cfg(test)]
 mod tests {

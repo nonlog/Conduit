@@ -7134,7 +7134,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             .key("notice")
             .role("status")
             .min_w(240.0)
-            .max_w(440.0)
+            .max_w(480.0)
             .px(12.0)
             .py(10.0)
             .center_y()
@@ -7159,7 +7159,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                     .min_w(0.0)
                     .font(rune::TextStyle::new(12.5, 520.0))
                     .color(paint.t.text)
-                    .max_lines(3),
+                    .max_lines(5),
             );
         if ui.can_undo_notifications && notice.kind == NoticeKind::Success {
             notice_bar = notice_bar.child(compact_button(
@@ -7302,6 +7302,15 @@ fn on_window_shown() {
     }
 }
 
+fn on_native_drop_files(files: Vec<PathBuf>) {
+    if let Some(handle) = HANDLE.get() {
+        handle.update(move |ui, tx| {
+            ui.send_dropped(&files);
+            tx.instant();
+        });
+    }
+}
+
 fn setup_native_window(window: &rune::WindowHandle) {
     #[cfg(windows)]
     let _ = window_icon::install(window);
@@ -7309,6 +7318,7 @@ fn setup_native_window(window: &rune::WindowHandle) {
     if let Err(error) = window_chrome::install(window, on_global_hotkey, on_window_shown) {
         eprintln!("Conduit native caption: {error}");
     }
+    window_material::register_file_drop(on_native_drop_files);
     let active = window_material::install(
         window,
         bridge::material_preference(),

@@ -142,7 +142,7 @@ fn send_error(file: &Path, reason: &str) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| file.display().to_string());
-    format!("Couldn’t send {name}.\n\n{reason}")
+    format!("Couldn’t send {name}: {reason}")
 }
 
 fn show_in_control_ui(message: &str) {

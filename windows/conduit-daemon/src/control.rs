@@ -189,9 +189,7 @@ pub async fn serve(
             .acquire_owned()
             .await
             .context("local client gate stopped")?;
-        let pipe = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(PIPE)
+        let pipe = create_pipe_server(PIPE)
             .context("creating the Conduit local control pipe")?;
         pipe.connect()
             .await
@@ -1296,4 +1294,109 @@ mod tests {
         assert_eq!(fields.next(), Some(""));
         assert_eq!(fields.next(), Some("https://example.com"));
     }
+
+    #[test]
+    fn pipe_sddl_grants_current_user_at_medium_integrity() {
+        assert_eq!(
+            build_pipe_sddl("S-1-5-21-1-2-3"),
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-1-2-3)S:(ML;;NW;;;ME)"
+        );
+        let test_pipe = format!(r"\\.\pipe\Conduit.Send.SddlTest.{}", std::process::id());
+        let _server = create_pipe_server(&test_pipe).expect("pipe with explicit SDDL should bind");
+    }
+}
+
+fn build_pipe_sddl(user_sid: &str) -> String {
+    format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{user_sid})S:(ML;;NW;;;ME)")
+}
+
+fn current_user_sid_string() -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*(buffer.as_ptr().cast::<TOKEN_USER>());
+        let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_ptr, len);
+        let sid = OsString::from_wide(slice).to_string_lossy().into_owned();
+        LocalFree(sid_ptr.cast());
+        Some(sid)
+    }
+}
+
+fn create_pipe_server(pipe_name: &str) -> io::Result<NamedPipeServer> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    if let Some(sid) = current_user_sid_string() {
+        let sddl = build_pipe_sddl(&sid);
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && !sd.is_null() {
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let result = unsafe {
+                ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create_with_security_attributes_raw(
+                        pipe_name,
+                        (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+                    )
+            };
+            unsafe {
+                LocalFree(sd.cast());
+            }
+            return result;
+        }
+    }
+    ServerOptions::new()
+        .reject_remote_clients(true)
+        .create(pipe_name)
 }

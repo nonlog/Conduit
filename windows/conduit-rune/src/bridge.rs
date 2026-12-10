@@ -1804,6 +1804,61 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
     daemon_command(&["reload"]).map(|_| ())
 }
 
+#[cfg(windows)]
+fn shell_open(target: &std::ffi::OsStr) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("Windows shell could not open target (code {rc})"))
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_open(target: &std::ffi::OsStr) -> Result<(), String> {
+    Command::new("explorer.exe")
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn is_custom_folder_handler(command: &str) -> bool {
+    let lower = command.trim().to_ascii_lowercase();
+    !lower.is_empty() && !lower.contains("explorer.exe")
+}
+
+#[cfg(windows)]
+fn has_custom_folder_handler() -> bool {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Classes\Folder\shell\open\command")
+        .and_then(|key| key.get_value::<String, _>(""))
+        .map(|cmd| is_custom_folder_handler(&cmd))
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn has_custom_folder_handler() -> bool {
+    false
+}
+
 pub fn open_external(url: &str) -> Result<(), String> {
     let target = desktop_open_handoff(url);
     if target.len() > 2048
@@ -1812,17 +1867,7 @@ pub fn open_external(url: &str) -> Result<(), String> {
     {
         return Err("Invalid web link".into());
     }
-    let mut command = Command::new("explorer.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command
-        .arg(&target)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    shell_open(std::ffi::OsStr::new(&target))
 }
 
 pub fn open_folder(kind: &str) -> Result<(), String> {
@@ -1840,17 +1885,7 @@ pub fn open_folder(kind: &str) -> Result<(), String> {
     if !path.is_dir() {
         return Err("Folder does not exist".into());
     }
-    let mut command = Command::new("explorer.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    shell_open(path.as_os_str())
 }
 
 fn receive_dir_path() -> PathBuf {
@@ -1883,17 +1918,7 @@ fn safe_received_file(name: &str) -> Result<PathBuf, String> {
 
 pub fn open_received_file(name: &str) -> Result<(), String> {
     let path = safe_received_file(name)?;
-    let mut command = Command::new("explorer.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    shell_open(path.as_os_str())
 }
 
 /// Extracts a one-time verification code from notification title/body when accompanied
@@ -2046,6 +2071,11 @@ pub fn copy_to_clipboard(_text: &str, _private: bool) -> Result<(), String> {
 
 pub fn reveal_received_file(name: &str) -> Result<(), String> {
     let path = safe_received_file(name)?;
+    if has_custom_folder_handler()
+        && let Some(parent) = path.parent()
+    {
+        return shell_open(parent.as_os_str());
+    }
     let mut command = Command::new("explorer.exe");
     #[cfg(windows)]
     {
@@ -2057,6 +2087,20 @@ pub fn reveal_received_file(name: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod folder_handler_tests {
+    use super::is_custom_folder_handler;
+
+    #[test]
+    fn detects_custom_default_file_manager_commands() {
+        assert!(is_custom_folder_handler(
+            r#""C:\Users\me\AppData\Local\rustyfiles\current\rustyfiles.exe" "%1""#
+        ));
+        assert!(!is_custom_folder_handler(""));
+        assert!(!is_custom_folder_handler(r#"%SystemRoot%\Explorer.exe /idlist,%I,%L"#));
+    }
 }
 
 #[cfg(test)]
