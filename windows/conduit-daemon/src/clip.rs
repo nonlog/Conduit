@@ -266,24 +266,8 @@ impl Bridge {
             }
         }
         let crlf = to_crlf(&normalised);
-        let zero = 0u32.to_le_bytes();
-        let result = with_clipboard_backoff(|| {
-            clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
-            formats::Unicode
-                .write_clipboard(&crlf)
-                .map_err(|e| anyhow!("writing private text to the clipboard failed: {e}"))?;
-            for name in [
-                "ExcludeClipboardContentFromMonitorProcessing",
-                "CanIncludeInClipboardHistory",
-                "CanUploadToCloudClipboard",
-            ] {
-                if let Some(id) = clipboard_win::raw::register_format(name).map(|f| f.get()) {
-                    let _ = formats::RawData(id).write_clipboard(&zero);
-                }
-            }
-            Ok(())
-        })
-        .and_then(|inner| inner);
+        let result = with_clipboard_backoff(|| write_private_clipboard_formats(&crlf))
+            .and_then(|inner| inner);
         if result.is_err() {
             let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
             guard.clear_remote_write(&seen);
@@ -313,13 +297,13 @@ impl Bridge {
         // reads only `CF_DIB`, or only PNG, would find nothing.
         let result = with_clipboard_backoff(|| {
             clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
+            // Use `set_without_clear` because `RawData::write_clipboard` calls `raw::set`,
+            // which empties the clipboard on every call and would wipe the PNG format.
             // PNG first: it is the lossless original, and paste targets that
             // understand it should not have to fall back.
-            formats::RawData(png_format)
-                .write_clipboard(&png)
+            clipboard_win::raw::set_without_clear(png_format, png)
                 .map_err(|e| anyhow!("writing PNG to the clipboard failed: {e}"))?;
-            formats::RawData(formats::CF_DIB)
-                .write_clipboard(&dib)
+            clipboard_win::raw::set_without_clear(formats::CF_DIB, &dib)
                 .map_err(|e| anyhow!("writing CF_DIB to the clipboard failed: {e}"))
         })
         .and_then(|inner| inner);
@@ -345,6 +329,29 @@ impl Drop for Bridge {
         }
         info!("clipboard listener down");
     }
+}
+
+/// Writes Unicode text and Windows privacy markers inside an already-open clipboard session.
+///
+/// Must use `raw::set_without_clear` for the marker formats: `formats::RawData::write_clipboard`
+/// delegates to `raw::set`, which calls `EmptyClipboard()` on every invocation and would wipe
+/// `CF_UNICODETEXT` and every earlier marker format.
+fn write_private_clipboard_formats(crlf: &str) -> Result<()> {
+    let zero = 0u32.to_le_bytes();
+    clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
+    formats::Unicode
+        .write_clipboard(&crlf)
+        .map_err(|e| anyhow!("writing private text to the clipboard failed: {e}"))?;
+    for name in [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard",
+    ] {
+        if let Some(id) = clipboard_win::raw::register_format(name).map(|f| f.get()) {
+            let _ = clipboard_win::raw::set_without_clear(id, &zero);
+        }
+    }
+    Ok(())
 }
 
 /// The registered `"PNG"` clipboard format, which is what browsers, Chromium apps and
@@ -610,5 +617,22 @@ mod tests {
         // Explicit write records echo suppression without skipping within burst window.
         guard.record_explicit_write(otp.clone(), t0 + Duration::from_millis(50));
         assert!(!guard.should_emit_local(&otp, t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn private_clipboard_write_preserves_unicode_text_alongside_privacy_markers() -> Result<()> {
+        with_clipboard_backoff(|| write_private_clipboard_formats("746312"))
+            .and_then(|inner| inner)?;
+        let text = with_clipboard_backoff(|| {
+            let mut out = String::new();
+            formats::Unicode
+                .read_clipboard(&mut out)
+                .map_err(|e| anyhow!("reading back private clipboard text failed: {e}"))?;
+            Ok(out)
+        })
+        .and_then(|inner| inner)?;
+        assert_eq!(text, "746312");
+        assert!(has_private_marker_format());
+        Ok(())
     }
 }
