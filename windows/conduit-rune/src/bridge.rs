@@ -2099,7 +2099,9 @@ mod folder_handler_tests {
             r#""C:\Users\me\AppData\Local\rustyfiles\current\rustyfiles.exe" "%1""#
         ));
         assert!(!is_custom_folder_handler(""));
-        assert!(!is_custom_folder_handler(r#"%SystemRoot%\Explorer.exe /idlist,%I,%L"#));
+        assert!(!is_custom_folder_handler(
+            r#"%SystemRoot%\Explorer.exe /idlist,%I,%L"#
+        ));
     }
 }
 

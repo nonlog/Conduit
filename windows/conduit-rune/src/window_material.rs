@@ -45,7 +45,9 @@ mod native {
     use std::path::PathBuf;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicIsize, Ordering};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Dwm::{
         DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_SYSTEMBACKDROP_TYPE,
         DWMWA_USE_IMMERSIVE_DARK_MODE, DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea,
@@ -138,18 +140,10 @@ mod native {
         unsafe {
             let _ = SetWindowSubclass(hwnd, Some(backing_proc), BACKING_SUBCLASS, 0);
             let _ = RevokeDragDrop(hwnd);
-            let _ = ChangeWindowMessageFilterEx(
-                hwnd,
-                WM_DROPFILES,
-                MSGFLT_ALLOW,
-                std::ptr::null_mut(),
-            );
-            let _ = ChangeWindowMessageFilterEx(
-                hwnd,
-                WM_COPYDATA,
-                MSGFLT_ALLOW,
-                std::ptr::null_mut(),
-            );
+            let _ =
+                ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, std::ptr::null_mut());
+            let _ =
+                ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, std::ptr::null_mut());
             let _ = ChangeWindowMessageFilterEx(
                 hwnd,
                 WM_COPYGLOBALDATA,
