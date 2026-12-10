@@ -550,7 +550,12 @@ fn pump(
                         warn!(error = %e, "could not cache the notification icon");
                         None
                     });
-                let code = verification_code::extract(&title, &body, &messages);
+                let code = verification_code::extract(&title, &body, &messages).or_else(|| {
+                    actions
+                        .iter()
+                        .filter(|action| !action.has_remote_input)
+                        .find_map(|action| extract_code_from_action_label(&action.label))
+                });
                 if auto_copy_otp.load(Ordering::Relaxed) && !suppress_popup {
                     if let Some(ref value) = code {
                         if let Err(e) = clipboard.apply_private(value) {
@@ -628,9 +633,16 @@ fn pump(
                     .and_then(|ids| ids.last())
                     .cloned()
                     .unwrap_or_else(|| key.clone());
-                let code = verification_code::extract(&title, &body, &messages);
                 let next_has_bar = progress.as_ref().is_some_and(Progress::has_bar);
                 let shape = shapes.get(&toast_key).cloned();
+                let code = verification_code::extract(&title, &body, &messages).or_else(|| {
+                    shape.as_ref().and_then(|s| {
+                        s.actions
+                            .iter()
+                            .filter(|action| !action.has_remote_input)
+                            .find_map(|action| extract_code_from_action_label(&action.label))
+                    })
+                });
                 if let Some(shape) = shape {
                     if shape.code != code || shape.has_progress_bar != next_has_bar {
                         if shape.code != code && auto_copy_otp.load(Ordering::Relaxed) {
@@ -783,7 +795,7 @@ fn show(
                 if let Some(code) = parse_copy_code(&arguments) {
                     // Only the exact code embedded in this toast is accepted. Never log the value.
                     if expected_copy_code.as_deref() == Some(code) {
-                        if let Err(e) = clipboard.apply_private(code) {
+                        if let Err(e) = clipboard.apply_private_explicit(code) {
                             warn!(error = %e, "could not copy verification code");
                         }
                     }
@@ -795,6 +807,18 @@ fn show(
                 let Some(desc) = actions.iter().find(|action| action.index == index) else {
                     return Ok(());
                 };
+                if !desc.has_remote_input
+                    && is_android_copy_code_action(&desc.label, expected_copy_code.as_deref())
+                {
+                    if let Some(code) = extract_code_from_action_label(&desc.label)
+                        .or_else(|| expected_copy_code.clone())
+                    {
+                        if let Err(e) = clipboard.apply_private_explicit(&code) {
+                            warn!(error = %e, "could not copy verification code from action");
+                        }
+                        return Ok(());
+                    }
+                }
                 let reply = if desc.has_remote_input {
                     let input = args.UserInput()?;
                     if input.HasKey(&HSTRING::from("reply"))? {
@@ -895,6 +919,15 @@ fn action_xml(actions: &[pb::NotifActionDesc], copy_code: Option<&str>) -> Strin
         if action.has_remote_input && Some(position) != remote_position {
             continue;
         }
+        // When Conduit provides a local Windows Copy button, drop redundant Android-side
+        // "Copy 123456" / "复制验证码" actions that only copy to the phone clipboard (which
+        // Android marks EXTRA_IS_SENSITIVE and intentionally does not sync back to Windows).
+        if copy_code.is_some()
+            && !action.has_remote_input
+            && is_android_copy_code_action(&action.label, copy_code)
+        {
+            continue;
+        }
         let input = if action.has_remote_input {
             r#" hint-inputId="reply""#
         } else {
@@ -915,6 +948,48 @@ fn action_xml(actions: &[pb::NotifActionDesc], copy_code: Option<&str>) -> Strin
     }
     xml.push_str("</actions>");
     xml
+}
+
+fn has_copy_verb(lower_label: &str) -> bool {
+    lower_label.contains("copy")
+        || lower_label.contains("复制")
+        || lower_label.contains("コピー")
+        || lower_label.contains("복사")
+}
+
+fn extract_code_from_action_label(label: &str) -> Option<String> {
+    let lower = label.to_lowercase();
+    if !has_copy_verb(&lower) {
+        return None;
+    }
+    for token in label.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if (4..=8).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+fn is_android_copy_code_action(label: &str, code: Option<&str>) -> bool {
+    let lower = label.to_lowercase();
+    if !has_copy_verb(&lower) {
+        return false;
+    }
+    if code.is_some_and(|c| label.contains(c)) || extract_code_from_action_label(label).is_some() {
+        return true;
+    }
+    [
+        "code",
+        "otp",
+        "passcode",
+        "pin",
+        "验证码",
+        "校验码",
+        "动态码",
+        "确认码",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 fn parse_action_index(arguments: &str) -> Option<u32> {
@@ -1770,6 +1845,40 @@ mod tests {
                 .Length()?,
             5
         );
+        Ok(())
+    }
+
+    #[test]
+    fn android_copy_code_action_is_deduplicated_in_favor_of_local_copy() -> Result<()> {
+        crate::image::ensure_mta();
+        let actions = vec![
+            pb::NotifActionDesc {
+                label: "Mark as read".into(),
+                index: 0,
+                has_remote_input: false,
+                result_key: String::new(),
+            },
+            pb::NotifActionDesc {
+                label: "Copy \"140280\"".into(),
+                index: 1,
+                has_remote_input: false,
+                result_key: String::new(),
+            },
+        ];
+        let markup = show_xml("Messages", None, &actions, Some("140280"), false);
+        assert!(markup.contains(r#"content="Mark as read" arguments="action=0""#));
+        assert!(!markup.contains(r#"arguments="action=1""#));
+        assert!(markup.contains(r#"content="Copy" arguments="copy=140280""#));
+        assert_eq!(
+            extract_code_from_action_label("Copy \"588792\""),
+            Some("588792".into())
+        );
+        assert_eq!(
+            extract_code_from_action_label("复制 588792"),
+            Some("588792".into())
+        );
+        assert!(is_android_copy_code_action("复制验证码", Some("140280")));
+        assert!(!is_android_copy_code_action("Mark as read", Some("140280")));
         Ok(())
     }
 

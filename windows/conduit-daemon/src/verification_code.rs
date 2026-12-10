@@ -374,11 +374,26 @@ fn find_candidates(chars: &[char], lower_chars: &[char]) -> Vec<Candidate> {
     out
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
 fn is_valid_before(chars: &[char], start: usize) -> bool {
     let Some(prev) = start.checked_sub(1).map(|idx| chars[idx]) else {
         return true;
     };
-    if prev.is_alphanumeric() || is_currency_symbol(prev) || matches!(prev, '.' | ',' | '+') {
+    if (prev.is_alphanumeric() && !is_cjk_char(prev))
+        || is_currency_symbol(prev)
+        || matches!(prev, '.' | ',' | '+')
+    {
         return false;
     }
     if matches!(prev, '/' | ':') && start >= 2 && chars[start - 2].is_ascii_digit() {
@@ -391,7 +406,14 @@ fn is_valid_after(chars: &[char], lower_chars: &[char], end: usize) -> bool {
     let Some(&next) = chars.get(end) else {
         return true;
     };
-    if next.is_alphanumeric() || is_currency_symbol(next) || next == '%' {
+    if (next.is_alphanumeric() && !is_cjk_char(next))
+        || is_currency_symbol(next)
+        || next == '%'
+        || matches!(
+            next,
+            '元' | '块' | '角' | '万' | '亿' | '年' | '月' | '日' | '时' | '秒'
+        )
+    {
         return false;
     }
     if matches!(next, '.' | ',' | '/' | ':') && chars.get(end + 1).is_some_and(char::is_ascii_digit)
@@ -710,6 +732,18 @@ mod tests {
         assert_eq!(
             extract_from_text("【银行】验证码 482731，5分钟内有效"),
             Some("482731".into())
+        );
+        assert_eq!(
+            extract_from_text("【某科技】验证码588792，此验证码只用于登录，5分钟内有效。如非本人操作，请及时修改密码。"),
+            Some("588792".into())
+        );
+        assert_eq!(
+            extract_from_text("【某平台】588792为您的登录验证码，请在5分钟内使用"),
+            Some("588792".into())
+        );
+        assert_eq!(
+            extract_from_text("【某银行】您尾号1234消费5000元，验证码882910，请勿泄露"),
+            Some("882910".into())
         );
         assert_eq!(
             extract_from_text("Your verification code is 130944"),

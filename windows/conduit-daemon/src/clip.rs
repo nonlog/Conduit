@@ -105,6 +105,24 @@ impl EchoGuard {
         true
     }
 
+    /// Records an explicit user-triggered write (e.g. clicking Copy on an OTP toast) so
+    /// the clipboard listener suppresses the echo without ever skipping the write itself.
+    fn record_explicit_write(&mut self, seen: Seen, now: Instant) {
+        self.remote_write = Some((seen, now));
+    }
+
+    /// Clears a pending remote-write echo record when the OS clipboard write failed,
+    /// so a retry or explicit Copy click is never blocked by a failed attempt.
+    fn clear_remote_write(&mut self, seen: &Seen) {
+        if self
+            .remote_write
+            .as_ref()
+            .is_some_and(|(prev, _)| prev == seen)
+        {
+            self.remote_write = None;
+        }
+    }
+
     /// Returns `true` if a local `WM_CLIPBOARDUPDATE` should be broadcast to peers.
     fn should_emit_local(&mut self, seen: &Seen, now: Instant) -> bool {
         if let Some((remote, at)) = &self.remote_write {
@@ -193,58 +211,84 @@ impl Bridge {
         self.tx.subscribe()
     }
 
-    /// Puts remote text on the local clipboard. Cheap enough to call from async: the
-    /// only blocking part is `OpenClipboard`, which retries with `Sleep(0)` yields.
+    /// Puts remote text on the local clipboard with bounded backoff on `OpenClipboard` contention.
     pub fn apply(&self, text: &str) -> Result<()> {
         let normalised = to_lf(text);
+        let seen = Seen::Text(normalised.clone());
         {
             // Recorded before the write, because the listener fires on another thread
-            // and may observe the change before `set_clipboard_string` even returns.
+            // and may observe the change before the clipboard handle is even closed.
             let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
-            if !guard.begin_remote_write(Seen::Text(normalised.clone()), Instant::now()) {
+            if !guard.begin_remote_write(seen.clone(), Instant::now()) {
                 debug!("duplicate remote clip within burst window, skipped");
                 return Ok(());
             }
         }
-        clipboard_win::set_clipboard_string(&to_crlf(&normalised))
-            .map_err(|e| anyhow!("SetClipboardData failed: {e}"))
+        let crlf = to_crlf(&normalised);
+        let result = with_clipboard_backoff(|| {
+            clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
+            formats::Unicode
+                .write_clipboard(&crlf)
+                .map_err(|e| anyhow!("SetClipboardData failed: {e}"))
+        })
+        .and_then(|inner| inner);
+        if result.is_err() {
+            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+            guard.clear_remote_write(&seen);
+        }
+        result
     }
 
     /// Puts a secret (such as a one-time verification code) on the local clipboard marked
     /// private so Windows Clipboard History (Win+V), Cloud Clipboard, and clipboard monitors
     /// do not archive it — matching NectarLink's private-clip posture.
     pub fn apply_private(&self, text: &str) -> Result<()> {
+        self.write_private(text, false)
+    }
+
+    /// Explicitly writes a private secret in response to a user action (such as clicking the
+    /// toast Copy button), bypassing duplicate-burst suppression so a recent auto-copy or
+    /// failed attempt never turns the button into a no-op.
+    pub fn apply_private_explicit(&self, text: &str) -> Result<()> {
+        self.write_private(text, true)
+    }
+
+    fn write_private(&self, text: &str, force: bool) -> Result<()> {
         let normalised = to_lf(text);
+        let seen = Seen::Text(normalised.clone());
         {
             let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
-            if !guard.begin_remote_write(Seen::Text(normalised.clone()), Instant::now()) {
+            if force {
+                guard.record_explicit_write(seen.clone(), Instant::now());
+            } else if !guard.begin_remote_write(seen.clone(), Instant::now()) {
                 debug!("duplicate remote private clip within burst window, skipped");
                 return Ok(());
             }
         }
         let crlf = to_crlf(&normalised);
         let zero = 0u32.to_le_bytes();
-        let mut wrote: Result<()> = Ok(());
-        clipboard_win::with_clipboard(|| {
-            wrote = (|| {
-                clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
-                formats::Unicode
-                    .write_clipboard(&crlf)
-                    .map_err(|e| anyhow!("writing private text to the clipboard failed: {e}"))?;
-                for name in [
-                    "ExcludeClipboardContentFromMonitorProcessing",
-                    "CanIncludeInClipboardHistory",
-                    "CanUploadToCloudClipboard",
-                ] {
-                    if let Some(id) = clipboard_win::raw::register_format(name).map(|f| f.get()) {
-                        let _ = formats::RawData(id).write_clipboard(&zero);
-                    }
+        let result = with_clipboard_backoff(|| {
+            clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
+            formats::Unicode
+                .write_clipboard(&crlf)
+                .map_err(|e| anyhow!("writing private text to the clipboard failed: {e}"))?;
+            for name in [
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard",
+            ] {
+                if let Some(id) = clipboard_win::raw::register_format(name).map(|f| f.get()) {
+                    let _ = formats::RawData(id).write_clipboard(&zero);
                 }
-                Ok(())
-            })();
+            }
+            Ok(())
         })
-        .map_err(|e| anyhow!("OpenClipboard failed: {e}"))?;
-        wrote
+        .and_then(|inner| inner);
+        if result.is_err() {
+            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+            guard.clear_remote_write(&seen);
+        }
+        result
     }
 
     /// Puts a remote PNG on the local clipboard, in both formats Windows apps expect.
@@ -252,9 +296,10 @@ impl Bridge {
     /// Blocking and slow enough to matter — a 10 MiB screenshot is a decode plus an
     /// encode — so callers hand this to `spawn_blocking` rather than run it on a worker.
     pub fn apply_image(&self, png: &[u8]) -> Result<()> {
+        let seen = Seen::Image(png.len());
         {
             let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
-            if !guard.begin_remote_write(Seen::Image(png.len()), Instant::now()) {
+            if !guard.begin_remote_write(seen.clone(), Instant::now()) {
                 debug!("duplicate remote image within burst window, skipped");
                 return Ok(());
             }
@@ -266,22 +311,23 @@ impl Bridge {
         // One open session for both formats. Two `set_clipboard` calls would each empty
         // the clipboard first, so the second would delete the first — and an app that
         // reads only `CF_DIB`, or only PNG, would find nothing.
-        let mut wrote: Result<()> = Ok(());
-        clipboard_win::with_clipboard(|| {
-            wrote = (|| {
-                clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
-                // PNG first: it is the lossless original, and paste targets that
-                // understand it should not have to fall back.
-                formats::RawData(png_format)
-                    .write_clipboard(&png)
-                    .map_err(|e| anyhow!("writing PNG to the clipboard failed: {e}"))?;
-                formats::RawData(formats::CF_DIB)
-                    .write_clipboard(&dib)
-                    .map_err(|e| anyhow!("writing CF_DIB to the clipboard failed: {e}"))
-            })();
+        let result = with_clipboard_backoff(|| {
+            clipboard_win::raw::empty().map_err(|e| anyhow!("EmptyClipboard failed: {e}"))?;
+            // PNG first: it is the lossless original, and paste targets that
+            // understand it should not have to fall back.
+            formats::RawData(png_format)
+                .write_clipboard(&png)
+                .map_err(|e| anyhow!("writing PNG to the clipboard failed: {e}"))?;
+            formats::RawData(formats::CF_DIB)
+                .write_clipboard(&dib)
+                .map_err(|e| anyhow!("writing CF_DIB to the clipboard failed: {e}"))
         })
-        .map_err(|e| anyhow!("OpenClipboard failed: {e}"))?;
-        wrote
+        .and_then(|inner| inner);
+        if result.is_err() {
+            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+            guard.clear_remote_write(&seen);
+        }
+        result
     }
 }
 
@@ -548,5 +594,21 @@ mod tests {
         assert!(!guard.should_emit_local(&hello, t0 + Duration::from_millis(500)));
         // Deliberate re-copy after 1.5s is emitted again (never permanently locked out).
         assert!(guard.should_emit_local(&hello, t0 + Duration::from_millis(2000)));
+    }
+
+    #[test]
+    fn echo_guard_explicit_write_and_clear_on_failure_never_block_retry() {
+        let mut guard = EchoGuard::default();
+        let t0 = Instant::now();
+        let otp = Seen::Text("588792".into());
+
+        // Failed remote write clears its guard so an immediate retry proceeds.
+        assert!(guard.begin_remote_write(otp.clone(), t0));
+        guard.clear_remote_write(&otp);
+        assert!(guard.begin_remote_write(otp.clone(), t0 + Duration::from_millis(10)));
+
+        // Explicit write records echo suppression without skipping within burst window.
+        guard.record_explicit_write(otp.clone(), t0 + Duration::from_millis(50));
+        assert!(!guard.should_emit_local(&otp, t0 + Duration::from_millis(100)));
     }
 }

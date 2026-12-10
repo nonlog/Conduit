@@ -1924,32 +1924,8 @@ pub fn extract_otp_code(title: &str, body: &str) -> Option<String> {
     if !has_keyword {
         return None;
     }
-    for raw_token in combined.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ':' | '：'
-                    | ','
-                    | '，'
-                    | '.'
-                    | '。'
-                    | '('
-                    | ')'
-                    | '（'
-                    | '）'
-                    | '['
-                    | ']'
-                    | '【'
-                    | '】'
-                    | '"'
-                    | '\''
-                    | ';'
-                    | '；'
-                    | '!'
-                    | '！'
-            )
-    }) {
-        let token = raw_token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    for raw_token in combined.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let token = raw_token.trim_matches('-');
         if token.is_empty() || token.len() > 12 {
             continue;
         }
@@ -1995,7 +1971,17 @@ pub fn copy_to_clipboard(text: &str, private: bool) -> Result<(), String> {
     let byte_len = wide.len() * 2;
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for delay_ms in [0u64, 10, 20, 40, 60, 80, 100] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+        }
+        if !opened {
             return Err("Clipboard is busy".into());
         }
         let result = (|| -> Result<(), String> {
