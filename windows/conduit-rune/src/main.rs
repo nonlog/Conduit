@@ -345,6 +345,50 @@ impl Ui {
         }
     }
 
+    fn parsed_relays(&self) -> Vec<String> {
+        self.relays
+            .text
+            .split([';', '\r', '\n', ','])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn has_unsaved_settings(&self) -> bool {
+        let saved = &self.snap.settings;
+        self.relay_mode != saved.relay_mode
+            || (self.relay_mode == "custom" && self.parsed_relays() != saved.relays)
+            || self.notification_retention.text.trim().parse::<u32>().ok()
+                != Some(saved.notification_retention_days)
+            || self.proxy_mode != saved.proxy_mode
+            || (self.proxy_mode == "manual"
+                && self.manual_proxy.text.trim() != saved.manual_proxy.trim())
+            || self.receive_dir.text.trim() != saved.receive_dir.trim()
+            || self.tray_icon != saved.tray_icon
+            || self.auto_copy_otp != saved.auto_copy_otp
+            || self.clipboard_files != saved.clipboard_files
+            || self.localsend_enabled != saved.localsend_enabled
+    }
+
+    fn discard_settings_changes(&mut self) {
+        self.relays
+            .replace_text(self.snap.settings.relays.join("\n"));
+        self.relay_mode = self.snap.settings.relay_mode.clone();
+        self.notification_retention
+            .replace_text(self.snap.settings.notification_retention_days.to_string());
+        self.manual_proxy
+            .replace_text(self.snap.settings.manual_proxy.clone());
+        self.receive_dir
+            .replace_text(self.snap.settings.receive_dir.clone());
+        self.proxy_mode = self.snap.settings.proxy_mode.clone();
+        self.tray_icon = self.snap.settings.tray_icon;
+        self.auto_copy_otp = self.snap.settings.auto_copy_otp;
+        self.clipboard_files = self.snap.settings.clipboard_files;
+        self.localsend_enabled = self.snap.settings.localsend_enabled;
+        self.settings_dirty = false;
+    }
+
     fn sync(&mut self, next: bridge::Snapshot) {
         let icons_changed = self.snap.notifications != next.notifications
             || self.snap.phone_apps != next.phone_apps;
@@ -352,7 +396,7 @@ impl Ui {
             && !next.pairing.active
             && next.pairing.paired
             && next.connection.linked;
-        if !self.settings_dirty {
+        if !self.settings_dirty && !self.has_unsaved_settings() {
             self.relays.replace_text(next.settings.relays.join("\n"));
             self.relay_mode = next.settings.relay_mode.clone();
             self.notification_retention
@@ -575,14 +619,7 @@ impl Ui {
             return;
         }
         let settings = bridge::Settings {
-            relays: self
-                .relays
-                .text
-                .split([';', '\r', '\n', ','])
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            relays: self.parsed_relays(),
             relay_mode: self.relay_mode.clone(),
             notification_retention_days: retention,
             proxy_mode: self.proxy_mode.clone(),
@@ -605,11 +642,11 @@ impl Ui {
                     // On failure the editor must retain unsaved values instead
                     // of snapping back to the daemon's old config on its next
                     // file notification.
+                    ui.sync(next);
                     if result.is_ok() {
-                        ui.settings_dirty = false;
+                        ui.discard_settings_changes();
                         window_chrome::set_tray_resident(ui.tray_icon);
                     }
-                    ui.sync(next);
                     ui.busy = false;
                     ui.complete_notice(ticket, result, "Settings saved");
                 });
@@ -882,11 +919,7 @@ impl Ui {
                     if let Some(path) = chosen {
                         ui.receive_dir
                             .replace_text(path.to_string_lossy().into_owned());
-                        ui.settings_dirty = true;
-                        ui.show_notice(
-                            "Receive folder selected; save settings to apply",
-                            NoticeKind::Success,
-                        );
+                        ui.save_settings();
                     }
                 });
             }
@@ -1472,33 +1505,92 @@ fn preference_toggle(
     paint: Paint,
     action: impl Fn(&mut Ui) + 'static,
 ) -> El {
+    let mut track = row()
+        .size(40.0, 22.0)
+        .px(3.0)
+        .center_y()
+        .radius(11.0)
+        .fill(if enabled {
+            paint.primary_fill
+        } else {
+            paint.inset
+        });
+    if !enabled {
+        track = track.border(1.0, paint.line);
+    }
+    let thumb =
+        el().size(14.0, 14.0)
+            .radius(7.0)
+            .fill(if enabled { Color::WHITE } else { paint.subdued });
+    track = if enabled {
+        track.child(el().grow(1.0)).child(thumb)
+    } else {
+        track.child(thumb).child(el().grow(1.0))
+    };
     row()
         .key(key.into())
         .role("button")
         .label(label)
-        .h(36.0)
-        .px(13.0)
-        .gap(8.0)
+        .h(32.0)
+        .px(6.0)
+        .gap(9.0)
         .center_y()
-        .radius(10.0)
+        .radius(9.0)
         .continuous_corners()
-        .fill(if enabled {
-            paint.green.alpha(0.14)
-        } else {
-            paint.inset
-        })
         .hover(paint.hover_wash)
+        .press(paint.press_wash)
         .on_press(action)
-        .child(el().size(7.0, 7.0).radius(4.0).fill(if enabled {
-            paint.green
-        } else {
-            paint.faint
-        }))
         .child(
             text(if enabled { "On" } else { "Off" })
-                .font(rune::TextStyle::new(12.0, 630.0))
-                .color(if enabled { paint.green } else { paint.subdued }),
+                .font(rune::TextStyle::new(
+                    12.0,
+                    if enabled { 580.0 } else { 480.0 },
+                ))
+                .color(if enabled { paint.t.text } else { paint.subdued }),
         )
+        .child(track)
+}
+
+fn settings_group(
+    key: impl Into<String>,
+    title: Option<&str>,
+    subtitle: Option<&str>,
+    paint: Paint,
+    rows: Vec<El>,
+) -> El {
+    let mut list = col()
+        .key(key.into())
+        .w_full()
+        .radius(14.0)
+        .continuous_corners()
+        .fill(paint.card)
+        .border(1.0, paint.line);
+    for (idx, item) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            list = list.child(el().w_full().px(16.0).child(divider(paint)));
+        }
+        list = list.child(col().w_full().px(16.0).py(13.0).child(item));
+    }
+    if title.is_none() && subtitle.is_none() {
+        return list;
+    }
+    let mut header = col().w_full().gap(3.0).px(2.0);
+    if let Some(t) = title {
+        header = header.child(
+            text(t)
+                .font(rune::TextStyle::new(13.0, 630.0))
+                .color(paint.t.text),
+        );
+    }
+    if let Some(sub) = subtitle {
+        header = header.child(
+            text(sub)
+                .font(rune::TextStyle::new(11.5, 450.0))
+                .color(paint.faint)
+                .max_lines(2),
+        );
+    }
+    col().w_full().gap(8.0).child(header).child(list)
 }
 
 fn tag(label: impl Into<String>, paint: Paint, good: bool) -> El {
@@ -3280,18 +3372,19 @@ fn pairing(ui: &Ui, paint: Paint) -> El {
 
 fn field(label: &str, edit: &TextEdit, paint: Paint, editable: fn(&mut Ui) -> &mut TextEdit) -> El {
     col()
-        .gap(7.0)
+        .gap(6.0)
         .w_full()
         .child(text(label).font(type_::LABEL).color(paint.subdued))
         .child(
             row()
                 .role("textbox")
                 .w_full()
-                .min_h(40.0)
-                .px(12.0)
+                .min_h(36.0)
+                .px(11.0)
                 .center_y()
                 .fill(paint.inset)
-                .radius(10.0)
+                .border(1.0, paint.line)
+                .radius(9.0)
                 .continuous_corners()
                 .child(
                     text_input(edit, type_::BODY)
@@ -3299,10 +3392,7 @@ fn field(label: &str, edit: &TextEdit, paint: Paint, editable: fn(&mut Ui) -> &m
                         .single_line()
                         .color(paint.t.text)
                         .caret(paint.accent, paint.accent.alpha(0.22))
-                        .on_edit(move |ui: &mut Ui| {
-                            ui.settings_dirty = true;
-                            editable(ui)
-                        }),
+                        .on_edit(editable),
                 ),
         )
 }
@@ -3315,7 +3405,7 @@ fn transparency_at(x: f32, width: f32) -> u8 {
 }
 
 fn transparency_control(ui: &Ui, paint: Paint) -> El {
-    let slider_width = 216.0;
+    let slider_width = 200.0;
     let slider = row()
         .key("transparency-slider")
         .size(slider_width, 28.0)
@@ -3368,30 +3458,39 @@ fn transparency_control(ui: &Ui, paint: Paint) -> El {
             s.set_transparency(if maximum { 100 } else { 0 }, true);
             tx.instant();
         });
-    col().w_full().gap(8.0)
-        .child(row().w_full().center_y().justify_between()
-            .child(heading("Background transparency", paint))
-            .child(text(format!("{}%", ui.transparency)).key("transparency-value")
-                .font(rune::TextStyle::new(13.0, 600.0)).color(paint.t.text)))
-        .child(row().w_full().center_y().gap(16.0)
-            .child(text("One material across the title bar, sidebar and content. Text stays opaque.")
-                .grow(1.0).min_w(0.0).max_lines(2).font(rune::TextStyle::new(10.0, 450.0)).color(paint.faint))
-            .child(slider))
+    row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(16.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(heading("Background transparency", paint))
+                .child(muted("Adjust backdrop opacity", paint)),
+        )
+        .child(
+            row().center_y().gap(12.0).child(slider).child(
+                text(format!("{}%", ui.transparency))
+                    .key("transparency-value")
+                    .w(36.0)
+                    .align(rune::Align::End)
+                    .font(rune::TextStyle::new(12.5, 600.0))
+                    .color(paint.t.text),
+            ),
+        )
 }
 
 fn notification_history_settings(ui: &Ui, paint: Paint) -> El {
     let mut presets = row()
         .gap(3.0)
         .padding(3.0)
-        .radius(11.0)
+        .radius(10.0)
         .continuous_corners()
         .fill(paint.inset);
-    for (days, label) in [
-        ("7", "7 days"),
-        ("30", "30 days"),
-        ("90", "90 days"),
-        ("0", "Off"),
-    ] {
+    for (days, label) in [("7", "7d"), ("30", "30d"), ("90", "90d"), ("0", "Off")] {
         presets = presets.child(segment(
             format!("retention-{days}"),
             label,
@@ -3399,55 +3498,103 @@ fn notification_history_settings(ui: &Ui, paint: Paint) -> El {
             paint,
             move |s| {
                 s.notification_retention.replace_text(days);
-                s.settings_dirty = true;
+                s.save_settings();
             },
         ));
     }
-    card("settings-notification-history", paint, col().w_full().gap(13.0)
-        .child(heading("Notification history", paint))
-        .child(muted("Automatically delete desktop records older than the chosen number of days.", paint).max_lines(2))
-        .child(tonal_block(paint, col().w_full().gap(10.0)
-            .child(row().w_full().center_y().gap(10.0)
-                .child(text("Keep for").font(type_::BODY).color(paint.subdued))
-                .child(row().role("textbox").w(74.0).h(36.0).px(10.0).center_y().fill(paint.inset).radius(10.0).continuous_corners()
-                    .child(text_input(&ui.notification_retention, type_::BODY).key("notification-retention-days")
-                        .w_full().single_line().color(paint.t.text).caret(paint.accent, paint.accent.alpha(0.22)).label("Notification history retention in days")
-                        .on_edit(|s: &mut Ui| { s.settings_dirty = true; &mut s.notification_retention })))
-                .child(text("days").font(type_::BODY).color(paint.subdued))
-                .child(el().grow(1.0)))
-            .child(row().child(presets))))
-        .child(text("0 disables age-based cleanup. Saving applies the rule immediately. Phone notifications are not deleted.")
-            .font(rune::TextStyle::new(10.0, 450.0)).color(paint.faint).max_lines(3))
-        .child(tonal_block(
-            paint,
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
+    let retention_row = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(heading("Keep desktop history", paint))
+                    .child(
+                        muted(
+                            "Automatically remove older desktop records (0 disables cleanup)",
+                            paint,
+                        )
+                        .max_lines(2),
+                    ),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .role("textbox")
+                            .w(60.0)
+                            .h(34.0)
+                            .px(10.0)
+                            .center_y()
+                            .fill(paint.inset)
+                            .border(1.0, paint.line)
+                            .radius(9.0)
+                            .continuous_corners()
+                            .child(
+                                text_input(&ui.notification_retention, type_::BODY)
+                                    .key("notification-retention-days")
+                                    .w_full()
+                                    .single_line()
+                                    .color(paint.t.text)
+                                    .caret(paint.accent, paint.accent.alpha(0.22))
+                                    .label("Notification history retention in days")
+                                    .on_edit(|s: &mut Ui| &mut s.notification_retention),
+                            ),
+                    )
+                    .child(text("days").font(type_::BODY).color(paint.subdued))
+                    .child(presets),
+            ),
+    );
+    let otp_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(heading("Auto-copy verification codes", paint))
                 .child(
-                    col()
-                        .gap(4.0)
-                        .child(heading("Auto-copy verification codes", paint))
-                        .child(muted("Copy one-time codes privately without saving to Windows clipboard history", paint).max_lines(2)),
-                )
-                .child(preference_toggle(
-                    "toggle-auto-copy-otp",
-                    "Toggle auto-copy verification codes",
-                    ui.auto_copy_otp,
-                    paint,
-                    |s| {
-                        s.auto_copy_otp = !s.auto_copy_otp;
-                        s.settings_dirty = true;
-                    },
-                )),
-        )))
+                    muted(
+                        "Copy one-time codes privately without saving to Windows clipboard history",
+                        paint,
+                    )
+                    .max_lines(2),
+                ),
+        )
+        .child(preference_toggle(
+            "toggle-auto-copy-otp",
+            "Toggle auto-copy verification codes",
+            ui.auto_copy_otp,
+            paint,
+            |s| {
+                s.auto_copy_otp = !s.auto_copy_otp;
+                s.save_settings();
+            },
+        ));
+    settings_group(
+        "settings-notification-history",
+        Some("Notifications"),
+        None,
+        paint,
+        vec![retention_row, otp_row],
+    )
 }
 
 fn settings(ui: &Ui, paint: Paint) -> El {
     let mut proxy_modes = row()
         .gap(3.0)
         .padding(3.0)
-        .radius(11.0)
+        .radius(10.0)
         .continuous_corners()
         .fill(paint.inset);
     for (mode, label) in [
@@ -3462,15 +3609,17 @@ fn settings(ui: &Ui, paint: Paint) -> El {
             selected,
             paint,
             move |ui| {
-                ui.settings_dirty = true;
                 ui.proxy_mode = mode.to_owned();
+                if mode != "manual" || !ui.manual_proxy.text.trim().is_empty() {
+                    ui.save_settings();
+                }
             },
         ));
     }
     let mut appearance = row()
         .gap(3.0)
         .padding(3.0)
-        .radius(11.0)
+        .radius(10.0)
         .continuous_corners()
         .fill(paint.inset);
     for (mode, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
@@ -3500,7 +3649,7 @@ fn settings(ui: &Ui, paint: Paint) -> El {
     let mut materials = row()
         .gap(3.0)
         .padding(3.0)
-        .radius(11.0)
+        .radius(10.0)
         .continuous_corners()
         .fill(paint.inset);
     for (material, label) in [
@@ -3516,277 +3665,313 @@ fn settings(ui: &Ui, paint: Paint) -> El {
             move |ui| ui.set_material(material),
         ));
     }
-    let appearance_card = card(
+    let appearance_card = settings_group(
         "settings-appearance",
+        Some("Appearance"),
+        None,
         paint,
-        col()
-            .w_full()
-            .gap(10.0)
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(5.0)
-                            .child(heading("Appearance", paint))
-                            .child(muted("Choose how Conduit looks", paint)),
-                    )
-                    .child(appearance),
-            ))
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(5.0)
-                            .child(heading("Window material", paint))
-                            .child(
-                                text(if ui.backdrop_active {
-                                    "Native Windows backdrop"
-                                } else {
-                                    "Solid fallback when transparency is unavailable"
-                                })
-                                .font(rune::TextStyle::new(10.0, 450.0))
-                                .color(paint.faint)
-                                .max_lines(2),
-                            ),
-                    )
-                    .child(materials),
-            ))
-            .child(tonal_block(paint, transparency_control(ui, paint))),
-    );
-    let mut connection = col()
-        .gap(12.0)
-        .child(heading("Connection & network", paint))
-        .child(muted(
-            "Direct LAN is used on the same network; off-LAN uses automatic peer-to-peer NAT traversal with encrypted relay fallback.",
-            paint,
-        ))
-        .child(tonal_block(
-            paint,
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(eyebrow("PROXY ROUTE", paint))
-                .child(row().child(proxy_modes)),
-        ));
-    if ui.proxy_mode == "manual" {
-        connection = connection.child(field("SOCKS5 URL", &ui.manual_proxy, paint, |s| {
-            &mut s.manual_proxy
-        }));
-    }
-    let files_card = card(
-        "settings-files",
-        paint,
-        col()
-            .gap(10.0)
-            .child(heading("Files & background", paint))
-            .child(tonal_block(
-                paint,
-                col()
-                    .w_full()
-                    .gap(10.0)
-                    .child(field("Receive folder", &ui.receive_dir, paint, |s| {
-                        &mut s.receive_dir
-                    }))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .child(action_button(
-                                "browse-receive-folder",
-                                "Choose folder",
-                                Some(&icons::FOLDER),
-                                paint,
-                                false,
-                                |ui| ui.pick_receive_dir(),
-                            ))
-                            .child(button(
-                                "folder-received",
-                                "Open downloads",
-                                paint,
-                                false,
-                                |ui| {
-                                    ui.operation("Opening downloads", || {
-                                        bridge::open_folder("received")
-                                    })
-                                },
-                            )),
-                    ),
-            ))
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(4.0)
-                            .child(heading("System tray icon", paint))
-                            .child(muted("Keep Conduit available in the background", paint)),
-                    )
-                    .child(preference_toggle(
-                        "toggle-tray",
-                        "Toggle system tray icon",
-                        ui.tray_icon,
-                        paint,
-                        |s| {
-                            s.tray_icon = !s.tray_icon;
-                            s.settings_dirty = true;
-                        },
-                    )),
-            ))
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(4.0)
-                            .child(heading("Clipboard file bridge (Ctrl+C)", paint))
-                            .child(muted(
-                                "Send copied Explorer files automatically to your connected phone",
-                                paint,
-                            )),
-                    )
-                    .child(preference_toggle(
-                        "toggle-clipboard-files",
-                        "Toggle clipboard file bridge",
-                        ui.clipboard_files,
-                        paint,
-                        |s| {
-                            s.clipboard_files = !s.clipboard_files;
-                            s.settings_dirty = true;
-                        },
-                    )),
-            ))
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(4.0)
-                            .child(heading("LocalSend nearby sharing", paint))
-                            .child(muted(
-                                "Discover and share files with nearby LocalSend devices on local Wi-Fi",
-                                paint,
-                            )),
-                    )
-                    .child(preference_toggle(
-                        "toggle-localsend",
-                        "Toggle LocalSend v2.1 LAN interop",
-                        ui.localsend_enabled,
-                        paint,
-                        |s| {
-                            s.localsend_enabled = !s.localsend_enabled;
-                            s.settings_dirty = true;
-                        },
-                    )),
-            ))
-            .child(if ui.snap.settings.localsend_enabled {
-                let mut ls_col = col().w_full().gap(8.0).child(heading(
-                    &format!("LocalSend peers ({})", ui.snap.localsend_peers.len()),
-                    paint,
-                ));
-                if ui.snap.localsend_peers.is_empty() {
-                    ls_col = ls_col.child(muted(
-                        "Ready on local Wi-Fi — no nearby LocalSend devices found yet",
-                        paint,
-                    ));
-                } else {
-                    for peer in &ui.snap.localsend_peers {
-                        let target = format!("{}:{}", peer.ip, peer.port);
-                        let sub = if peer.device_model.is_empty() {
-                            target.clone()
-                        } else {
-                            format!("{}  /  {}", peer.device_model, target)
-                        };
-                        ls_col = ls_col.child(
-                            row()
-                                .key(format!("ls-peer-{}", peer.fingerprint))
-                                .w_full()
-                                .center_y()
-                                .gap(10.0)
-                                .px(10.0)
-                                .py(6.0)
-                                .radius(10.0)
-                                .continuous_corners()
-                                .fill(paint.block)
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(2.0)
-                                        .child(
-                                            text(&peer.alias)
-                                                .font(rune::TextStyle::new(12.0, 600.0))
-                                                .color(paint.t.text)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(sub)
-                                                .font(rune::TextStyle::new(10.0, 450.0))
-                                                .color(paint.faint)
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(button(
-                                    format!("ls-send-{}", peer.fingerprint),
-                                    "Send file",
-                                    paint,
-                                    false,
-                                    move |ui| ui.send_localsend(target.clone()),
-                                )),
-                        );
-                    }
-                }
-                tonal_block(paint, ls_col)
-            } else {
-                el()
-            }),
-    );
-    col()
-        .w_full()
-        .gap(14.0)
-        .child(appearance_card)
-        .child(notification_history_settings(ui, paint))
-        .child(card("settings", paint, connection))
-        .child(files_card)
-        .child(diagnostics_and_updates_card(ui, paint))
-        .child(
+        vec![
             row()
                 .w_full()
                 .center_y()
                 .justify_between()
+                .gap(12.0)
                 .child(
-                    text(if ui.settings_dirty {
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(heading("Theme", paint))
+                        .child(muted("Follow Windows or pick light/dark", paint)),
+                )
+                .child(appearance),
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(heading("Window material", paint))
+                        .child(muted(
+                            if ui.backdrop_active {
+                                "Native Windows backdrop"
+                            } else {
+                                "Solid fallback when transparency is unavailable"
+                            },
+                            paint,
+                        )),
+                )
+                .child(materials),
+            transparency_control(ui, paint),
+        ],
+    );
+
+    let mut connection_rows =
+        vec![row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(heading("Proxy route", paint))
+                .child(
+                    muted(
+                        "Direct LAN on the same network; off-LAN uses NAT traversal or relay",
+                        paint,
+                    )
+                    .max_lines(2),
+                ),
+        )
+        .child(proxy_modes)];
+    if ui.proxy_mode == "manual" {
+        connection_rows.push(field("SOCKS5 URL", &ui.manual_proxy, paint, |s| {
+            &mut s.manual_proxy
+        }));
+    }
+    let connection_card = settings_group(
+        "settings",
+        Some("Connection & network"),
+        None,
+        paint,
+        connection_rows,
+    );
+
+    let mut file_rows = vec![
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(field("Receive folder", &ui.receive_dir, paint, |s| {
+                &mut s.receive_dir
+            }))
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(action_button(
+                        "browse-receive-folder",
+                        "Choose folder",
+                        Some(&icons::FOLDER),
+                        paint,
+                        false,
+                        |ui| ui.pick_receive_dir(),
+                    ))
+                    .child(button(
+                        "folder-received",
+                        "Open downloads",
+                        paint,
+                        false,
+                        |ui| ui.operation("Opening downloads", || bridge::open_folder("received")),
+                    )),
+            ),
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(heading("System tray icon", paint))
+                    .child(muted("Keep Conduit available in the background", paint)),
+            )
+            .child(preference_toggle(
+                "toggle-tray",
+                "Toggle system tray icon",
+                ui.tray_icon,
+                paint,
+                |s| {
+                    s.tray_icon = !s.tray_icon;
+                    s.save_settings();
+                },
+            )),
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(heading("Clipboard file bridge (Ctrl+C)", paint))
+                    .child(
+                        muted(
+                            "Send copied Explorer files automatically to your connected phone",
+                            paint,
+                        )
+                        .max_lines(2),
+                    ),
+            )
+            .child(preference_toggle(
+                "toggle-clipboard-files",
+                "Toggle clipboard file bridge",
+                ui.clipboard_files,
+                paint,
+                |s| {
+                    s.clipboard_files = !s.clipboard_files;
+                    s.save_settings();
+                },
+            )),
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(heading("LocalSend nearby sharing", paint))
+                    .child(
+                        muted(
+                            "Discover and share files with nearby LocalSend devices on local Wi-Fi",
+                            paint,
+                        )
+                        .max_lines(2),
+                    ),
+            )
+            .child(preference_toggle(
+                "toggle-localsend",
+                "Toggle LocalSend v2.1 LAN interop",
+                ui.localsend_enabled,
+                paint,
+                |s| {
+                    s.localsend_enabled = !s.localsend_enabled;
+                    s.save_settings();
+                },
+            )),
+    ];
+    if ui.snap.settings.localsend_enabled {
+        let mut ls_col = col().w_full().gap(8.0).child(heading(
+            &format!("LocalSend peers ({})", ui.snap.localsend_peers.len()),
+            paint,
+        ));
+        if ui.snap.localsend_peers.is_empty() {
+            ls_col = ls_col.child(muted(
+                "Ready on local Wi-Fi — no nearby LocalSend devices found yet",
+                paint,
+            ));
+        } else {
+            for peer in &ui.snap.localsend_peers {
+                let target = format!("{}:{}", peer.ip, peer.port);
+                let sub = if peer.device_model.is_empty() {
+                    target.clone()
+                } else {
+                    format!("{}  /  {}", peer.device_model, target)
+                };
+                ls_col = ls_col.child(
+                    row()
+                        .key(format!("ls-peer-{}", peer.fingerprint))
+                        .w_full()
+                        .center_y()
+                        .gap(10.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(10.0)
+                        .continuous_corners()
+                        .fill(paint.block)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(&peer.alias)
+                                        .font(rune::TextStyle::new(12.0, 600.0))
+                                        .color(paint.t.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(sub)
+                                        .font(rune::TextStyle::new(10.0, 450.0))
+                                        .color(paint.faint)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(button(
+                            format!("ls-send-{}", peer.fingerprint),
+                            "Send file",
+                            paint,
+                            false,
+                            move |ui| ui.send_localsend(target.clone()),
+                        )),
+                );
+            }
+        }
+        file_rows.push(ls_col);
+    }
+    let files_card = settings_group(
+        "settings-files",
+        Some("Files & background"),
+        None,
+        paint,
+        file_rows,
+    );
+
+    let dirty = ui.has_unsaved_settings();
+    let mut footer_actions = row().gap(8.0).center_y();
+    if dirty {
+        footer_actions =
+            footer_actions.child(button("discard-settings", "Discard", paint, false, |ui| {
+                ui.discard_settings_changes()
+            }));
+    }
+    footer_actions = footer_actions.child(action_button(
+        "save-settings",
+        "Save settings",
+        Some(&icons::CHECK),
+        paint,
+        dirty,
+        |ui| ui.save_settings(),
+    ));
+    let footer = row()
+        .key("settings-footer")
+        .w_full()
+        .pt(4.0)
+        .center_y()
+        .justify_between()
+        .child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(if dirty {
+                    paint.accent
+                } else {
+                    paint.green
+                }))
+                .child(
+                    text(if dirty {
                         "You have unsaved changes"
                     } else {
-                        "Settings are up to date"
+                        "All changes saved"
                     })
                     .font(type_::LABEL)
-                    .color(paint.faint),
-                )
-                .child(action_button(
-                    "save-settings",
-                    "Save settings",
-                    Some(&icons::CHECK),
-                    paint,
-                    true,
-                    |ui| ui.save_settings(),
-                )),
+                    .color(if dirty { paint.t.text } else { paint.faint }),
+                ),
         )
+        .child(footer_actions);
+
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(appearance_card)
+        .child(notification_history_settings(ui, paint))
+        .child(connection_card)
+        .child(files_card)
+        .child(diagnostics_and_updates_card(ui, paint))
+        .child(windows_integration(ui, paint))
+        .child(footer)
 }
 
 fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
@@ -3801,21 +3986,20 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
             |ui| ui.doctor_open = !ui.doctor_open,
         ));
     }
-    doctor_btns = doctor_btns.child(button(
-        "run-doctor",
-        "Run check",
-        paint,
-        !has_checks,
-        |ui| ui.run_doctor(),
-    ));
+    doctor_btns = doctor_btns.child(button("run-doctor", "Run check", paint, false, |ui| {
+        ui.run_doctor()
+    }));
     let mut doctor_col = col().w_full().gap(8.0).child(
         row()
             .w_full()
             .center_y()
             .justify_between()
+            .gap(12.0)
             .child(
                 col()
-                    .gap(2.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
                     .child(heading("Connection Doctor", paint))
                     .child(muted(
                         "Check Wi-Fi, Windows Firewall, VPN, and USB cable status",
@@ -3825,10 +4009,11 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
             .child(doctor_btns),
     );
     if !has_checks {
-        doctor_col = doctor_col.child(muted(
-            "No diagnostics run yet. Click Run check whenever LAN or Relay behaves unexpectedly.",
-            paint,
-        ));
+        doctor_col = doctor_col.child(
+            text("No diagnostics run yet.")
+                .font(rune::TextStyle::new(11.0, 450.0))
+                .color(paint.faint),
+        );
     } else if !ui.doctor_open {
         let ok_count = ui
             .snap
@@ -3837,10 +4022,11 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
             .filter(|c| c.severity == "ok")
             .count();
         let total = ui.snap.doctor_checks.len();
-        doctor_col = doctor_col.child(muted(
-            format!("{ok_count}/{total} checks passed · Click Show to view details"),
-            paint,
-        ));
+        doctor_col = doctor_col.child(
+            text(format!("{ok_count}/{total} checks passed"))
+                .font(rune::TextStyle::new(11.0, 520.0))
+                .color(paint.faint),
+        );
     } else {
         for check in &ui.snap.doctor_checks {
             let dot = match check.severity.as_str() {
@@ -3855,7 +4041,7 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
                 .py(8.0)
                 .radius(10.0)
                 .continuous_corners()
-                .fill(paint.inset)
+                .fill(paint.block)
                 .child(
                     row()
                         .gap(8.0)
@@ -3880,43 +4066,39 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
 
     let usb = &ui.snap.usb_adb;
     let usb_summary = if usb.summary.is_empty() {
-        "Sync directly over a USB cable when Wi-Fi is unavailable or restricted"
+        "Sync directly over a USB cable when Wi-Fi is unavailable"
     } else {
         usb.summary.as_str()
     };
-    let usb_block = tonal_block(
-        paint,
-        col().w_full().gap(8.0).child(
+    let usb_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(heading("USB cable connection", paint))
+                .child(muted(usb_summary, paint)),
+        )
+        .child(
             row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(heading("USB cable connection", paint))
-                        .child(muted(usb_summary, paint)),
-                )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .child(button("usb-refresh", "Detect", paint, false, |ui| {
-                            ui.refresh_usb_adb()
-                        }))
-                        .child(if usb.reverse_active {
-                            button("usb-clear", "Disconnect USB", paint, false, |ui| {
-                                ui.clear_usb_tunnel()
-                            })
-                        } else {
-                            button("usb-setup", "Set up USB link", paint, true, |ui| {
-                                ui.setup_usb_tunnel()
-                            })
-                        }),
-                ),
-        ),
-    );
+                .gap(6.0)
+                .child(button("usb-refresh", "Detect", paint, false, |ui| {
+                    ui.refresh_usb_adb()
+                }))
+                .child(if usb.reverse_active {
+                    button("usb-clear", "Disconnect USB", paint, false, |ui| {
+                        ui.clear_usb_tunnel()
+                    })
+                } else {
+                    button("usb-setup", "Set up USB link", paint, true, |ui| {
+                        ui.setup_usb_tunnel()
+                    })
+                }),
+        );
 
     let upd = &ui.snap.update_status;
     let upd_headline = if !upd.error.is_empty() {
@@ -3941,11 +4123,12 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
             .w_full()
             .center_y()
             .justify_between()
+            .gap(12.0)
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(2.0)
+                    .gap(3.0)
                     .child(heading("Updates", paint))
                     .child(muted(&upd_headline, paint)),
             )
@@ -3981,102 +4164,104 @@ fn diagnostics_and_updates_card(ui: &Ui, paint: Paint) -> El {
         upd_col = upd_col.child(muted(&upd.notes, paint));
     }
 
-    card(
+    settings_group(
         "diagnostics-updates",
+        Some("Diagnostics & updates"),
+        None,
         paint,
-        col()
-            .w_full()
-            .gap(12.0)
-            .child(heading("Diagnostics & updates", paint))
-            .child(tonal_block(paint, doctor_col))
-            .child(usb_block)
-            .child(tonal_block(paint, upd_col)),
+        vec![doctor_col, usb_row, upd_col],
     )
 }
 
 fn windows_integration(ui: &Ui, paint: Paint) -> El {
-    card(
+    settings_group(
         "windows-integration",
+        Some("Windows integration"),
+        None,
         paint,
-        col()
-            .gap(10.0)
-            .child(heading("Windows integration", paint))
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(4.0)
-                            .child(heading("Start with Windows", paint))
-                            .child(muted(
-                                "Run the Conduit background service on sign-in",
-                                paint,
-                            )),
-                    )
-                    .child(preference_toggle(
-                        "autostart",
-                        "Toggle Windows autostart",
-                        ui.snap.settings.autostart,
-                        paint,
-                        |ui| {
-                            let cmd = if ui.snap.settings.autostart {
-                                "remove"
-                            } else {
-                                "install"
-                            };
-                            ui.operation("Updating startup", move || {
-                                bridge::daemon_command(&["autostart", cmd]).map(|_| ())
-                            });
-                        },
-                    )),
-            ))
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap(4.0)
-                            .child(heading("Explorer Send to phone", paint))
-                            .child(muted("Add Conduit to the Windows context menu", paint)),
-                    )
-                    .child(preference_toggle(
-                        "explorer",
-                        "Toggle Explorer Send to phone",
-                        ui.snap.settings.explorer,
-                        paint,
-                        |ui| {
-                            let cmd = if ui.snap.settings.explorer {
-                                "remove"
-                            } else {
-                                "install"
-                            };
-                            ui.operation("Updating Explorer", move || {
-                                bridge::daemon_command(&["explorer", cmd]).map(|_| ())
-                            });
-                        },
-                    )),
-            ))
-            .child(tonal_block(
-                paint,
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(eyebrow("LOCAL DATA", paint))
-                    .child(button(
-                        "data-folder",
-                        "Open data folder",
-                        paint,
-                        false,
-                        |ui| ui.operation("Opening data folder", || bridge::open_folder("data")),
-                    )),
-            )),
+        vec![
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(heading("Start with Windows", paint))
+                        .child(muted(
+                            "Run the Conduit background service on sign-in",
+                            paint,
+                        )),
+                )
+                .child(preference_toggle(
+                    "autostart",
+                    "Toggle Windows autostart",
+                    ui.snap.settings.autostart,
+                    paint,
+                    |ui| {
+                        let cmd = if ui.snap.settings.autostart {
+                            "remove"
+                        } else {
+                            "install"
+                        };
+                        ui.operation("Updating startup", move || {
+                            bridge::daemon_command(&["autostart", cmd]).map(|_| ())
+                        });
+                    },
+                )),
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(heading("Explorer Send to phone", paint))
+                        .child(muted("Add Conduit to the Windows context menu", paint)),
+                )
+                .child(preference_toggle(
+                    "explorer",
+                    "Toggle Explorer Send to phone",
+                    ui.snap.settings.explorer,
+                    paint,
+                    |ui| {
+                        let cmd = if ui.snap.settings.explorer {
+                            "remove"
+                        } else {
+                            "install"
+                        };
+                        ui.operation("Updating Explorer", move || {
+                            bridge::daemon_command(&["explorer", cmd]).map(|_| ())
+                        });
+                    },
+                )),
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(heading("Local data", paint))
+                        .child(muted("Open Conduit configuration and log files", paint)),
+                )
+                .child(button(
+                    "data-folder",
+                    "Open data folder",
+                    paint,
+                    false,
+                    |ui| ui.operation("Opening data folder", || bridge::open_folder("data")),
+                )),
+        ],
     )
 }
 
@@ -4671,6 +4856,8 @@ fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(16.0)
+                .scroll_margin(12.0)
                 .child(list),
         )
         .child(
@@ -5129,83 +5316,232 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         .child(wireless_panel);
 
     let studio_panel = companion_studio_panel(ui, paint, compact);
-
-    let mut addon_strip = col().key("plugin-list").w_full().gap(8.0);
-    let strip_cols = if compact { 2 } else { 5 };
-    for chunk in ui.snap.plugins.chunks(strip_cols) {
-        let mut line = row().w_full().gap(6.0);
-        for slot in chunk {
-            let id = slot.id.clone();
+    let active_plugin_id = match ui.studio_tab {
+        StudioTab::ScreenApps => "screen-mirror",
+        StudioTab::CameraSnap => "virtual-webcam",
+        StudioTab::InputMedia => "remote-input",
+        StudioTab::MessagesCalls => "telephony-sms",
+        StudioTab::PhoneStorage => "cloud-files",
+    };
+    let active_plugin_bar =
+        if let Some(slot) = ui.snap.plugins.iter().find(|p| p.id == active_plugin_id) {
+            let toggle_id = slot.id.clone();
+            let stop_id = slot.id.clone();
             let enabled = slot.enabled;
             let running = slot.running;
-            let state_good = running || enabled || slot.peer_ready;
-            let target_tab = match slot.id.as_str() {
-                "screen-mirror" => StudioTab::ScreenApps,
-                "virtual-webcam" => StudioTab::CameraSnap,
-                "remote-input" => StudioTab::InputMedia,
-                "telephony-sms" => StudioTab::MessagesCalls,
-                _ => StudioTab::PhoneStorage,
+            let status_copy = if running {
+                "Running now"
+            } else if enabled && slot.peer_ready {
+                "Enabled · Ready on phone"
+            } else if enabled {
+                "Enabled"
+            } else {
+                "Turned off — enable to advertise this feature to your phone"
             };
-            let active_tab = ui.studio_tab == target_tab;
-            let glyph = plugin_glyph(&slot.id);
-            let chip = row()
-                .key(format!("plugin-row-{}", slot.id))
-                .role("button")
-                .label(slot.name.clone())
-                .grow(1.0)
-                .min_w(0.0)
-                .h(34.0)
-                .px(10.0)
-                .gap(7.0)
+            let mut controls = row().gap(8.0).center_y();
+            if running {
+                controls = controls.child(compact_button(
+                    format!("studio-plugin-stop-{}", slot.id),
+                    "Stop",
+                    Some(&icons::SQUARE),
+                    paint,
+                    false,
+                    move |ui| ui.run_plugin_action("stop", stop_id.clone()),
+                ));
+            }
+            controls = controls.child(preference_toggle(
+                format!("studio-plugin-toggle-{}", slot.id),
+                "Toggle active extension",
+                enabled,
+                paint,
+                move |ui| {
+                    let action = if enabled { "disable" } else { "enable" };
+                    ui.run_plugin_action(action, toggle_id.clone());
+                },
+            ));
+            row()
+                .key(format!("studio-plugin-bar-{}", slot.id))
+                .w_full()
+                .px(12.0)
+                .py(9.0)
                 .center_y()
-                .radius(9.0)
+                .justify_between()
+                .gap(12.0)
+                .radius(10.0)
                 .continuous_corners()
-                .fill(if active_tab {
-                    paint.selected
-                } else {
-                    paint.block
-                })
-                .border(1.0, paint.line)
-                .hover(paint.hover_wash)
-                .on_press(move |ui: &mut Ui| {
-                    ui.studio_tab = target_tab;
-                    if !enabled {
-                        ui.run_plugin_action("enable", id.clone());
-                    }
-                })
-                .child(icon(glyph, 14.0).color(if state_good {
-                    paint.accent
-                } else {
-                    paint.faint
-                }))
+                .fill(paint.block)
                 .child(
-                    text(&slot.name)
+                    row()
                         .grow(1.0)
                         .min_w(0.0)
-                        .font(rune::TextStyle::new(11.5, 560.0))
-                        .color(paint.t.text)
-                        .truncate(),
+                        .gap(9.0)
+                        .center_y()
+                        .child(icon(plugin_glyph(&slot.id), 15.0).color(if running {
+                            paint.accent
+                        } else if enabled {
+                            paint.green
+                        } else {
+                            paint.faint
+                        }))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(&slot.name)
+                                        .font(rune::TextStyle::new(12.5, 600.0))
+                                        .color(paint.t.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(status_copy)
+                                        .font(rune::TextStyle::new(11.0, 450.0))
+                                        .color(paint.faint)
+                                        .truncate(),
+                                ),
+                        ),
                 )
-                .child(el().size(6.0, 6.0).radius(3.0).fill(if running {
-                    paint.accent
-                } else if state_good {
-                    paint.green
-                } else {
-                    paint.faint
-                }));
-            line = line.child(chip);
+                .child(controls)
+        } else {
+            el()
+        };
+
+    let mut addon_rows = col().key("plugin-list").w_full();
+    for (idx, slot) in ui.snap.plugins.iter().enumerate() {
+        if idx > 0 {
+            addon_rows = addon_rows.child(divider(paint));
         }
-        addon_strip = addon_strip.child(line);
+        let toggle_id = slot.id.clone();
+        let stop_id = slot.id.clone();
+        let enabled = slot.enabled;
+        let running = slot.running;
+        let target_tab = match slot.id.as_str() {
+            "screen-mirror" => StudioTab::ScreenApps,
+            "virtual-webcam" => StudioTab::CameraSnap,
+            "remote-input" => StudioTab::InputMedia,
+            "telephony-sms" => StudioTab::MessagesCalls,
+            _ => StudioTab::PhoneStorage,
+        };
+        let active_tab = ui.studio_tab == target_tab;
+        let glyph = plugin_glyph(&slot.id);
+        let mut right_controls = row().gap(8.0).center_y();
+        if running {
+            right_controls = right_controls.child(compact_button(
+                format!("plugin-stop-{}", slot.id),
+                "Stop",
+                Some(&icons::SQUARE),
+                paint,
+                false,
+                move |ui| ui.run_plugin_action("stop", stop_id.clone()),
+            ));
+        }
+        right_controls = right_controls.child(preference_toggle(
+            format!("plugin-toggle-{}", slot.id),
+            "Toggle extension",
+            enabled,
+            paint,
+            move |ui| {
+                let action = if enabled { "disable" } else { "enable" };
+                ui.run_plugin_action(action, toggle_id.clone());
+            },
+        ));
+        let item = row()
+            .key(format!("plugin-row-{}", slot.id))
+            .w_full()
+            .py(10.0)
+            .px(4.0)
+            .gap(12.0)
+            .center_y()
+            .justify_between()
+            .child(
+                row()
+                    .role("button")
+                    .label(slot.name.clone())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(9.0)
+                    .continuous_corners()
+                    .fill(if active_tab {
+                        paint.block
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(paint.hover_wash)
+                    .on_press(move |ui: &mut Ui| {
+                        ui.studio_tab = target_tab;
+                    })
+                    .child(
+                        el().size(28.0, 28.0)
+                            .min_w(28.0)
+                            .radius(8.0)
+                            .continuous_corners()
+                            .fill(if running {
+                                paint.accent.alpha(0.16)
+                            } else if enabled {
+                                paint.green.alpha(0.14)
+                            } else {
+                                paint.inset
+                            })
+                            .center()
+                            .child(icon(glyph, 14.0).color(if running {
+                                paint.accent
+                            } else if enabled {
+                                paint.green
+                            } else {
+                                paint.faint
+                            })),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .gap(7.0)
+                                    .center_y()
+                                    .child(
+                                        text(&slot.name)
+                                            .font(rune::TextStyle::new(12.5, 580.0))
+                                            .color(paint.t.text)
+                                            .truncate(),
+                                    )
+                                    .child(if running {
+                                        text("Running")
+                                            .font(rune::TextStyle::new(10.5, 600.0))
+                                            .color(paint.accent)
+                                    } else if enabled && slot.peer_ready {
+                                        text("Ready")
+                                            .font(rune::TextStyle::new(10.5, 560.0))
+                                            .color(paint.green)
+                                    } else {
+                                        el()
+                                    }),
+                            )
+                            .child(
+                                text(&slot.summary)
+                                    .font(rune::TextStyle::new(11.0, 450.0))
+                                    .color(paint.faint)
+                                    .truncate(),
+                            ),
+                    ),
+            )
+            .child(right_controls);
+        addon_rows = addon_rows.child(item);
     }
 
     let studio_tabs = row()
         .key("studio-tabs")
         .gap(3.0)
         .padding(3.0)
-        .radius(11.0)
+        .radius(10.0)
         .continuous_corners()
         .fill(paint.inset)
-        .border(1.0, paint.line)
         .child(studio_tab_button(
             "studio-tab-screen",
             &icons::CAST,
@@ -5263,7 +5599,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         paint,
         col()
             .w_full()
-            .gap(14.0)
+            .gap(12.0)
             .child(
                 row()
                     .w_full()
@@ -5293,10 +5629,22 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     )),
             )
             .child(studio_tabs)
-            .child(divider(paint))
+            .child(active_plugin_bar)
             .child(studio_panel)
             .child(divider(paint))
-            .child(addon_strip),
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .child(heading("Manage extensions", paint))
+                    .child(
+                        text("Turn extensions on or off anytime")
+                            .font(rune::TextStyle::new(11.0, 450.0))
+                            .color(paint.faint),
+                    ),
+            )
+            .child(addon_rows),
     );
 
     let has_cap = |prefix: &str| {
@@ -5355,20 +5703,19 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                     .key(key)
                     .grow(1.0)
                     .min_w(0.0)
-                    .h(38.0)
+                    .h(36.0)
                     .px(11.0)
                     .gap(8.0)
                     .center_y()
-                    .radius(10.0)
+                    .radius(9.0)
                     .continuous_corners()
                     .fill(paint.block)
-                    .border(1.0, paint.line)
-                    .child(icon(glyph, 15.0).color(status_color))
+                    .child(icon(glyph, 14.0).color(status_color))
                     .child(
                         text(title)
                             .grow(1.0)
                             .min_w(0.0)
-                            .font(rune::TextStyle::new(12.0, 560.0))
+                            .font(rune::TextStyle::new(12.0, 540.0))
                             .color(paint.t.text)
                             .truncate(),
                     )
@@ -5408,7 +5755,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
     col()
         .key("extensions")
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .child(elevated_card)
         .child(plugins_card)
         .child(capabilities_card)
@@ -6840,7 +7187,15 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
 }
 
 fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
-    let mut body = col().key("page-content").w_full().min_w(0.0).gap(18.0);
+    let pad = if compact { 20.0 } else { 26.0 };
+    let mut body = col()
+        .key("page-content")
+        .w_full()
+        .min_w(0.0)
+        .px(pad)
+        .pt(8.0)
+        .pb(28.0)
+        .gap(18.0);
     if ui.page == Page::Overview {
         body = body.child(summary_connection(ui, paint, compact));
         if ui.snap.peers.iter().any(|peer| peer.kind == "desktop") {
@@ -6860,9 +7215,6 @@ fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
             Page::About => about(ui, paint),
             Page::Overview => unreachable!(),
         });
-    }
-    if ui.page == Page::Settings {
-        body = body.child(windows_integration(ui, paint));
     }
     body
 }
@@ -7024,29 +7376,37 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             ui.shelf_open,
             |ui| ui.toggle_shelf(),
         ));
+    let pad = if compact { 20.0 } else { 26.0 };
     let mut body = col()
         .key("main")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .padding(if compact { 20.0 } else { 26.0 })
         .fill(Color::TRANSPARENT)
-        .gap(16.0)
         .child(
             row()
                 .key("page-header")
                 .w_full()
-                .h(44.0)
+                .min_h(if compact { 60.0 } else { 64.0 })
+                .px(pad)
+                .pt(if compact { 14.0 } else { 18.0 })
+                .pb(10.0)
                 .justify_between()
                 .center_y()
                 .child(page_title(ui.page.name(), paint))
                 .child(right),
         );
     if searchable && compact {
-        body = body.child(row().child(search_field(ui, paint)));
+        body = body.child(row().px(pad).pb(10.0).child(search_field(ui, paint)));
     }
     if ui.page == Page::Notifications {
-        body = body.child(notification_toolbar(ui, paint));
+        body = body.child(
+            col()
+                .w_full()
+                .px(pad)
+                .pb(10.0)
+                .child(notification_toolbar(ui, paint)),
+        );
     }
     let scroll_key = format!("page-scroll-{}", ui.page.name());
     body = body.child(
@@ -7059,6 +7419,8 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_edge_fade(22.0)
+                .scroll_margin(16.0)
                 .child(content(ui, paint, compact)),
             scroll_key,
             ui.motion_allowed,
@@ -7484,6 +7846,7 @@ fn qa_settings(ui: &mut Ui) {
     ui.relay_mode = "custom".into();
     ui.snap.settings.relay_mode = "custom".into();
     ui.snap.settings.relays = vec!["relay.example.org:41113".into()];
+    ui.relays.replace_text("relay.example.org:41113");
     ui.snap.settings.effective_relays = ui.snap.settings.relays.clone();
     ui.snap.settings.relays_source = "config".into();
 }
@@ -8659,5 +9022,64 @@ mod tests {
                 .iter()
                 .any(|el| el.key.as_deref() == Some("overview-phone-hub"))
         );
+    }
+
+    #[test]
+    fn settings_focusing_inputs_never_triggers_false_unsaved_changes() {
+        let mut ui = Ui::init();
+        qa_settings(&mut ui);
+        ui.relays.replace_text(ui.snap.settings.relays.join("\n"));
+        let mut rt = Runtime::new(ui, view, (1020.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.state.has_unsaved_settings());
+        assert!(!texts(&rt).iter().any(|t| t == "You have unsaved changes"));
+
+        // Focusing the retention textbox without editing must not mark settings dirty.
+        let (rx, ry) = rt
+            .find("notification-retention-days")
+            .expect("retention input");
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.has_unsaved_settings());
+        assert!(!texts(&rt).iter().any(|t| t == "You have unsaved changes"));
+
+        // Actually modifying a value shows unsaved state, and discarding clears it.
+        rt.state
+            .receive_dir
+            .replace_text(r"D:\ConduitTestReceiveDir");
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.has_unsaved_settings());
+        assert!(texts(&rt).iter().any(|t| t == "You have unsaved changes"));
+
+        rt.state.discard_settings_changes();
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.has_unsaved_settings());
+        assert!(!texts(&rt).iter().any(|t| t == "You have unsaved changes"));
+    }
+
+    #[test]
+    fn extensions_expose_explicit_toggle_switches_per_addon() {
+        let mut ui = Ui::init();
+        qa_extensions(&mut ui);
+        let mut rt = Runtime::new(ui, view, (1060.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for key in [
+            "studio-plugin-toggle-screen-mirror",
+            "plugin-toggle-screen-mirror",
+            "plugin-toggle-virtual-webcam",
+            "plugin-toggle-telephony-sms",
+            "plugin-toggle-remote-input",
+            "plugin-toggle-cloud-files",
+        ] {
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|el| el.key.as_deref() == Some(key)),
+                "missing extension toggle {key}"
+            );
+        }
     }
 }
