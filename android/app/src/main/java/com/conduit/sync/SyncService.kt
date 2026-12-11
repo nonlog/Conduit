@@ -101,6 +101,7 @@ private const val UNSTABLE_RELAY_SESSION_MS = 60_000L
 
 /** Bound, event-driven window for upgrading an already-linked Relay session to direct LAN. */
 private const val RELAY_LAN_HANDOFF_DISCOVERY_MS = 30_000L
+private const val ACTION_TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
 
 internal fun retryCeilingMs(
     nowUptimeMs: Long,
@@ -637,6 +638,7 @@ class SyncService : Service() {
                     val lan = link.physicallyBoundNetwork
                     val caps = connectivity.getNetworkCapabilities(net)
                     if (Settings.linkWanted &&
+                        !isLocalUnboundDirectSession() &&
                         shouldReconnectForDefaultNetworkChange(
                             networkChanged = previousDefault != null && previousDefault != net,
                             hasOpenSocket = link.hasOpenSocket,
@@ -676,7 +678,7 @@ class SyncService : Service() {
                     // A Relay socket is bound to the vanished system route even if some
                     // alternate network is already up; otherwise it may look connected for
                     // ten minutes. Keep an independently bound physical LAN stream intact.
-                    if (link.boundNetwork == null || link.isBoundTo(net) || !networkUp) {
+                    if (!isLocalUnboundDirectSession() && (link.boundNetwork == null || link.isBoundTo(net) || !networkUp)) {
                         Log.i(TAG, "default network lost: $net; closing obsolete session")
                         relayLanRecheckDone = false
                         main.removeCallbacks(retry)
@@ -1264,11 +1266,17 @@ class SyncService : Service() {
                     override fun onPeerLanHint(hint: String) {
                         // Authenticated by the Noise handshake, so an unusable hint is only a
                         // failed dial; every callback replaces the previous address.
-                        relayLanHint = hint.takeIf { it.isNotBlank() }
-                        if (relayLanHint != null) {
+                        val normalized = hint.trim().takeIf { it.isNotEmpty() }
+                        if (normalized != null) {
+                            knownPeer?.let { PairedDesktops.rememberLanHint(filesDir, it, normalized) }
+                        }
+                        val changed = normalized != null && normalized != relayLanHint
+                        relayLanHint = normalized
+                        if (normalized != null) {
                             main.post {
-                                if (!destroyed && relayAttemptConnected && !relayLanRecheckDone) {
-                                    maybeRecheckLanAfterRelay()
+                                if (!destroyed && relayAttemptConnected) {
+                                    if (changed) relayLanRecheckDone = false
+                                    if (!relayLanRecheckDone) maybeRecheckLanAfterRelay()
                                 }
                             }
                         }
@@ -1403,6 +1411,7 @@ class SyncService : Service() {
                         }
                     }
                 },
+                resolveHintTarget = { hint, net -> resolveDirectHintTarget(hint, net) },
             )
         companions.reconcile(knownPeer)
 
@@ -1421,11 +1430,14 @@ class SyncService : Service() {
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(usbPowerReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED), RECEIVER_NOT_EXPORTED)
             registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), RECEIVER_NOT_EXPORTED)
+            registerReceiver(tetherReceiver, IntentFilter(ACTION_TETHER_STATE_CHANGED), RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(usbPowerReceiver, IntentFilter(Intent.ACTION_POWER_CONNECTED))
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(tetherReceiver, IntentFilter(ACTION_TETHER_STATE_CHANGED))
         }
         if (Settings.linkWanted) companions.reconnectAll()
     }
@@ -1473,6 +1485,30 @@ class SyncService : Service() {
                             }
                         }
                     }
+                }
+            }
+        }
+
+    private val tetherReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != ACTION_TETHER_STATE_CHANGED) return
+                main.post {
+                    if (destroyed || !Settings.linkWanted) return@post
+                    if (LinkStatus.state == LinkState.Connected && relayAttemptConnected) {
+                        relayLanRecheckDone = false
+                        maybeRecheckLanAfterRelay()
+                    } else if (isLocalUnboundDirectSession() && LinkStatus.path == "LAN") {
+                        val hint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
+                        if (hint != null && resolveLocalTetherTarget(hint) == null) {
+                            Log.i(TAG, "local tether/hotspot route ended; reconnecting")
+                            link.disconnect()
+                        }
+                    } else if (LinkStatus.state != LinkState.Connected && !link.hasOpenSocket) {
+                        cancelRetry()
+                        redial()
+                    }
+                    if (::companions.isInitialized) companions.onTetherChanged()
                 }
             }
         }
@@ -1737,6 +1773,7 @@ class SyncService : Service() {
                     PairedDesktops.enableAll(filesDir)
                     companions.reconcile(knownPeer)
                 }
+                relayLanRecheckDone = false
                 cancelRetry()
                 redial()
             }
@@ -1792,6 +1829,7 @@ class SyncService : Service() {
         runCatching { connectivity.unregisterNetworkCallback(physicalLanNetworks) }
         runCatching { unregisterReceiver(usbPowerReceiver) }
         runCatching { unregisterReceiver(batteryReceiver) }
+        runCatching { unregisterReceiver(tetherReceiver) }
         DeviceRinger.stop(this)
         PluginBoundary.unbindAll(this)
         PeerCapabilities.reset()
@@ -2025,6 +2063,46 @@ class SyncService : Service() {
             .orEmpty()
             .map { LanDiscoveryPolicy.Subnet(it.address, it.prefixLength) }
 
+    private fun isLocalUnboundDirectSession(): Boolean =
+        LinkStatus.state == LinkState.Connected &&
+            !relayAttemptConnected &&
+            relayAttempt == null &&
+            !irohAttempted &&
+            link.boundNetwork == null &&
+            (LinkStatus.path == "LAN" || LinkStatus.path == "USB")
+
+    private fun nonLanAddresses(): Set<java.net.InetAddress> {
+        val out = HashSet<java.net.InetAddress>()
+        for (net in connectivity.allNetworks) {
+            if (isPhysicalLanNetwork(net)) continue
+            connectivity
+                .getLinkProperties(net)
+                ?.linkAddresses
+                .orEmpty()
+                .mapNotNull { it.address as? java.net.Inet4Address }
+                .forEach(out::add)
+        }
+        return out
+    }
+
+    private fun resolveLocalTetherTarget(hint: String?): InetSocketAddress? {
+        if (hint.isNullOrBlank()) return null
+        val softAp = LanDiscoveryPolicy.localSoftApSubnets()
+        if (softAp.isNotEmpty()) {
+            LanDiscoveryPolicy.hintTarget(hint, softAp)?.let { return it }
+        }
+        return LanDiscoveryPolicy.routedTetherTarget(hint, nonLanAddresses())
+    }
+
+    private fun resolveDirectHintTarget(hint: String?, preferredLan: Network?): Pair<InetSocketAddress, Network?>? {
+        if (hint.isNullOrBlank()) return null
+        val lan = physicalLanNetwork(preferredLan)
+        if (lan != null) {
+            LanDiscoveryPolicy.hintTarget(hint, lanSubnets(lan))?.let { return it to lan }
+        }
+        return resolveLocalTetherTarget(hint)?.let { it to null }
+    }
+
     /**
      * A Relay connection proves the desktop is online. If a physical LAN is present, open one
      * bounded NSD window on that exact Network. Thirty seconds is long enough to survive a missed
@@ -2032,35 +2110,40 @@ class SyncService : Service() {
      */
     private fun maybeRecheckLanAfterRelay(preferredLan: Network? = null) {
         val viaRelay = relayAttemptConnected && (relayAttempt != null || irohAttempted)
+        if (!shouldRecheckLanAfterRelay(viaRelay, true, relayLanRecheckDone)) return
+        val hint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
         val lan = physicalLanNetwork(preferredLan)
         if (lan != null) {
-            if (!shouldRecheckLanAfterRelay(viaRelay, true, relayLanRecheckDone)) return
             relayLanRecheckDone = true
             Log.i(TAG, "relay linked with physical LAN available; opening bounded direct-handoff discovery on $lan")
             discovery.burst(lan, RELAY_LAN_HANDOFF_DISCOVERY_MS)
             // The desktop's own address beats waiting for multicast. The burst above stays armed as the
             // one-shot fallback: a stale hint fails one dial and the same window can still answer.
-            val hinted = LanDiscoveryPolicy.hintTarget(relayLanHint, lanSubnets(lan))
+            val hinted = LanDiscoveryPolicy.hintTarget(hint, lanSubnets(lan))
             if (hinted != null) {
                 Log.i(TAG, "dialling the desktop's LAN hint at $hinted")
                 beginLanHandoff(LanTarget(hinted, lan))
+                return
+            }
+            // A phone on foreign/campus Wi-Fi may also be tethered over USB to its laptop.
+            val tethered = resolveLocalTetherTarget(hint)
+            if (tethered != null) {
+                Log.i(TAG, "relay linked with USB/hotspot tether route alongside Wi-Fi; dialling $tethered")
+                beginLanHandoff(LanTarget(tethered, null))
             }
             return
         }
         // Mobile Hotspot (SoftAP) and USB tethering interfaces do not appear as TRANSPORT_WIFI in
-        // ConnectivityManager. If the desktop's authenticated LAN hint is on our local hotspot
-        // subnet, hand off directly to it so traffic stays 100% local (zero cellular data).
-        if (!shouldRecheckLanAfterRelay(viaRelay, true, relayLanRecheckDone)) return
-        val softApSubnets = LanDiscoveryPolicy.localSoftApSubnets()
-        if (softApSubnets.isEmpty()) return
-        val hinted = LanDiscoveryPolicy.hintTarget(relayLanHint, softApSubnets) ?: return
+        // ConnectivityManager. If the desktop's authenticated LAN hint routes over a local
+        // hotspot/tether interface, hand off directly so traffic stays 100% local.
+        val hinted = resolveLocalTetherTarget(hint) ?: return
         relayLanRecheckDone = true
-        Log.i(TAG, "relay linked with local hotspot/tether subnet; dialling desktop directly at $hinted")
+        Log.i(TAG, "relay linked with local hotspot/tether route; dialling desktop directly at $hinted")
         beginLanHandoff(LanTarget(hinted, null))
     }
 
     private fun beginLanHandoff(target: LanTarget) {
-        if (!Settings.linkWanted || !networkUp ||
+        if (!Settings.linkWanted || (!networkUp && target.network != null) ||
             LinkStatus.state != LinkState.Connected || !relayAttemptConnected
         ) {
             return
@@ -2080,7 +2163,6 @@ class SyncService : Service() {
         discovery.stop()
         LinkStatus.path = "LAN"
         clearRelayPlan()
-        irohAttempted = false
         irohAttempted = false
         // The new dial owns a distinct generation; any delayed old Idle callback
         // cannot schedule a second retry or suppress fallback if this LAN dial fails.
@@ -2129,8 +2211,18 @@ class SyncService : Service() {
             LinkStatus.path = "LAN"
             discovery.burst(lan)
         } else {
-            Log.i(TAG, "network up off-LAN, going straight to the relay")
-            dialRelay()
+            val rememberedHint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
+            val tetherTarget = resolveLocalTetherTarget(rememberedHint)
+            if (tetherTarget != null) {
+                Log.i(TAG, "local hotspot/tether route available, dialling desktop directly at $tetherTarget")
+                clearRelayPlan()
+                irohAttempted = false
+                LinkStatus.path = "LAN"
+                link.connect(tetherTarget, null)
+            } else {
+                Log.i(TAG, "network up off-LAN, going straight to the relay")
+                dialRelay()
+            }
         }
     }
 

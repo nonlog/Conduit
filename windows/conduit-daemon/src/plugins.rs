@@ -171,6 +171,7 @@ struct Inner {
 
 pub struct PluginManager {
     inner: Mutex<Inner>,
+    config_lock: Mutex<()>,
 }
 
 fn now_ms() -> u64 {
@@ -370,6 +371,7 @@ impl PluginManager {
                     ..Default::default()
                 },
             }),
+            config_lock: Mutex::new(()),
         };
         let _ = std::fs::create_dir_all(plugins_root(dir));
         let _ = mgr.publish_files(dir);
@@ -418,6 +420,10 @@ impl PluginManager {
 
     pub fn set_plugin_enabled(&self, dir: &Path, id: &str, enable: bool) -> Result<()> {
         let slot = validate_plugin_id(id)?;
+        let _guard = self
+            .config_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cfg = crate::config::Config::load(dir)?;
         let mut list = cfg.resolved_enabled_plugins();
         list.retain(|item| item != slot.id);
@@ -843,9 +849,14 @@ impl PluginManager {
                 one_line(&r.summary),
             ));
         }
-        let p_tmp = dir.join("plugins.tsv.tmp");
+        static PUB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = PUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p_tmp = dir.join(format!("plugins.{}.{}.tmp", std::process::id(), seq));
         std::fs::write(&p_tmp, plugins_body)?;
-        std::fs::rename(&p_tmp, dir.join(PLUGINS_FILE))?;
+        if let Err(err) = std::fs::rename(&p_tmp, dir.join(PLUGINS_FILE)) {
+            let _ = std::fs::remove_file(&p_tmp);
+            return Err(err.into());
+        }
 
         let mut caps_body = String::new();
         for cap in &CORE_CAPABILITIES {
@@ -890,9 +901,12 @@ impl PluginManager {
                 ));
             }
         }
-        let c_tmp = dir.join("capabilities.tsv.tmp");
+        let c_tmp = dir.join(format!("capabilities.{}.{}.tmp", std::process::id(), seq));
         std::fs::write(&c_tmp, caps_body)?;
-        std::fs::rename(&c_tmp, dir.join(CAPABILITIES_FILE))?;
+        if let Err(err) = std::fs::rename(&c_tmp, dir.join(CAPABILITIES_FILE)) {
+            let _ = std::fs::remove_file(&c_tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 }

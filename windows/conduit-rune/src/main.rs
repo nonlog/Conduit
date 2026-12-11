@@ -1917,21 +1917,23 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
     };
     let phone = if let Some(image) = &ui.wallpaper {
         el().key("phone-wallpaper")
-            .size(52.0, 72.0)
-            .radius(11.0)
+            .size(44.0, 96.0)
+            .radius(9.0)
             .continuous_corners()
+            .outline(1.0, 0.0, paint.line)
             .pixels_fit(image.pixels(), SurfaceFit::Fill)
     } else {
         el().key("phone-placeholder")
-            .size(52.0, 72.0)
-            .radius(11.0)
+            .size(44.0, 96.0)
+            .radius(9.0)
             .continuous_corners()
             .fill(paint.inset)
+            .border(1.0, paint.line)
             .center()
             .role("button")
             .label("Wallpaper unavailable: enable Device wallpaper preview in the phone's Settings")
             .focusable(true)
-            .child(icon(&icons::SMARTPHONE, 25.0).color(paint.faint))
+            .child(icon(&icons::SMARTPHONE, 22.0).color(paint.faint))
             .on_press(|ui: &mut Ui| { ui.show_notice(
                 "To show the real wallpaper, open Conduit Settings on your phone and enable Device wallpaper preview. Android requires explicit permission.",
                 NoticeKind::Error,
@@ -4726,7 +4728,28 @@ fn command_palette_panel(ui: &Ui, paint: Paint) -> El {
     )
 }
 
-fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
+fn scrollbar_style(paint: Paint) -> smooth_scroll::ScrollbarStyle {
+    smooth_scroll::ScrollbarStyle {
+        thumb: if paint.dark {
+            Color::WHITE.alpha(0.34)
+        } else {
+            Color::BLACK.alpha(0.28)
+        },
+        thumb_hover: if paint.dark {
+            Color::WHITE.alpha(0.24)
+        } else {
+            Color::BLACK.alpha(0.20)
+        },
+        thumb_press: paint.accent.alpha(0.65),
+        track_hover: if paint.dark {
+            Color::WHITE.alpha(0.05)
+        } else {
+            Color::BLACK.alpha(0.04)
+        },
+    }
+}
+
+fn shelf_drawer(ui: &Ui, cx: &mut Cx<Ui>, paint: Paint) -> El {
     let mut list = col().w_full().gap(6.0);
     if ui.shelf_items.is_empty() {
         list = list.child(tonal_block(paint, col().w_full().gap(6.0).child(heading("Stage items here", paint)).child(muted("Drop files anywhere while the Shelf is open, or add files, folders, and links below.", paint).max_lines(3))));
@@ -4850,15 +4873,23 @@ fn shelf_drawer(ui: &Ui, paint: Paint) -> El {
                 )),
         )
         .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(16.0)
-                .scroll_margin(12.0)
-                .child(list),
+            ui.wheel_scroll.viewport_with_scrollbar::<Ui>(
+                col()
+                    .key("shelf-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(16.0)
+                    .scroll_margin(12.0)
+                    .child(list),
+                "shelf-scroll".into(),
+                ui.motion_allowed,
+                cx,
+                scrollbar_style(paint),
+            ),
         )
         .child(
             row()
@@ -7410,7 +7441,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     let scroll_key = format!("page-scroll-{}", ui.page.name());
     body = body.child(
-        ui.wheel_scroll.viewport::<Ui>(
+        ui.wheel_scroll.viewport_with_scrollbar::<Ui>(
             col()
                 .key(scroll_key.clone())
                 .w_full()
@@ -7424,6 +7455,8 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 .child(content(ui, paint, compact)),
             scroll_key,
             ui.motion_allowed,
+            cx,
+            scrollbar_style(paint),
         ),
     );
     let mut shell_body = row()
@@ -7433,7 +7466,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(sidebar(ui, paint, compact))
         .child(body);
     if ui.shelf_open {
-        shell_body = shell_body.child(shelf_drawer(ui, paint));
+        shell_body = shell_body.child(shelf_drawer(ui, cx, paint));
     }
     let mut root = col()
         .key("window")
@@ -9086,6 +9119,76 @@ mod tests {
                     .any(|el| el.key.as_deref() == Some(key)),
                 "missing extension toggle {key}"
             );
+        }
+    }
+
+    #[test]
+    fn overview_wallpaper_preview_uses_smartphone_portrait_ratio_and_pages_expose_scrollbars() {
+        let mut ui = Ui::init();
+        qa_overview(&mut ui);
+        let mut rt = Runtime::new(ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let phone = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("phone-placeholder"))
+            .expect("phone placeholder");
+        assert_eq!((phone.rect[2], phone.rect[3]), (44.0, 96.0));
+        assert!(phone.rect[3] / phone.rect[2] > 2.0);
+
+        for page in [Page::Notifications, Page::Transfers, Page::Timeline] {
+            let mut p_ui = Ui::init();
+            qa_notifications(&mut p_ui);
+            for idx in 0..16 {
+                p_ui.snap.notifications.push(bridge::Notification {
+                    id: format!("n-{idx}"),
+                    key: format!("n-{idx}"),
+                    timestamp_ms: 1_793_888_400_000 + idx as u64,
+                    package: "example.messages".into(),
+                    app: "Messages".into(),
+                    title: format!("Message {idx}"),
+                    body: "Overflowing item for fast scrollbar drag testing.".into(),
+                });
+                p_ui.snap.transfers.push(bridge::Transfer {
+                    id: format!("{idx:08x}"),
+                    name: format!("Archive-{idx}.zip"),
+                    direction: "inbound".into(),
+                    bytes: 1024,
+                    total: 1024,
+                    state: "completed".into(),
+                    terminal: true,
+                    ..Default::default()
+                });
+            }
+            p_ui.page = page;
+            let mut p_rt = Runtime::new(p_ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+            p_rt.frame(0.0);
+            p_rt.frame(1.0 / 60.0);
+            let thumb_key = format!("page-scroll-{}-scrollbar-thumb", page.name());
+            let track_key = format!("page-scroll-{}-scrollbar", page.name());
+            let track = p_rt
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some(track_key.as_str()))
+                .expect(&track_key);
+            let thumb = p_rt
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some(thumb_key.as_str()))
+                .expect(&thumb_key);
+            assert!(thumb.rect[3] >= 30.0 && thumb.rect[3] < track.rect[3]);
+            let x = track.rect[0] + track.rect[2] * 0.5;
+            let y_bottom = track.rect[1] + track.rect[3] - 4.0;
+            p_rt.pointer_down(x, y_bottom);
+            p_rt.pointer_up(x, y_bottom);
+            p_rt.frame(1.0 / 60.0);
+            let moved_thumb = p_rt
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some(thumb_key.as_str()))
+                .expect(&thumb_key);
+            assert!(moved_thumb.rect[1] > thumb.rect[1] + 50.0);
         }
     }
 }

@@ -246,10 +246,15 @@ fn persist_locked(dir: &Path, items: &VecDeque<QueuedItem>) -> Result<()> {
             item.id, kind, item.peer_id, item.created_ms, label, a, b, c
         ));
     }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let dest = dir.join(FILE_NAME);
-    let tmp = dir.join(format!("{FILE_NAME}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{FILE_NAME}.{}.{}.tmp", std::process::id(), seq));
     std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest).with_context(|| format!("publishing {}", dest.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("publishing {}", dest.display()));
+    }
     Ok(())
 }
 

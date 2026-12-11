@@ -45,6 +45,7 @@ internal class CompanionLinks(
     private val onPeerConnected: (String, Link) -> Unit = { _, _ -> },
     private val onCapabilityManifest: (String, CapabilityManifest) -> Unit = { _, _ -> },
     private val onPluginControl: (String, Link, PluginControl) -> Unit = { _, _, _ -> },
+    private val resolveHintTarget: (String?, Network?) -> Pair<InetSocketAddress, Network?>? = { _, _ -> null },
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val peers = LinkedHashMap<String, Peer>()
@@ -124,7 +125,7 @@ internal class CompanionLinks(
             if (addressChanged && peer.link.isBoundTo(network)) {
                 peer.link.disconnect()
             } else if (peer.state == LinkState.Connected && peer.path == "Relay") {
-                peer.discover(network)
+                if (!peer.tryHintHandoff(network)) peer.discover(network)
             } else if (peer.state != LinkState.Connected && !peer.link.hasOpenSocket) {
                 peer.redial(network)
             }
@@ -138,6 +139,20 @@ internal class CompanionLinks(
                 peer.link.hasOpenSocket && peer.networkClass in
                     setOf("wifi", "ethernet", "vpn-wifi", "vpn-ethernet")
             ) peer.link.disconnect()
+        }
+    }
+
+    fun onTetherChanged() {
+        if (closed || !Settings.linkWanted) return
+        for (peer in peers.values) {
+            if (peer.state == LinkState.Connected && peer.path == "Relay") {
+                peer.tryHintHandoff()
+            } else if (peer.state == LinkState.Connected && peer.path == "LAN" && peer.link.boundNetwork == null) {
+                val hint = peer.relayLanHint ?: PairedDesktops.lanHint(context.filesDir, peer.id)
+                if (hint != null && resolveHintTarget(hint, null) == null) peer.link.disconnect()
+            } else if (peer.state != LinkState.Connected && !peer.link.hasOpenSocket) {
+                peer.redial()
+            }
         }
     }
 
@@ -172,6 +187,7 @@ internal class CompanionLinks(
         var networkClass = "other"
         var retryMs = 5_000L
         var pendingHandoff: Pair<InetSocketAddress, Network?>? = null
+        @Volatile var relayLanHint: String? = null
         private val candidates = ArrayDeque<RelayEndpoint>()
         private val retry = Runnable { redial() }
 
@@ -210,7 +226,7 @@ internal class CompanionLinks(
                         if (next == LinkState.Connected) {
                             retryMs = 5_000L
                             main.removeCallbacks(retry)
-                            if (path == "Relay") lanNetwork()?.let(::discover)
+                            if (path == "Relay" && !tryHintHandoff()) lanNetwork()?.let(::discover)
                             onPeerConnected(id, link)
                         } else if (next == LinkState.Idle && Settings.linkWanted && enabled &&
                             networkAvailable()
@@ -245,6 +261,19 @@ internal class CompanionLinks(
                 override fun onWallpaperHash(hash: ByteArray) = onWallpaper(link, hash)
                 override fun onCapabilityManifest(manifest: CapabilityManifest) = onCapabilityManifest(id, manifest)
                 override fun onPluginControl(control: PluginControl) = onPluginControl(id, link, control)
+                override fun onPeerLanHint(hint: String) {
+                    val normalized = hint.trim().takeIf { it.isNotEmpty() }
+                    if (normalized != null) PairedDesktops.rememberLanHint(context.filesDir, id, normalized)
+                    relayLanHint = normalized
+                    if (normalized != null) {
+                        main.post {
+                            if (!closed && peers[id] === this@Peer && state == LinkState.Connected && path == "Relay") {
+                                tryHintHandoff()
+                            }
+                        }
+                    }
+                }
+                override fun onPeerIrohId(irohId: String) = PairedDesktops.rememberIrohId(context.filesDir, id, irohId)
                 override fun onSessionLost() = Unit
             },
             openIncomingFile = { offer -> Files.Incoming.begin(context.contentResolver, offer, java.io.File(context.cacheDir, "partials")) },
@@ -280,14 +309,30 @@ internal class CompanionLinks(
             if (!closed && Settings.linkWanted && enabled) discovery.burst(network)
         }
 
+        fun tryHintHandoff(preferredLan: Network? = null): Boolean {
+            val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id) ?: return false
+            val target = resolveHintTarget(hint, preferredLan ?: lanNetwork()) ?: return false
+            handoff(target.first, target.second)
+            return true
+        }
+
         fun redial(preferredLan: Network? = null) {
-            if (closed || peers[id] !== this || !Settings.linkWanted || !enabled ||
-                !networkAvailable()
-            ) return
+            if (closed || peers[id] !== this || !Settings.linkWanted || !enabled) return
             if (link.hasOpenSocket) return
             main.removeCallbacks(retry)
             val lan = preferredLan ?: lanNetwork()
-            if (lan == null) tryRelay() else discover(lan)
+            if (lan != null) {
+                discover(lan)
+                return
+            }
+            val tether = resolveHintTarget(relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id), null)
+            if (tether != null) {
+                path = "LAN"
+                candidates.clear()
+                link.connect(tether.first, tether.second)
+                return
+            }
+            if (networkAvailable()) tryRelay()
         }
 
         private fun tryRelay() {

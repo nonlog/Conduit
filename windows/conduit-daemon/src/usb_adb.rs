@@ -8,7 +8,10 @@ use anyhow::{bail, Context, Result};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STATUS_FILE: &str = "usb-adb.txt";
@@ -72,7 +75,7 @@ pub fn find_adb() -> Option<PathBuf> {
         );
     }
     fallbacks.push(PathBuf::from(
-        r"C:Program FilesAndroidplatform-toolsadb.exe",
+        r"C:\Program Files\Android\platform-tools\adb.exe",
     ));
     fallbacks.into_iter().find(|path| path.is_file())
 }
@@ -167,10 +170,15 @@ pub fn write_snapshot(dir: &Path, snap: &UsbAdbSnapshot) -> Result<()> {
         snap.updated_ms,
     );
     let path = dir.join(STATUS_FILE);
-    let temp = dir.join("usb-adb.txt.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!("usb-adb.{}.{}.tmp", std::process::id(), seq));
     std::fs::write(&temp, body).with_context(|| format!("writing {}", temp.display()))?;
-    std::fs::rename(&temp, &path)
-        .with_context(|| format!("moving {} to {}", temp.display(), path.display()))
+    if let Err(err) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err)
+            .with_context(|| format!("moving {} to {}", temp.display(), path.display()));
+    }
+    Ok(())
 }
 
 fn select_target<'a>(devices: &'a [AdbDevice], explicit: Option<&str>) -> Result<&'a AdbDevice> {
@@ -200,6 +208,27 @@ fn select_target<'a>(devices: &'a [AdbDevice], explicit: Option<&str>) -> Result
         );
     }
     bail!("No USB Android device detected — connect via USB and enable USB debugging")
+}
+
+fn pick_inspected_device<'a>(
+    devices: &'a [AdbDevice],
+    mut has_tunnel: impl FnMut(&str) -> bool,
+) -> Option<(&'a AdbDevice, bool)> {
+    let mut first_ready_usb = None;
+    for dev in devices.iter().filter(|d| d.is_usb && d.state == "device") {
+        if first_ready_usb.is_none() {
+            first_ready_usb = Some(dev);
+        }
+        if has_tunnel(&dev.serial) {
+            return Some((dev, true));
+        }
+    }
+    for dev in devices.iter().filter(|d| !d.is_usb && d.state == "device") {
+        if has_tunnel(&dev.serial) {
+            return Some((dev, true));
+        }
+    }
+    first_ready_usb.map(|dev| (dev, false))
 }
 
 pub fn inspect(dir: &Path, port: u16) -> UsbAdbSnapshot {
@@ -232,18 +261,22 @@ pub fn inspect(dir: &Path, port: u16) -> UsbAdbSnapshot {
             return snap;
         }
     };
-    let ready = devices.iter().find(|d| d.is_usb && d.state == "device");
-    let (active_serial, active_model, reverse_active, summary) = if let Some(dev) = ready {
-        let active = run_adb(&adb, &["-s", &dev.serial, "reverse", "--list"])
+    let chosen = pick_inspected_device(&devices, |serial| {
+        run_adb(&adb, &["-s", serial, "reverse", "--list"])
             .map(|out| parse_reverse_list(&out, port))
-            .unwrap_or(false);
+            .unwrap_or(false)
+    });
+    let (active_serial, active_model, reverse_active, summary) = if let Some((dev, active)) = chosen
+    {
         let label = if dev.model.is_empty() {
             dev.serial.clone()
         } else {
             format!("{} ({})", dev.model, dev.serial)
         };
-        let summary = if active {
+        let summary = if active && dev.is_usb {
             format!("Connected to {label} over USB cable")
+        } else if active {
+            format!("Connected to {label} over ADB tunnel")
         } else {
             format!("{label} detected over USB · Ready to link")
         };
@@ -299,7 +332,7 @@ pub fn clear(dir: &Path, serial: Option<&str>, port: u16) -> Result<UsbAdbSnapsh
     if let Some(serial) = serial {
         let _ = run_adb(&adb, &["-s", serial.trim(), "reverse", "--remove", &spec]);
     } else {
-        for dev in devices.iter().filter(|d| d.is_usb && d.state == "device") {
+        for dev in devices.iter().filter(|d| d.state == "device") {
             let _ = run_adb(&adb, &["-s", &dev.serial, "reverse", "--remove", &spec]);
         }
     }
@@ -361,5 +394,42 @@ mod tests {
         assert!(text.contains("reverse_active=true\n"));
         assert!(text.contains("active_serial=ABC123\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picks_second_usb_or_explicit_wireless_device_with_active_tunnel() {
+        let devices = vec![
+            AdbDevice {
+                serial: "USB-A".into(),
+                state: "device".into(),
+                model: "Pixel 7".into(),
+                is_usb: true,
+            },
+            AdbDevice {
+                serial: "USB-B".into(),
+                state: "device".into(),
+                model: "OnePlus 13".into(),
+                is_usb: true,
+            },
+            AdbDevice {
+                serial: "192.168.1.50:5555".into(),
+                state: "device".into(),
+                model: "Pixel Wireless".into(),
+                is_usb: false,
+            },
+        ];
+        let (dev, active) = pick_inspected_device(&devices, |s| s == "USB-B").unwrap();
+        assert_eq!(dev.serial, "USB-B");
+        assert!(active);
+
+        let (wdev, wactive) =
+            pick_inspected_device(&devices, |s| s == "192.168.1.50:5555").unwrap();
+        assert_eq!(wdev.serial, "192.168.1.50:5555");
+        assert!(wactive);
+
+        let (idle, iactive) = pick_inspected_device(&devices, |serial| serial.is_empty()).unwrap();
+        assert_eq!(idle.serial, "USB-A");
+        assert!(!iactive);
+        assert!(pick_inspected_device(&devices[2..], |serial| serial.is_empty()).is_none());
     }
 }

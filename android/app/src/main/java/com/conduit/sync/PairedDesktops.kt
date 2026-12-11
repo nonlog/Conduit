@@ -29,6 +29,7 @@ object PairedDesktops {
     const val MAX_PEERS = 8
     private const val REGISTRY = "paired-desktops.tsv"
     private const val IROH_REGISTRY = "iroh-peers.tsv"
+    private const val LAN_HINT_REGISTRY = "lan-hints.tsv"
     private const val LEGACY_ID = "peer.txt"
     private const val LEGACY_NAME = "peer-name.txt"
     private const val SELECTED = "selected-peer.txt"
@@ -201,6 +202,7 @@ object PairedDesktops {
             else choose(dir, next.id)
         }
         forgetIrohId(dir, id)
+        forgetLanHint(dir, id)
     }
 
     private fun validIrohId(value: String): Boolean =
@@ -243,6 +245,56 @@ object PairedDesktops {
             val parts = line.split('\t')
             if (parts.size == 2 && parts[0] != id && validId(parts[0]) && validIrohId(parts[1])) {
                 remaining[parts[0]] = parts[1].lowercase()
+            }
+        }
+        if (remaining.isEmpty()) {
+            file.delete()
+        } else {
+            val text = remaining.entries.joinToString("\n", postfix = "\n") { "${it.key}\t${it.value}" }
+            writeAtomic(file, text)
+        }
+    }
+
+    private fun cleanLanHint(rawHint: String): String =
+        rawHint.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim().take(256)
+
+    @Synchronized
+    fun lanHint(dir: File, id: String): String? {
+        val file = File(dir, LAN_HINT_REGISTRY)
+        return runCatching { file.readLines() }.getOrDefault(emptyList())
+            .firstNotNullOfOrNull { line ->
+                val parts = line.split('\t')
+                if (parts.size == 2 && parts[0] == id) cleanLanHint(parts[1]).takeIf { it.isNotEmpty() } else null
+            }
+    }
+
+    @Synchronized
+    fun rememberLanHint(dir: File, id: String, rawHint: String) {
+        val normalized = cleanLanHint(rawHint)
+        if (!validId(id) || normalized.isEmpty()) return
+        val file = File(dir, LAN_HINT_REGISTRY)
+        val entries = LinkedHashMap<String, String>()
+        runCatching { file.readLines() }.getOrDefault(emptyList()).forEach { line ->
+            val parts = line.split('\t')
+            if (parts.size == 2 && validId(parts[0])) {
+                cleanLanHint(parts[1]).takeIf { it.isNotEmpty() }?.let { entries[parts[0]] = it }
+            }
+        }
+        if (entries[id] == normalized) return
+        entries[id] = normalized
+        val text = entries.entries.joinToString("\n", postfix = "\n") { "${it.key}\t${it.value}" }
+        writeAtomic(file, text)
+    }
+
+    @Synchronized
+    private fun forgetLanHint(dir: File, id: String) {
+        val file = File(dir, LAN_HINT_REGISTRY)
+        if (!file.exists()) return
+        val remaining = LinkedHashMap<String, String>()
+        runCatching { file.readLines() }.getOrDefault(emptyList()).forEach { line ->
+            val parts = line.split('\t')
+            if (parts.size == 2 && parts[0] != id && validId(parts[0])) {
+                cleanLanHint(parts[1]).takeIf { it.isNotEmpty() }?.let { remaining[parts[0]] = it }
             }
         }
         if (remaining.isEmpty()) {

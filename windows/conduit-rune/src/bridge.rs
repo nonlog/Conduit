@@ -1170,10 +1170,7 @@ pub fn snapshot() -> Snapshot {
                 let parts: Vec<_> = line.split('\t').collect();
                 let timestamp = parts.first()?.parse::<u64>().ok()?;
                 let url = parts.get(1)?.trim();
-                if url.len() > 2048
-                    || !url::Url::parse(url)
-                        .is_ok_and(|parsed| ["http", "https"].contains(&parsed.scheme()))
-                {
+                if !is_valid_recorded_shared_url(url) {
                     return None;
                 }
                 Some(SharedLink {
@@ -1192,7 +1189,7 @@ pub fn snapshot() -> Snapshot {
             .collect(),
         transfers: bounded(&dir.join("transfers.tsv"), 2 * 1024 * 1024)
             .lines()
-            .take(32)
+            .take(128)
             .filter_map(parse_transfer)
             .collect(),
         offline_queue: bounded(&dir.join("offline-queue.tsv"), 1024 * 1024)
@@ -1337,6 +1334,15 @@ pub fn send_file_to_with_error(
         }
     });
     Ok(())
+}
+
+fn is_valid_recorded_shared_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 4096 || url.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("geo:") && url.len() > 4)
+        || url::Url::parse(url).is_ok_and(|parsed| ["http", "https"].contains(&parsed.scheme()))
 }
 
 pub fn share_url(raw_url: &str, peer_id: Option<&str>) -> Result<(), String> {
@@ -2305,6 +2311,20 @@ mod tests {
             "Share a http, https, or geo: address"
         );
         assert!(share_url(&format!("https://example.org/{}", "a".repeat(2048)), None).is_err());
+    }
+
+    #[test]
+    fn recorded_shared_links_accept_geo_and_4kb_handoff_urls() {
+        assert!(is_valid_recorded_shared_url(
+            "geo:37.786971,-122.399677?q=Transit+Station"
+        ));
+        let long_https = format!("https://example.org/{}", "a".repeat(3000));
+        assert!(is_valid_recorded_shared_url(&long_https));
+        let too_long = format!("https://example.org/{}", "a".repeat(4090));
+        assert!(!is_valid_recorded_shared_url(&too_long));
+        assert!(!is_valid_recorded_shared_url("geo:"));
+        assert!(!is_valid_recorded_shared_url("file:///C:/secret"));
+        assert!(!is_valid_recorded_shared_url("geo:1,2\nevil"));
     }
 
     #[test]
