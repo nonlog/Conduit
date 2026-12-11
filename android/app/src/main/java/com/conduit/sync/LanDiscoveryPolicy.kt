@@ -1,5 +1,6 @@
 package com.conduit.sync
 
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -10,25 +11,43 @@ internal object LanDiscoveryPolicy {
     data class Subnet(val address: InetAddress, val prefixLength: Int)
 
     /**
-     * The desktop's own "ip:port" for its LAN listener. It arrived over the Noise-authenticated
-     * session, so the pairing is trusted; the address is still checked, because a stale interface
-     * must cost one failed dial rather than a wrong subnet or a synthetic VPN address.
+     * The desktop's own "ip:port" (or comma-separated multi-NIC "ip1:port,ip2:port") for its LAN
+     * listener. It arrived over the Noise-authenticated session, so the pairing is trusted; each
+     * address is still checked, because a stale interface must cost at most one failed dial rather
+     * than a wrong subnet or a synthetic VPN address.
      */
     fun hintTarget(
         hint: String?,
         subnets: List<Subnet>,
     ): InetSocketAddress? {
-        val text = hint?.trim().orEmpty()
-        val colon = text.lastIndexOf(':')
-        if (colon <= 0) return null
-        val port = text.substring(colon + 1).toIntOrNull() ?: return null
-        if (port !in 1..65535) return null
-        val address = parseIpv4(text.substring(0, colon)) ?: return null
-        if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isMulticastAddress) return null
-        if (isSynthetic(address)) return null
         val local = subnets.filter { it.address is Inet4Address && it.prefixLength in 1..32 }
-        if (local.isEmpty() || local.none { onLinkHost(address, it) }) return null
-        return InetSocketAddress(address, port)
+        if (local.isEmpty()) return null
+        for (candidate in parseHintCandidates(hint)) {
+            val address = candidate.address as? Inet4Address ?: continue
+            if (local.any { onLinkHost(address, it) }) return candidate
+        }
+        return null
+    }
+
+    private fun parseHintCandidates(hint: String?): Sequence<InetSocketAddress> {
+        val raw = hint?.trim().orEmpty()
+        if (raw.isEmpty()) return emptySequence()
+        return raw
+            .splitToSequence(',')
+            .take(8)
+            .mapNotNull { token ->
+                val text = token.trim()
+                val colon = text.lastIndexOf(':')
+                if (colon <= 0) return@mapNotNull null
+                val port = text.substring(colon + 1).toIntOrNull() ?: return@mapNotNull null
+                if (port !in 1..65535) return@mapNotNull null
+                val address = parseIpv4(text.substring(0, colon)) ?: return@mapNotNull null
+                if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isMulticastAddress) {
+                    return@mapNotNull null
+                }
+                if (isSynthetic(address)) return@mapNotNull null
+                InetSocketAddress(address, port)
+            }
     }
 
     /** Numeric only: a hinted hostname would be a DNS lookup on the main thread, so it is refused. */
@@ -84,6 +103,9 @@ internal object LanDiscoveryPolicy {
         return lower.startsWith("rmnet") ||
             lower.startsWith("ccmni") ||
             lower.startsWith("pdp") ||
+            lower.startsWith("epdg") ||
+            lower.startsWith("ipsec") ||
+            lower.startsWith("v4-") ||
             lower.startsWith("tun") ||
             lower.startsWith("tap") ||
             lower.startsWith("wg") ||
@@ -117,6 +139,53 @@ internal object LanDiscoveryPolicy {
             }
             out
         }.getOrDefault(emptyList())
+
+    fun udpRouteLocalIpv4(target: Inet4Address, port: Int): Inet4Address? =
+        runCatching {
+            DatagramSocket().use { socket ->
+                socket.connect(target, port)
+                socket.localAddress as? Inet4Address
+            }
+        }.getOrNull()
+
+    /**
+     * SELinux on Android 11+ (`targetSdk >= 30`) blocks `NETLINK_ROUTE` (`getifaddrs`), which makes
+     * [localSoftApSubnets] empty even when USB tethering (`rndis0` / `ncm0`) or Mobile Hotspot is
+     * active. Connecting a UDP socket sends zero packets and asks the kernel routing table which
+     * local IPv4 interface reaches [hint]. We accept the candidate only when the chosen source IPv4
+     * is RFC1918 private, is not owned by any non-LAN `ConnectivityManager` network (cellular/VPN),
+     * and shares the same local `/24` (or interface prefix) subnet as the hinted desktop.
+     */
+    fun routedTetherTarget(
+        hint: String?,
+        nonLanAddresses: Set<InetAddress>,
+        routeLocalAddress: (Inet4Address, Int) -> Inet4Address? = ::udpRouteLocalIpv4,
+    ): InetSocketAddress? {
+        for (candidate in parseHintCandidates(hint)) {
+            val target = candidate.address as? Inet4Address ?: continue
+            if (!target.isSiteLocalAddress) continue
+            val local = routeLocalAddress(target, candidate.port) ?: continue
+            if (!local.isSiteLocalAddress || local.isLoopbackAddress || local.isAnyLocalAddress ||
+                local.isMulticastAddress || isSynthetic(local) || local == target
+            ) {
+                continue
+            }
+            if (local in nonLanAddresses) continue
+            val nif = runCatching { NetworkInterface.getByInetAddress(local) }.getOrNull()
+            if (nif != null && isNonLanInterfaceName(nif.name)) continue
+            val prefix =
+                runCatching {
+                    nif?.interfaceAddresses
+                        ?.firstOrNull { it.address == local }
+                        ?.networkPrefixLength
+                        ?.toInt()
+                }.getOrNull()?.takeIf { it in 8..30 } ?: 24
+            if (onLinkHost(target, Subnet(local, prefix))) {
+                return candidate
+            }
+        }
+        return null
+    }
 }
 
 /** Stops late resolve/deadline callbacks from completing or cancelling a newer burst. */

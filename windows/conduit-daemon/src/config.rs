@@ -121,7 +121,14 @@ impl Config {
             body.push_str(value);
             body.push('\n');
         }
-        std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("config.{}.{}.tmp", std::process::id(), seq));
+        std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("publishing {}", path.display()));
+        }
         Ok(path)
     }
 
@@ -243,7 +250,13 @@ impl Config {
             .resolved_relays(default_relays)
             .join(";")
             .replace(['\r', '\n'], "");
-        let temporary = dir.join("effective-settings.tmp");
+        static EFF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = EFF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = dir.join(format!(
+            "effective-settings.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
         std::fs::write(
             &temporary,
             format!(
@@ -255,7 +268,10 @@ impl Config {
                 self.localsend_enabled()
             ),
         )?;
-        std::fs::rename(temporary, dir.join("effective-settings.txt"))?;
+        if let Err(err) = std::fs::rename(&temporary, dir.join("effective-settings.txt")) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(err.into());
+        }
         Ok(())
     }
 }

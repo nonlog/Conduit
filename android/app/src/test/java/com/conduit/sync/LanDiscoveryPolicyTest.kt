@@ -124,4 +124,46 @@ class LanDiscoveryPolicyTest {
         assertEquals(ip("192.168.43.100"), target?.address)
         assertEquals(41112, target?.port)
     }
+
+    @Test
+    fun commaSeparatedMultiAdapterHintsPickMatchingSubnet() {
+        val usbTether = listOf(subnet("10.86.68.110", 24))
+        val target =
+            LanDiscoveryPolicy.hintTarget(
+                "192.168.56.1:41112, 10.86.68.97:41112, 172.24.0.1:41112",
+                usbTether,
+            )
+        assertEquals(ip("10.86.68.97"), target?.address)
+        assertEquals(41112, target?.port)
+    }
+
+    @Test
+    fun routedTetherTargetAcceptsUsbRndisSubnetWhenNetlinkIsBlocked() {
+        val nonLan = setOf(ip("10.98.47.215"), ip("198.51.100.1"))
+        val target =
+            LanDiscoveryPolicy.routedTetherTarget(
+                "192.168.56.1:41112,10.86.68.97:41112",
+                nonLan,
+            ) { dest, _ ->
+                if (dest == ip("10.86.68.97")) ip("10.86.68.110") as java.net.Inet4Address
+                else ip("10.98.47.215") as java.net.Inet4Address
+            }
+        assertEquals(ip("10.86.68.97"), target?.address)
+        assertEquals(41112, target?.port)
+    }
+
+    @Test
+    fun routedTetherTargetRejectsCellularAndOffSubnetRoutes() {
+        val nonLan = setOf(ip("10.98.47.215"), ip("198.51.100.1"))
+        assertNull(
+            LanDiscoveryPolicy.routedTetherTarget("10.98.47.200:41112", nonLan) { _, _ ->
+                ip("10.98.47.215") as java.net.Inet4Address
+            },
+        )
+        assertNull(
+            LanDiscoveryPolicy.routedTetherTarget("192.168.1.7:41112", nonLan) { _, _ ->
+                ip("10.86.68.110") as java.net.Inet4Address
+            },
+        )
+    }
 }

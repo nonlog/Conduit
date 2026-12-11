@@ -223,21 +223,59 @@ pub fn fingerprint(static_pub: &[u8]) -> String {
 
 /// 64 bytes on disk: private ‖ public. Public is stored rather than re-derived
 /// because that is one fewer curve operation and one fewer way to be wrong.
+fn decode_identity_bytes(path: &Path, raw: &[u8]) -> Result<snow::Keypair> {
+    if raw.len() == 64 {
+        return Ok(snow::Keypair {
+            private: raw[..32].to_vec(),
+            public: raw[32..].to_vec(),
+        });
+    }
+    bail!("{} is {} bytes, expected 64", path.display(), raw.len());
+}
+
 pub fn load_or_create_identity(path: &Path) -> Result<snow::Keypair> {
-    if let Ok(raw) = std::fs::read(path) {
-        if raw.len() == 64 {
-            return Ok(snow::Keypair {
-                private: raw[..32].to_vec(),
-                public: raw[32..].to_vec(),
-            });
-        }
-        bail!("{} is {} bytes, expected 64", path.display(), raw.len());
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    match std::fs::read(path) {
+        Ok(raw) => return decode_identity_bytes(path, &raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     let kp = snow::Builder::new(NOISE_XX.parse()?).generate_keypair()?;
     let mut raw = kp.private.clone();
     raw.extend_from_slice(&kp.public);
-    std::fs::write(path, &raw).with_context(|| format!("writing {}", path.display()))?;
-    Ok(kp)
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    std::fs::write(&tmp, &raw).with_context(|| format!("writing {}", tmp.display()))?;
+    match std::fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(kp)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            let winner =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            decode_identity_bytes(path, &winner)
+        }
+        Err(_) => {
+            if let Ok(winner) = std::fs::read(path) {
+                let _ = std::fs::remove_file(&tmp);
+                return decode_identity_bytes(path, &winner);
+            }
+            if let Err(err) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                if let Ok(winner) = std::fs::read(path) {
+                    return decode_identity_bytes(path, &winner);
+                }
+                return Err(err).with_context(|| format!("publishing {}", path.display()));
+            }
+            Ok(kp)
+        }
+    }
 }
 
 async fn write_framed<W: AsyncWrite + Unpin>(w: &mut W, body: &[u8]) -> Result<()> {
@@ -862,5 +900,35 @@ mod tests {
         }
         let have = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         assert_eq!(have, want, "transcript drifted from the committed fixture");
+    }
+
+    #[test]
+    fn concurrent_first_boot_identity_converges_to_single_keypair() {
+        let dir = std::env::temp_dir().join(format!(
+            "conduit-wire-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::sync::Arc::new(dir.join("identity.bin"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = path.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let kp = load_or_create_identity(&p).unwrap();
+                (kp.private, kp.public)
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for pair in &results[1..] {
+            assert_eq!(pair, &results[0]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

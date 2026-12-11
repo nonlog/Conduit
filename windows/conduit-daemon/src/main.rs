@@ -1744,7 +1744,12 @@ async fn run() -> Result<()> {
                 candidates.spawn(async move {
                     stream.set_nodelay(true)?;
                     set_keepalive(&stream)?;
-                    let lan_hint = resolved_lan_hint(stream.local_addr()?, PORT);
+                    let local_addr = stream.local_addr()?;
+                    let lan_hint =
+                        tokio::task::spawn_blocking(move || resolved_lan_hint(local_addr, PORT))
+                            .await
+                            .ok()
+                            .flatten();
                     let hello_for = |remote_id: &str| {
                         inbound_hello(&hello_dir, &hello_id, remote_id, lan_hint, &hello_iroh_id)
                     };
@@ -1889,6 +1894,7 @@ async fn run() -> Result<()> {
         let offline_queue = offline_queue.clone();
         let end_tx = event_tx.clone();
         let local_id = device_id.clone();
+        let session_iroh_id = local_iroh_id.clone();
         let session_peer = remote_id.clone();
         let handle = tokio::spawn(async move {
             let _guard = SessionGuard {
@@ -1901,6 +1907,7 @@ async fn run() -> Result<()> {
                 negotiated,
                 peer_kind,
                 &local_id,
+                &session_iroh_id,
                 &metrics,
                 &bridge,
                 session_send_rx,
@@ -2203,6 +2210,7 @@ async fn serve(
     // the peer roster. Everything else in this session is peer-to-peer and symmetric.
     peer_kind: pairing::PeerKind,
     local_id: &str,
+    local_iroh_id: &str,
     metrics: &Metrics,
     bridge: &Arc<clip::Bridge>,
     mut outbound: mpsc::Receiver<control::SendRequest>,
@@ -2298,6 +2306,19 @@ async fn serve(
     let (mut reader, socket_writer) = stream.into_split();
     let mut stream = transfer::Writer::start(socket_writer);
     let mut pending_resume: Option<(control::SendRequest, tokio::time::Instant)> = None;
+    let mut last_sent_lan_hint = if phone && path.starts_with("relay") {
+        tokio::task::spawn_blocking(|| current_relay_lan_hint(PORT))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let mut relay_lan_watch = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(6),
+        Duration::from_secs(6),
+    );
+    relay_lan_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     if !peer_hello.capabilities.is_empty() || !peer_hello.elevated_mode.is_empty() {
         let synth = pb::CapabilityManifest {
@@ -2934,6 +2955,29 @@ async fn serve(
                         .send(&mut stream, pb::Kind::PluginControl, &msg.encode_to_vec())
                         .await?;
                     metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            _ = relay_lan_watch.tick(), if phone && path.starts_with("relay") && !heartbeat.awaiting_pong() && control_ready => {
+                let next_hint = tokio::task::spawn_blocking(|| current_relay_lan_hint(PORT))
+                    .await
+                    .ok()
+                    .flatten();
+                if next_hint != last_sent_lan_hint {
+                    last_sent_lan_hint = next_hint.clone();
+                    if next_hint.is_some() {
+                        let hello = inbound_hello(
+                            data_dir,
+                            local_id,
+                            &remote_id,
+                            next_hint,
+                            local_iroh_id,
+                        );
+                        session
+                            .send(&mut stream, pb::Kind::PairRequest, &hello.encode_to_vec())
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 continue;
             }
@@ -3920,9 +3964,61 @@ fn primary_private_ipv4() -> Option<std::net::Ipv4Addr> {
     }
 }
 
+fn local_private_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    use std::net::ToSocketAddrs;
+    let mut out = Vec::new();
+    if let Some(primary) = primary_private_ipv4() {
+        out.push(primary);
+    }
+    let host = advert::hostname();
+    if let Ok(addrs) = (host.as_str(), 0u16).to_socket_addrs() {
+        for addr in addrs {
+            if let IpAddr::V4(ip) = addr.ip() {
+                if ip.is_private() && !out.contains(&ip) {
+                    out.push(ip);
+                    if out.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_lan_hints(
+    local: Option<SocketAddr>,
+    adapters: &[std::net::Ipv4Addr],
+    listen_port: u16,
+) -> Option<String> {
+    let mut hints = Vec::new();
+    if let Some(first) = local.and_then(|addr| lan_hint_for(addr, listen_port)) {
+        hints.push(first);
+    }
+    for &ip in adapters {
+        if ip.is_private() {
+            let candidate = format!("{ip}:{listen_port}");
+            if !hints.contains(&candidate) {
+                hints.push(candidate);
+                if hints.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    if hints.is_empty() {
+        None
+    } else {
+        Some(hints.join(","))
+    }
+}
+
+fn current_relay_lan_hint(listen_port: u16) -> Option<String> {
+    format_lan_hints(None, &local_private_ipv4s(), listen_port)
+}
+
 fn resolved_lan_hint(local: SocketAddr, listen_port: u16) -> Option<String> {
-    lan_hint_for(local, listen_port)
-        .or_else(|| primary_private_ipv4().map(|ip| format!("{ip}:{listen_port}")))
+    format_lan_hints(Some(local), &local_private_ipv4s(), listen_port)
 }
 
 /// This side's identity hello. The pairing proof binds the dialling peer as initiator and this
@@ -4379,6 +4475,27 @@ mod peer_tests {
         ] {
             assert_eq!(hint(rejected), None, "{rejected} must not be offered");
         }
+    }
+
+    #[test]
+    fn multi_adapter_lan_hints_preserve_primary_and_include_usb_tether_subnet() {
+        let loopback: SocketAddr = "127.0.0.1:41112".parse().unwrap();
+        let adapters = [
+            std::net::Ipv4Addr::new(192, 168, 56, 1),
+            std::net::Ipv4Addr::new(100, 74, 12, 90),
+            std::net::Ipv4Addr::new(10, 86, 68, 97),
+            std::net::Ipv4Addr::new(192, 168, 56, 1),
+        ];
+        assert_eq!(
+            format_lan_hints(Some(loopback), &adapters, PORT),
+            Some("192.168.56.1:41112,10.86.68.97:41112".to_string()),
+        );
+        let direct: SocketAddr = "10.86.68.97:41112".parse().unwrap();
+        assert_eq!(
+            format_lan_hints(Some(direct), &adapters, PORT),
+            Some("10.86.68.97:41112,192.168.56.1:41112".to_string()),
+        );
+        assert_eq!(format_lan_hints(Some(loopback), &[], PORT), None);
     }
 
     #[test]
