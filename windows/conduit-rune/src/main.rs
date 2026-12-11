@@ -7721,10 +7721,17 @@ fn qa_overview(ui: &mut Ui) {
     ui.notice = None;
     ui.notification_icons.clear();
     ui.wallpaper = None;
-    ui.relay_mode = "default".into();
-    ui.relays.replace_text("relay.example.org:41113");
-    ui.notification_retention.replace_text("30");
+    ui.snap.settings.relay_mode = "default".into();
+    ui.snap.settings.relays = vec!["relay.example.org:41113".into()];
+    ui.snap.settings.effective_relays = ui.snap.settings.relays.clone();
+    ui.snap.settings.relays_source = "built_in".into();
+    ui.snap.settings.proxy_mode = "system".into();
     ui.snap.settings.notification_retention_days = 30;
+    ui.snap.settings.tray_icon = true;
+    ui.snap.settings.auto_copy_otp = true;
+    ui.snap.settings.clipboard_files = true;
+    ui.snap.settings.localsend_enabled = true;
+    ui.discard_settings_changes();
     ui.expanded_notification = None;
     ui.appearance = "system".into();
     connected_scene(ui);
@@ -7843,12 +7850,11 @@ fn qa_pairing(ui: &mut Ui) {
 fn qa_settings(ui: &mut Ui) {
     qa_overview(ui);
     ui.page = Page::Settings;
-    ui.relay_mode = "custom".into();
     ui.snap.settings.relay_mode = "custom".into();
     ui.snap.settings.relays = vec!["relay.example.org:41113".into()];
-    ui.relays.replace_text("relay.example.org:41113");
     ui.snap.settings.effective_relays = ui.snap.settings.relays.clone();
     ui.snap.settings.relays_source = "config".into();
+    ui.discard_settings_changes();
 }
 fn qa_offline(ui: &mut Ui) {
     qa_overview(ui);
