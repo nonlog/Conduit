@@ -19,3 +19,7 @@
 
 # Only the three primitives are used; let R8 drop the rest of BouncyCastle.
 -dontwarn org.bouncycastle.**
+
+# HiddenApiBypass for Sui/Shizuku framework binder reflection (IClipboard, IOplusHansFreezeManager).
+-keep class org.lsposed.hiddenapibypass.** { *; }
+-dontwarn org.lsposed.hiddenapibypass.**

@@ -12,8 +12,8 @@ android {
         applicationId = "com.conduit.sync"
         minSdk = 29
         targetSdk = 36
-        versionCode = 56
-        versionName = "0.1.54"
+        versionCode = 57
+        versionName = "0.1.55"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -105,6 +105,7 @@ dependencies {
     // Official Shizuku & Zygisk-Sui binder client for on-device privileged AppOps grants.
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
 
     // Reading the clipboard from the background is impossible on stock Android 10+, so
     // ClipboardHook lifts the check inside system_server. compileOnly: LSPosed supplies

@@ -187,6 +187,7 @@ impl ElevatedStatus {
         match self.mode.as_str() {
             "adb" => "Enhanced · USB",
             "wireless_adb" => "Enhanced · Wi-Fi",
+            "sui" => "Enhanced · Sui",
             "shizuku" => "Enhanced · Shizuku",
             "lsposed" => "Enhanced · System",
             _ => "Standard access",

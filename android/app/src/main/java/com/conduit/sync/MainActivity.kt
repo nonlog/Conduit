@@ -1503,7 +1503,7 @@ internal fun shouldShowSuiGrantAction(
     elevatedOp: Boolean,
     lsposedActive: Boolean,
     binderReady: Boolean,
-): Boolean = !elevatedOp && binderReady && (currentPref == "elevated" || (currentPref == "auto" && !lsposedActive))
+): Boolean = !elevatedOp && binderReady && (currentPref == "elevated" || currentPref == "auto")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1570,22 +1570,22 @@ private fun ClipboardSyncModeSheet(
             }
             val options =
                 listOf(
-                    Triple("auto", "Auto (Recommended)", "Uses LSPosed -> Enhanced access -> Accessibility automatically"),
-                    Triple(
-                        "lsposed",
-                        "LSPosed hook",
-                        if (lsposedActive) "Active in LSPosed · Instant background sync"
-                        else "Not detected · Enable Conduit for System Framework + Conduit in LSPosed, then restart",
-                    ),
+                    Triple("auto", "Auto (Recommended)", "Uses Sui / Shizuku -> LSPosed -> Accessibility automatically"),
                     Triple(
                         "elevated",
-                        "Enhanced access (Sui / Shizuku / ADB)",
+                        "Sui / Shizuku (Primary · No reboot)",
                         when {
-                            elevatedOp && elevSnap.suiAvailable -> "Active via Zygisk-Sui · Background clipboard ready"
-                            elevatedOp && elevSnap.shizukuRunning -> "Active via Shizuku · Background clipboard ready"
+                            elevatedOp && elevSnap.suiAvailable -> "Active via Zygisk-Sui · Clipboard & freeze protection ready"
+                            elevatedOp && elevSnap.shizukuRunning -> "Active via Shizuku · Clipboard & freeze protection ready"
                             elevatedOp -> "Granted · Background clipboard active"
                             else -> "Not granted · Tap to unlock via ${elevSnap.providerDisplayName}"
                         },
+                    ),
+                    Triple(
+                        "lsposed",
+                        "LSPosed hook (Legacy · Reboot required)",
+                        if (lsposedActive) "Active in LSPosed · Optional fallback when Sui / Shizuku is unavailable"
+                        else "Optional · Only needed if you prefer a System Framework hook over Sui / Shizuku",
                     ),
                     Triple(
                         "accessibility",

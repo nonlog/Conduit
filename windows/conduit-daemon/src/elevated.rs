@@ -241,7 +241,7 @@ pub fn record_peer_elevated(
 ) {
     let mut snap = read_cached(dir);
     let cleaned = match peer_mode.trim() {
-        "adb" | "wireless_adb" | "shizuku" | "lsposed" => peer_mode.trim(),
+        "adb" | "wireless_adb" | "sui" | "shizuku" | "lsposed" => peer_mode.trim(),
         _ => "none",
     };
     if cleaned != "none" || snap.mode == "none" {

@@ -27,8 +27,10 @@ internal enum class ElevatedTier(
     val wireName: String,
     val label: String,
 ) {
-    Lsposed("lsposed", "Enhanced · LSPosed"),
+    SuiActive("sui", "Enhanced · Zygisk-Sui"),
+    ShizukuActive("shizuku", "Enhanced · Shizuku"),
     AdbAppOps("adb", "Enhanced · Active"),
+    Lsposed("lsposed", "Enhanced · LSPosed"),
     Sui("sui", "Zygisk-Sui ready"),
     Shizuku("shizuku", "Shizuku ready"),
     None("none", "Standard access"),
@@ -47,7 +49,8 @@ internal data class ElevatedStatusSnapshot(
     val adbEnabled: Boolean = false,
 ) {
     val isElevated: Boolean
-        get() = tier == ElevatedTier.Lsposed || tier == ElevatedTier.AdbAppOps ||
+        get() = tier == ElevatedTier.SuiActive || tier == ElevatedTier.ShizukuActive ||
+            tier == ElevatedTier.AdbAppOps || tier == ElevatedTier.Lsposed ||
             sensitiveNotificationsAllowed || backgroundClipboardAllowed
 
     /** True when either Zygisk-Sui or the Shizuku binder is live and ready to grant permissions. */
@@ -110,10 +113,15 @@ internal object ElevatedMode {
         shizukuInstalled: Boolean,
         suiAvailable: Boolean = false,
         shizukuRunning: Boolean = false,
+        suiOrShizukuGranted: Boolean = false,
     ): ElevatedTier =
         when {
-            lsposedActive -> ElevatedTier.Lsposed
+            suiAvailable && (suiOrShizukuGranted || backgroundClipboardAllowed || sensitiveNotificationsAllowed) ->
+                ElevatedTier.SuiActive
+            shizukuRunning && (suiOrShizukuGranted || backgroundClipboardAllowed || sensitiveNotificationsAllowed) ->
+                ElevatedTier.ShizukuActive
             sensitiveNotificationsAllowed || backgroundClipboardAllowed -> ElevatedTier.AdbAppOps
+            lsposedActive -> ElevatedTier.Lsposed
             suiAvailable -> ElevatedTier.Sui
             shizukuRunning || shizukuInstalled -> ElevatedTier.Shizuku
             else -> ElevatedTier.None
@@ -161,7 +169,9 @@ internal object ElevatedMode {
 
     fun inspect(context: Context): ElevatedStatusSnapshot {
         val lsposed = ClipboardAccess.isLsposedActive()
-        val bgClip = lsposed || hasBackgroundClipboardOp(context)
+        val suiOrShizukuGranted = hasSuiOrShizukuPermission(context)
+        val bgOp = hasBackgroundClipboardOp(context)
+        val bgClip = bgOp || lsposed
         val sensitive = hasSensitiveNotificationsOp(context)
         val accessibility = ClipboardAccess.isAccessibilityEnabled(context)
         val batteryIgnored =
@@ -185,10 +195,11 @@ internal object ElevatedMode {
             selectTier(
                 lsposedActive = lsposed,
                 sensitiveNotificationsAllowed = sensitive,
-                backgroundClipboardAllowed = bgClip,
+                backgroundClipboardAllowed = bgOp,
                 shizukuInstalled = shizukuPkg,
                 suiAvailable = sui,
                 shizukuRunning = shizukuRun,
+                suiOrShizukuGranted = suiOrShizukuGranted,
             )
         return ElevatedStatusSnapshot(
             tier = tier,

@@ -57,6 +57,7 @@ internal object SuiClipboardBridge {
 
     private fun obtainClipboardProxy(context: Context): Any? {
         if (!ElevatedMode.hasSuiOrShizukuPermission(context)) return null
+        SuiHiddenApi.ensureExempted()
         val raw = runCatching { SystemServiceHelper.getSystemService("clipboard") }.getOrNull() ?: return null
         val wrapped = ShizukuBinderWrapper(raw)
         val stub = Class.forName("android.content.IClipboard\$Stub")
@@ -175,7 +176,7 @@ internal object SuiClipboardBridge {
                     runCatching {
                         invokeListenerMethod(proxy, "addPrimaryClipChangedListener", listenerProxy, pkg, userId)
                     }.onFailure { err ->
-                        Log.d(TAG, "addPrimaryClipChangedListener failed for pkg=$pkg: ${err.message}")
+                        Log.w(TAG, "addPrimaryClipChangedListener failed for pkg=$pkg: ${(err.cause ?: err).message}")
                     }.getOrDefault(false)
                 if (ok) {
                     activeClipboardProxy = proxy

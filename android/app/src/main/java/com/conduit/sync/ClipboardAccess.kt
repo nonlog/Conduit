@@ -24,8 +24,8 @@ internal fun selectClipboardSyncMode(
         "elevated" -> if (elevatedAppOpGranted) ClipboardSyncMode.Elevated else ClipboardSyncMode.Unavailable
         "accessibility" -> if (accessibilityEnabled) ClipboardSyncMode.Accessibility else ClipboardSyncMode.Unavailable
         else -> when {
-            lsposedActive -> ClipboardSyncMode.Lsposed
             elevatedAppOpGranted -> ClipboardSyncMode.Elevated
+            lsposedActive -> ClipboardSyncMode.Lsposed
             accessibilityEnabled -> ClipboardSyncMode.Accessibility
             else -> ClipboardSyncMode.Unavailable
         }

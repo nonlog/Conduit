@@ -5,10 +5,26 @@ import org.junit.Test
 
 class ClipboardAccessTest {
     @Test
-    fun lsposed_is_preferred_when_both_paths_are_available() {
+    fun elevated_sui_shizuku_is_preferred_over_lsposed_in_auto_mode() {
+        assertEquals(
+            ClipboardSyncMode.Elevated,
+            selectClipboardSyncMode(
+                lsposedActive = true,
+                accessibilityEnabled = true,
+                elevatedAppOpGranted = true,
+            ),
+        )
+    }
+
+    @Test
+    fun lsposed_is_used_when_elevated_is_unavailable() {
         assertEquals(
             ClipboardSyncMode.Lsposed,
-            selectClipboardSyncMode(lsposedActive = true, accessibilityEnabled = true),
+            selectClipboardSyncMode(
+                lsposedActive = true,
+                accessibilityEnabled = true,
+                elevatedAppOpGranted = false,
+            ),
         )
     }
 

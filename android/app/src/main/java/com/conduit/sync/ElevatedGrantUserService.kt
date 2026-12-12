@@ -49,6 +49,16 @@ class ElevatedGrantUserService : Binder() {
             arrayOf("cmd", "appops", "set", pkg, "WRITE_CLIPBOARD", "allow"),
             arrayOf("dumpsys", "deviceidle", "whitelist", "+$pkg"),
         )
+        val optionalCommands = listOf(
+            arrayOf("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow"),
+            arrayOf("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow"),
+        )
+        for (cmd in optionalCommands) {
+            runCatching {
+                val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+                p.waitFor()
+            }
+        }
         val errors = mutableListOf<String>()
         var succeeded = 0
         for (cmd in commands) {

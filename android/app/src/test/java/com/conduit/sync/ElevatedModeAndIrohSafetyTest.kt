@@ -23,7 +23,7 @@ class ElevatedModeAndIrohSafetyTest {
                 binderReady = true,
             ),
         )
-        assertFalse(
+        assertTrue(
             shouldShowSuiGrantAction(
                 currentPref = "auto",
                 elevatedOp = false,

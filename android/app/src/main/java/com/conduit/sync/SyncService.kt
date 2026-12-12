@@ -2807,11 +2807,12 @@ class SyncService : Service() {
 
     private fun reconcileSuiClipboardObserver() {
         val pref = Settings.clipboardModePreferenceFast()
-        val wantSui =
+        val suiGranted = ElevatedMode.hasSuiOrShizukuPermission(this)
+        val wantSuiClip =
             syncObserversActive &&
-                ElevatedMode.hasSuiOrShizukuPermission(this) &&
-                (pref == "elevated" || (pref == "auto" && !ClipboardAccess.isLsposedActive()))
-        if (wantSui) {
+                suiGranted &&
+                (pref == "elevated" || pref == "auto")
+        if (wantSuiClip) {
             SuiClipboardBridge.startListening(this) { clip ->
                 main.post {
                     if (connectedLinks().isNotEmpty()) {
@@ -2821,6 +2822,11 @@ class SyncService : Service() {
             }
         } else {
             SuiClipboardBridge.stopListening()
+        }
+        if (syncObserversActive && suiGranted) {
+            SuiOplusFreezeBridge.acquire(this)
+        } else {
+            SuiOplusFreezeBridge.release()
         }
     }
 
@@ -2837,6 +2843,7 @@ class SyncService : Service() {
         } else {
             runCatching { clipboard.removePrimaryClipChangedListener(clipListener) }
             runCatching { SuiClipboardBridge.stopListening() }
+            runCatching { SuiOplusFreezeBridge.release() }
             runCatching { photos.stop() }
             runCatching { screenshots.stop() }
             runCatching { wallpaperManager.removeOnColorsChangedListener(wallpaperListener) }
