@@ -1810,6 +1810,8 @@ class SyncService : Service() {
                     LinkStatus.state = LinkState.Discovering
                     publishPeerConnections()
                     showConnectingNotification()
+                } else if (!alreadyLinked) {
+                    showConnectingNotification()
                 }
                 immediateRedialOnIdle = false
                 if (!alreadyLinked && link.hasOpenSocket) {
