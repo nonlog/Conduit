@@ -1580,8 +1580,12 @@ private fun ClipboardSyncModeSheet(
                     Triple(
                         "elevated",
                         "Enhanced access (Sui / Shizuku / ADB)",
-                        if (elevatedOp) "Granted · Background clipboard permission active"
-                        else "Not granted · Unlock via ${elevSnap.providerDisplayName} or PC",
+                        when {
+                            elevatedOp && elevSnap.suiAvailable -> "Active via Zygisk-Sui · Background clipboard ready"
+                            elevatedOp && elevSnap.shizukuRunning -> "Active via Shizuku · Background clipboard ready"
+                            elevatedOp -> "Granted · Background clipboard active"
+                            else -> "Not granted · Tap to unlock via ${elevSnap.providerDisplayName}"
+                        },
                     ),
                     Triple(
                         "accessibility",
@@ -1600,6 +1604,7 @@ private fun ClipboardSyncModeSheet(
                             Settings.clipboardModePreference = value
                             suiFeedback = null
                             tick++
+                            runCatching { ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_REFRESH_CAPABILITIES)) }
                             onChanged()
                             if (value == "elevated") {
                                 val latestElev = ElevatedMode.inspect(ctx)

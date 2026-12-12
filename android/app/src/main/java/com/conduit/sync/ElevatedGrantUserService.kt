@@ -45,7 +45,8 @@ class ElevatedGrantUserService : Binder() {
         }
         val commands = listOf(
             arrayOf("cmd", "appops", "set", pkg, "RECEIVE_SENSITIVE_NOTIFICATIONS", "allow"),
-            arrayOf("cmd", "appops", "set", pkg, "READ_CLIPBOARD_IN_BACKGROUND", "allow"),
+            arrayOf("cmd", "appops", "set", pkg, "READ_CLIPBOARD", "allow"),
+            arrayOf("cmd", "appops", "set", pkg, "WRITE_CLIPBOARD", "allow"),
             arrayOf("dumpsys", "deviceidle", "whitelist", "+$pkg"),
         )
         val errors = mutableListOf<String>()

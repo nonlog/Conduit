@@ -342,7 +342,7 @@ pub fn inspect(dir: &Path) -> ElevatedSnapshot {
             "appops",
             "get",
             ANDROID_PACKAGE,
-            "READ_CLIPBOARD_IN_BACKGROUND",
+            "READ_CLIPBOARD",
         ],
     )
     .map(|out| parse_appops_allowed(&out))
@@ -459,7 +459,7 @@ pub fn grant(dir: &Path, explicit_serial: Option<&str>) -> Result<ElevatedSnapsh
             "appops",
             "set",
             ANDROID_PACKAGE,
-            "READ_CLIPBOARD_IN_BACKGROUND",
+            "READ_CLIPBOARD",
             "allow",
         ],
     );

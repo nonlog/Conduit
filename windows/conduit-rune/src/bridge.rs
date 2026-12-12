@@ -1894,16 +1894,57 @@ pub fn open_folder(kind: &str) -> Result<(), String> {
     shell_open(path.as_os_str())
 }
 
-fn receive_dir_path() -> PathBuf {
-    let from_config = snapshot().settings.receive_dir;
-    if from_config.is_empty() {
-        env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("Downloads")
-    } else {
-        PathBuf::from(from_config)
+#[cfg(windows)]
+fn known_downloads_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw) };
+    if hr != 0 || raw.is_null() {
+        return None;
     }
+    let path = unsafe {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw, len);
+        let p = PathBuf::from(OsString::from_wide(slice));
+        CoTaskMemFree(raw as *const _);
+        p
+    };
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn known_downloads_dir() -> Option<PathBuf> {
+    None
+}
+
+fn receive_dir_path() -> PathBuf {
+    if let Ok(env_dir) = env::var("CONDUIT_DOWNLOADS") {
+        if !env_dir.trim().is_empty() {
+            return PathBuf::from(env_dir.trim());
+        }
+    }
+    let from_config = snapshot().settings.receive_dir;
+    if !from_config.trim().is_empty() {
+        return PathBuf::from(from_config.trim());
+    }
+    if let Some(known) = known_downloads_dir() {
+        return known;
+    }
+    env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Downloads")
 }
 
 fn safe_received_file(name: &str) -> Result<PathBuf, String> {
@@ -2359,5 +2400,16 @@ mod tests {
             })
             .is_err()
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod downloads_dir_tests {
+    use super::*;
+
+    #[test]
+    fn known_downloads_dir_resolves_existing_folder() {
+        let dir = known_downloads_dir().expect("SHGetKnownFolderPath(FOLDERID_Downloads) should resolve");
+        assert!(dir.is_dir(), "resolved downloads dir should exist: {}", dir.display());
     }
 }
