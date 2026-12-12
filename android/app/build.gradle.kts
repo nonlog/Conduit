@@ -12,8 +12,8 @@ android {
         applicationId = "com.conduit.sync"
         minSdk = 29
         targetSdk = 36
-        versionCode = 52
-        versionName = "0.1.50"
+        versionCode = 53
+        versionName = "0.1.51"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -101,6 +101,10 @@ dependencies {
     // Offline QR pairing: no Play-services component registry or downloaded module.
     // Camera permission and lifetime belong only to the explicitly launched scanner Activity.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
+    // Official Shizuku & Zygisk-Sui binder client for on-device privileged AppOps grants.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 
     // Reading the clipboard from the background is impossible on stock Android 10+, so
     // ClipboardHook lifts the check inside system_server. compileOnly: LSPosed supplies

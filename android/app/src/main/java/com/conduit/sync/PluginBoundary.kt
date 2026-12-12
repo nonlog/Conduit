@@ -106,20 +106,20 @@ internal object PluginBoundary {
     val CATALOG: List<AddonSlotSpec> =
         listOf(
             AddonSlotSpec(
-                id = "screen-mirror",
-                name = "Screen Mirror & Audio",
-                packageName = "com.conduit.addon.screenmirror",
-                alpn = "conduit/plugin/screen-mirror/1",
-                capability = "plugin.screen-mirror",
-                summary = "View and control your phone screen with audio on your PC",
+                id = "audio-output",
+                name = "Phone as Audio Output",
+                packageName = "com.conduit.addon.audiooutput",
+                alpn = "conduit/plugin/audio-output/1",
+                capability = "plugin.audio-output",
+                summary = "Stream your PC's audio directly to your phone speakers or headphones",
             ),
             AddonSlotSpec(
                 id = "virtual-webcam",
-                name = "Phone as Webcam & Mic",
+                name = "Phone as Webcam",
                 packageName = "com.conduit.addon.webcam",
                 alpn = "conduit/plugin/virtual-webcam/1",
                 capability = "plugin.virtual-webcam",
-                summary = "Use your phone's camera and microphone on your PC",
+                summary = "Use your phone's camera on your PC",
             ),
             AddonSlotSpec(
                 id = "telephony-sms",
@@ -258,7 +258,7 @@ internal object PluginBoundary {
             runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
                 .getOrNull()
                 .orEmpty()
-                .ifBlank { "0.1.50" }
+                .ifBlank { "0.1.51" }
         val caps = ArrayList<String>(CORE_CAPABILITIES.size + 8)
         caps.addAll(CORE_CAPABILITIES)
         if (elev.backgroundClipboardAllowed) caps.add("elevated.background_clipboard")
@@ -541,13 +541,14 @@ internal object PluginBoundary {
         val payloadStr = runCatching { control.payload.toStringUtf8() }.getOrDefault("")
 
         when (spec.id) {
-            "screen-mirror" -> {
-                if (action == "list_apps" && replyLink != null) {
-                    PhoneQuickController.pushAppsToLink(context, replyLink)
+            "audio-output" -> {
+                if (action == "stop") {
+                    AudioOutputPlayer.stop()
                     return true
                 }
-                if (action == "open_on_phone") {
-                    return PhoneQuickController.openAppOnPhone(context, payloadStr)
+                if (action == "start") {
+                    Settings.setAddonEnabled("audio-output", true)
+                    return true
                 }
             }
             "virtual-webcam" -> {

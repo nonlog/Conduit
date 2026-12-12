@@ -6,7 +6,6 @@ pub const CAPTION_HEIGHT: f32 = 36.0;
 pub const BUTTON_WIDTH: f32 = 46.0;
 
 pub const HOTKEY_PALETTE_ID: i32 = 1;
-pub const HOTKEY_SHELF_ID: i32 = 2;
 
 /// Posted by `conduit-daemon` tray or a second launcher instance to reveal the warm resident UI
 /// instantaneously without cold-starting DirectX/Vulkan/fonts.
@@ -17,13 +16,11 @@ pub const WM_CONDUIT_EXIT: u32 = 0x8000 + 42;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     CommandPalette,
-    Shelf,
 }
 
 pub fn hotkey_action_for(id: usize) -> Option<HotkeyAction> {
     match id {
         1 => Some(HotkeyAction::CommandPalette),
-        2 => Some(HotkeyAction::Shelf),
         _ => None,
     }
 }
@@ -104,7 +101,6 @@ mod native {
     const MOD_CONTROL: u32 = 0x0002;
     const MOD_NOREPEAT: u32 = 0x4000;
     const VK_SPACE: u32 = 0x20;
-    const VK_S: u32 = 0x53;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -278,7 +274,6 @@ mod native {
                 }
                 WM_NCDESTROY => {
                     let _ = UnregisterHotKey(hwnd, HOTKEY_PALETTE_ID);
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_SHELF_ID);
                     RemoveWindowSubclass(hwnd, Some(procedure), id);
                     let _ = WINDOW.compare_exchange(
                         hwnd as isize,
@@ -358,7 +353,6 @@ mod native {
                     WINDOW.store(hwnd as isize, Ordering::Release);
                     let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
                     let _ = RegisterHotKey(hwnd, HOTKEY_PALETTE_ID, mods, VK_SPACE);
-                    let _ = RegisterHotKey(hwnd, HOTKEY_SHELF_ID, mods, VK_S);
                     let mut flags =
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
                     if START_HIDDEN.load(Ordering::Acquire) {
@@ -465,7 +459,7 @@ mod tests {
     #[test]
     fn hotkey_id_mapping_is_stable() {
         assert_eq!(hotkey_action_for(1), Some(HotkeyAction::CommandPalette));
-        assert_eq!(hotkey_action_for(2), Some(HotkeyAction::Shelf));
+        assert_eq!(hotkey_action_for(2), None);
         assert_eq!(hotkey_action_for(99), None);
     }
 

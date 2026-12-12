@@ -75,7 +75,6 @@ internal fun ExpressiveDeviceCard(
     onSendFiles: () -> Unit,
     onSendPhoto: () -> Unit,
     devices: List<ConnectedDevice> = emptyList(),
-    onRingDesktop: (() -> Unit)? = null,
 ) {
     val c = MaterialTheme.colorScheme
     val view = LocalView.current
@@ -322,33 +321,6 @@ internal fun ExpressiveDeviceCard(
                         )
                         if (devices.size > 1) {
                             StatusPill("To ${peerName ?: "desktop"}", active = true)
-                        } else if (onRingDesktop != null) {
-                            Surface(
-                                onClick = {
-                                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                                    onRingDesktop()
-                                },
-                                shape = CircleShape,
-                                color = ExpressiveSurface.pillNeutral(),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_radar_ring),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(14.dp),
-                                        tint = c.onSurfaceVariant,
-                                    )
-                                    Text(
-                                        "Ring PC",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = c.onSurfaceVariant,
-                                    )
-                                }
-                            }
                         } else {
                             StatusPill("Encrypted", active = false)
                         }

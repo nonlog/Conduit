@@ -138,7 +138,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
         if (
             event == null ||
             SyncService.connectedLinks().isEmpty() ||
-            ClipboardAccess.isLsposedActive()
+            !ClipboardAccess.shouldUseAccessibilityCompatibility(this)
         ) {
             return
         }
@@ -165,7 +165,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
     }
 
     private fun configure(active: Boolean) {
-        val compatibilityActive = active && !ClipboardAccess.isLsposedActive()
+        val compatibilityActive = active && ClipboardAccess.shouldUseAccessibilityCompatibility(this)
         if (::detector.isInitialized && !compatibilityActive) detector.reset()
         if (!compatibilityActive) runForNextEventAlso = false
         serviceInfo =
@@ -178,7 +178,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
         Log.d(
             ACCESSIBILITY_TAG,
             "clipboard accessibility events active=$compatibilityActive " +
-                "lsposed=${ClipboardAccess.isLsposedActive()}",
+                "pref=${Settings.clipboardModePreferenceFast()} lsposed=${ClipboardAccess.isLsposedActive()}",
         )
     }
 }

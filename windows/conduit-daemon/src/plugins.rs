@@ -13,8 +13,9 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 
 use crate::elevated;
 use crate::wire::pb;
@@ -23,7 +24,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const PLUGINS_FILE: &str = "plugins.tsv";
 pub const CAPABILITIES_FILE: &str = "capabilities.tsv";
 pub const REMOTE_FILES_FILE: &str = "remote-files.tsv";
-pub const PHONE_APPS_FILE: &str = "phone-apps.tsv";
 pub const PHONE_STATE_FILE: &str = "phone-state.txt";
 pub const MAX_PLUGINS: usize = 16;
 
@@ -38,11 +38,11 @@ pub struct BuiltinAddon {
 
 pub const CATALOG: [BuiltinAddon; 5] = [
     BuiltinAddon {
-        id: "screen-mirror",
-        name: "Screen Mirror & Audio",
-        alpn: "conduit/plugin/screen-mirror/1",
-        capability: "plugin.screen-mirror",
-        summary: "View and control your phone screen with audio on this PC",
+        id: "audio-output",
+        name: "Phone as Audio Output",
+        alpn: "conduit/plugin/audio-output/1",
+        capability: "plugin.audio-output",
+        summary: "Play this PC's audio on your phone speaker or headphones over the link",
     },
     BuiltinAddon {
         id: "virtual-webcam",
@@ -172,6 +172,8 @@ struct Inner {
 pub struct PluginManager {
     inner: Mutex<Inner>,
     config_lock: Mutex<()>,
+    audio_out: Arc<crate::audio_out::AudioOutputStreamer>,
+    audio_pcm_tx: broadcast::Sender<pb::AudioPcm>,
 }
 
 fn now_ms() -> u64 {
@@ -362,6 +364,7 @@ impl PluginManager {
                 enabled.insert(slot.id.to_owned());
             }
         }
+        let (audio_pcm_tx, _) = broadcast::channel(64);
         let mgr = Self {
             inner: Mutex::new(Inner {
                 enabled,
@@ -372,10 +375,23 @@ impl PluginManager {
                 },
             }),
             config_lock: Mutex::new(()),
+            audio_out: Arc::new(crate::audio_out::AudioOutputStreamer::default()),
+            audio_pcm_tx,
         };
         let _ = std::fs::create_dir_all(plugins_root(dir));
         let _ = mgr.publish_files(dir);
         mgr
+    }
+
+    pub fn subscribe_audio_pcm(&self) -> broadcast::Receiver<pb::AudioPcm> {
+        self.audio_pcm_tx.subscribe()
+    }
+
+    pub fn stop_audio_output(&self, dir: &Path) {
+        if self.audio_out.is_running() {
+            self.audio_out.stop();
+            let _ = self.publish_files(dir);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -413,7 +429,12 @@ impl PluginManager {
                     let _ = child.wait();
                 }
             }
+            let stop_audio = !next.contains("audio-output");
             inner.enabled = next;
+            drop(inner);
+            if stop_audio {
+                self.audio_out.stop();
+            }
         }
         self.publish_files(dir)
     }
@@ -437,10 +458,6 @@ impl PluginManager {
 
     pub fn start_plugin(&self, dir: &Path, id: &str) -> Result<()> {
         self.start_plugin_mode_payload(dir, id, "start", "")
-    }
-
-    pub fn start_plugin_mode(&self, dir: &Path, id: &str, mode: &str) -> Result<()> {
-        self.start_plugin_mode_payload(dir, id, mode, "")
     }
 
     pub fn start_plugin_mode_payload(
@@ -481,72 +498,23 @@ impl PluginManager {
             return self.publish_files(dir);
         }
 
+        let _ = payload;
+        if slot.id == "audio-output" {
+            self.audio_out.start(self.audio_pcm_tx.clone())?;
+            return self.publish_files(dir);
+        }
+
         if matches!(slot.id, "telephony-sms" | "cloud-files") {
             return self.publish_files(dir);
         }
 
-        let scrcpy_err = "scrcpy.exe is required for screen/camera/input streaming";
+        let scrcpy_err = "scrcpy.exe is required for camera/input streaming";
         let scrcpy = find_scrcpy().context(scrcpy_err)?;
         let serial = resolve_adb_serial(dir)?;
         let mut cmd = Command::new(&scrcpy);
         cmd.arg("-s").arg(&serial);
-        let mut child_key = slot.id.to_owned();
+        let child_key = slot.id.to_owned();
         match slot.id {
-            "screen-mirror" => match mode {
-                "mirror_screen_off" => {
-                    cmd.args([
-                        "--max-fps=60",
-                        "--turn-screen-off",
-                        "--stay-awake",
-                        "--audio-dup",
-                        "--window-title",
-                        "Conduit · Phone Screen (Privacy)",
-                    ]);
-                }
-                "audio_only" => {
-                    cmd.args([
-                        "--no-video",
-                        "--audio-dup",
-                        "--window-title",
-                        "Conduit · Phone Audio",
-                    ]);
-                }
-                "launch_app" => {
-                    let mut lines = payload.lines();
-                    let raw_pkg = lines.next().unwrap_or_default().trim();
-                    if raw_pkg.is_empty()
-                        || raw_pkg.len() > 160
-                        || !raw_pkg
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                    {
-                        bail!("Invalid Android package name for app window");
-                    }
-                    let app_label = lines
-                        .next()
-                        .map(one_line)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| raw_pkg.to_owned());
-                    let title = format!("Conduit · {app_label}");
-                    child_key = format!("app:{raw_pkg}");
-                    cmd.args([
-                        "--new-display=1080x2340/420",
-                        &format!("--start-app={raw_pkg}"),
-                        "--max-fps=60",
-                        "--audio-dup",
-                        "--window-title",
-                        &title,
-                    ]);
-                }
-                _ => {
-                    cmd.args([
-                        "--max-fps=60",
-                        "--audio-dup",
-                        "--window-title",
-                        "Conduit · Screen Mirror",
-                    ]);
-                }
-            },
             "virtual-webcam" => {
                 let facing = if mode == "camera_front" {
                     "front"
@@ -591,7 +559,8 @@ impl PluginManager {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
         {
             let mut inner = self.lock();
             Self::reap_finished(&mut inner);
@@ -609,25 +578,14 @@ impl PluginManager {
 
     pub fn stop_plugin(&self, dir: &Path, id: &str) -> Result<()> {
         let slot = validate_plugin_id(id)?;
+        if slot.id == "audio-output" {
+            self.audio_out.stop();
+        }
         {
             let mut inner = self.lock();
             if let Some(mut child) = inner.children.remove(slot.id) {
                 let _ = child.kill();
                 let _ = child.wait();
-            }
-            if slot.id == "screen-mirror" {
-                let app_keys: Vec<String> = inner
-                    .children
-                    .keys()
-                    .filter(|k| k.starts_with("app:"))
-                    .cloned()
-                    .collect();
-                for k in app_keys {
-                    if let Some(mut child) = inner.children.remove(&k) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
             }
             Self::reap_finished(&mut inner);
         }
@@ -635,6 +593,7 @@ impl PluginManager {
     }
 
     pub fn stop_all(&self) {
+        self.audio_out.stop();
         let mut inner = self.lock();
         for (_, mut child) in inner.children.drain() {
             let _ = child.kill();
@@ -646,13 +605,15 @@ impl PluginManager {
         let mut inner = self.lock();
         Self::reap_finished(&mut inner);
         let has_scrcpy = find_scrcpy().is_some();
+        let audio_running = self.audio_out.is_running();
         CATALOG
             .iter()
             .map(|slot| {
                 let exe = binary_path_for(dir, slot.id);
                 let sidecar_present = exe.is_file();
                 let builtin_ready =
-                    matches!(slot.id, "telephony-sms" | "cloud-files") || has_scrcpy;
+                    matches!(slot.id, "audio-output" | "telephony-sms" | "cloud-files")
+                        || has_scrcpy;
                 let installed = sidecar_present || builtin_ready;
                 let version = if sidecar_present {
                     verify_sidecar_binary(&exe)
@@ -668,9 +629,11 @@ impl PluginManager {
                     alpn: slot.alpn.to_owned(),
                     installed,
                     enabled: inner.enabled.contains(slot.id),
-                    running: inner.children.contains_key(slot.id)
-                        || (slot.id == "screen-mirror"
-                            && inner.children.keys().any(|k| k.starts_with("app:"))),
+                    running: if slot.id == "audio-output" {
+                        audio_running
+                    } else {
+                        inner.children.contains_key(slot.id)
+                    },
                     peer_ready: inner.peer.ready_plugins.contains(slot.id),
                     pipe_name: pipe_name_for(slot.id),
                     summary: slot.summary.to_owned(),
@@ -782,13 +745,6 @@ impl PluginManager {
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
-            "apps_reply" if slot.id == "screen-mirror" => {
-                std::fs::create_dir_all(dir)?;
-                let capped: String = body.chars().take(48 * 1024).collect();
-                let tmp = dir.join("phone-apps.tsv.tmp");
-                std::fs::write(&tmp, capped)?;
-                std::fs::rename(&tmp, dir.join(PHONE_APPS_FILE))?;
-            }
             "state_reply" if matches!(slot.id, "remote-input" | "telephony-sms") => {
                 std::fs::create_dir_all(dir)?;
                 let capped: String = body.chars().take(16 * 1024).collect();
@@ -802,12 +758,9 @@ impl PluginManager {
             {
                 crate::remote_input::execute(act, &body)?;
             }
-            "start" | "mirror_screen_off" | "audio_only" | "camera_front" | "camera_back"
-            | "camera_back_torch" | "camera_back_nomic" => {
+            "start" | "camera_front" | "camera_back" | "camera_back_torch"
+            | "camera_back_nomic" => {
                 self.start_plugin_mode_payload(dir, slot.id, act, &body)?;
-            }
-            "launch_app" if slot.id == "screen-mirror" => {
-                self.start_plugin_mode_payload(dir, slot.id, "launch_app", &body)?;
             }
             "enable" => {
                 self.set_plugin_enabled(dir, slot.id, true)?;
@@ -930,13 +883,14 @@ mod tests {
     #[test]
     fn validates_plugin_ids_strictly() {
         assert_eq!(
-            validate_plugin_id("screen-mirror").unwrap().id,
-            "screen-mirror"
+            validate_plugin_id("audio-output").unwrap().id,
+            "audio-output"
         );
         assert_eq!(
             validate_plugin_id("virtual-webcam").unwrap().alpn,
             "conduit/plugin/virtual-webcam/1"
         );
+        assert!(validate_plugin_id("screen-mirror").is_err());
         assert!(validate_plugin_id("../evil").is_err());
         assert!(validate_plugin_id("unknown-slot").is_err());
         assert!(validate_plugin_id("").is_err());
@@ -949,10 +903,10 @@ mod tests {
             std::process::id(),
             now_ms()
         ));
-        let mgr = PluginManager::new(&dir, &["screen-mirror".to_owned()]);
+        let mgr = PluginManager::new(&dir, &["audio-output".to_owned()]);
         let plugins_text = std::fs::read_to_string(dir.join(PLUGINS_FILE)).unwrap();
-        assert!(plugins_text.contains("screen-mirror\tScreen Mirror & Audio\t"));
-        assert!(plugins_text.contains(r"\\.\pipe\Conduit.Plugin.screen-mirror.v1"));
+        assert!(plugins_text.contains("audio-output\tPhone as Audio Output\t"));
+        assert!(plugins_text.contains(r"\\.\pipe\Conduit.Plugin.audio-output.v1"));
 
         let peer_manifest = pb::CapabilityManifest {
             platform: "android".into(),
@@ -962,10 +916,10 @@ mod tests {
             capabilities: vec![
                 "clipboard.text".into(),
                 "elevated.sensitive_notifications".into(),
-                "plugin.screen-mirror".into(),
+                "plugin.audio-output".into(),
             ],
             plugins: vec![pb::PluginDescriptor {
-                id: "screen-mirror".into(),
+                id: "audio-output".into(),
                 installed: true,
                 enabled: true,
                 ..Default::default()
@@ -976,7 +930,7 @@ mod tests {
 
         let caps_text = std::fs::read_to_string(dir.join(CAPABILITIES_FILE)).unwrap();
         assert!(caps_text.contains("elevated.sensitive_notifications\tElevated\t1\t1\t"));
-        assert!(caps_text.contains("plugin.screen-mirror\tAdd-on\t1\t1\t"));
+        assert!(caps_text.contains("plugin.audio-output\tAdd-on\t1\t1\t"));
         assert_eq!(elevated::read_cached(&dir).mode, "shizuku");
         let _ = std::fs::remove_dir_all(&dir);
     }

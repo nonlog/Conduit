@@ -35,6 +35,8 @@ object Settings {
     private const val WALLPAPER_ACCENT = "wallpaper_accent"
     private const val MUTED_NOTIF_APPS = "muted_notif_apps"
     private const val ENABLED_ADDONS = "enabled_addons"
+    private const val CLIPBOARD_MODE_PREF = "clipboard_mode_pref"
+    internal val VALID_CLIPBOARD_MODES = setOf("auto", "lsposed", "elevated", "accessibility")
     internal const val MAX_MUTED_NOTIF_APPS = 256
     internal const val MAX_ENABLED_ADDONS = 16
 
@@ -80,8 +82,22 @@ object Settings {
         get() = wallpaperColors
         set(value) { wallpaperColors = value; save() }
 
+    /** Preferred clipboard background backend: auto, lsposed, elevated, or accessibility. */
+    var clipboardModePreference: String
+        get() = clipboardPrefState
+        set(value) {
+            val normalized = value.trim().lowercase().takeIf { it in VALID_CLIPBOARD_MODES } ?: "auto"
+            clipboardPrefState = normalized
+            clipboardPrefFast = normalized
+            save()
+        }
+
+    fun clipboardModePreferenceFast(): String = clipboardPrefFast
+
     private var appearanceMode by mutableStateOf("system")
     private var wallpaperColors by mutableStateOf(false)
+    private var clipboardPrefState by mutableStateOf("auto")
+    @Volatile private var clipboardPrefFast: String = "auto"
 
     /** Purely visual preference; the background companion service never renders glass. */
     var liquidGlassEnabled: Boolean
@@ -210,6 +226,9 @@ object Settings {
         wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
         mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
         enabledAddons = parseEnabledAddons(stored[ENABLED_ADDONS])
+        val clipPref = stored[CLIPBOARD_MODE_PREF]?.trim()?.lowercase()?.takeIf { it in VALID_CLIPBOARD_MODES } ?: "auto"
+        clipboardPrefState = clipPref
+        clipboardPrefFast = clipPref
         // Says what was restored, because a setting that silently fails to persist looks
         // exactly like one that was never toggled.
         Log.i(TAG, "settings loaded, hide=$hidden wanted=$wanted muted=${mutedAppsFast.size}")
@@ -231,6 +250,9 @@ object Settings {
         wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
         mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
         enabledAddons = parseEnabledAddons(stored[ENABLED_ADDONS])
+        val clipPref = stored[CLIPBOARD_MODE_PREF]?.trim()?.lowercase()?.takeIf { it in VALID_CLIPBOARD_MODES } ?: "auto"
+        clipboardPrefState = clipPref
+        clipboardPrefFast = clipPref
     }
 
     /**
@@ -248,7 +270,7 @@ object Settings {
             val muted = mutedAppsFast.sorted().joinToString(",")
             val addons = enabledAddonsFast.sorted().joinToString(",")
             File(files, FILE).writeText(
-                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$WALLPAPER_ACCENT=$wallpaperColors\n$MUTED_NOTIF_APPS=$muted\n$ENABLED_ADDONS=$addons\n",
+                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$WALLPAPER_ACCENT=$wallpaperColors\n$MUTED_NOTIF_APPS=$muted\n$ENABLED_ADDONS=$addons\n$CLIPBOARD_MODE_PREF=$clipboardPrefFast\n",
             )
         }.onFailure { Log.w(TAG, "could not save settings", it) }
     }

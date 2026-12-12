@@ -1,5 +1,4 @@
 use crate::bridge;
-use std::path::PathBuf;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum TimelineFilter {
@@ -53,59 +52,23 @@ pub struct TimelineEntry {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ShelfItem {
-    File(PathBuf),
-    Link(String),
-}
-
-impl ShelfItem {
-    pub fn label(&self) -> String {
-        match self {
-            Self::File(path) => path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| path.display().to_string()),
-            Self::Link(url) => url.clone(),
-        }
-    }
-
-    pub fn subtitle(&self) -> String {
-        match self {
-            Self::File(path) => {
-                if path.is_dir() {
-                    format!("Folder · {}", path.display())
-                } else {
-                    path.parent()
-                        .map(|p| p.display().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "File".into())
-                }
-            }
-            Self::Link(url) => {
-                if url.to_ascii_lowercase().starts_with("geo:") {
-                    "Map pin (geo:)".into()
-                } else {
-                    "Web link".into()
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PaletteAction {
     Navigate(&'static str),
+    OpenStudio(&'static str),
+    StartAudioOutput,
+    StopAudioOutput,
     SendFile,
     SendFolder,
     RingPhone,
     StopRingPhone,
     GrantElevated,
-    ToggleShelf,
     OpenReceivedFolder,
     ToggleConnection,
     RunDoctor,
     CheckUpdates,
+    SnapPhoto,
+    PhoneScreenshot,
+    MediaCommand(&'static str),
     OpenUrl(String),
 }
 
@@ -114,57 +77,9 @@ pub struct PaletteItem {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    pub keywords: String,
     pub shortcut: &'static str,
     pub action: PaletteAction,
-}
-
-pub fn is_supported_handoff_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("geo:") {
-        let body = &trimmed[4..];
-        let coords = body.split('?').next().unwrap_or_default();
-        let mut parts = coords.split(',');
-        let Some(lat) = parts.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
-            return false;
-        };
-        let Some(lon) = parts.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
-            return false;
-        };
-        return lat.is_finite()
-            && lon.is_finite()
-            && (-90.0..=90.0).contains(&lat)
-            && (-180.0..=180.0).contains(&lon);
-    }
-    url::Url::parse(trimmed).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
-}
-
-pub fn stage_files(items: &mut Vec<ShelfItem>, paths: &[PathBuf]) -> usize {
-    let mut added = 0usize;
-    for path in paths {
-        let candidate = ShelfItem::File(path.clone());
-        if !items.contains(&candidate) {
-            items.push(candidate);
-            added += 1;
-        }
-    }
-    added
-}
-
-pub fn stage_link(items: &mut Vec<ShelfItem>, raw: &str) -> Result<bool, String> {
-    let trimmed = raw.trim();
-    if !is_supported_handoff_url(trimmed) {
-        return Err("Enter a valid http://, https://, or geo: address.".into());
-    }
-    let candidate = ShelfItem::Link(trimmed.to_owned());
-    if items.contains(&candidate) {
-        return Ok(false);
-    }
-    items.push(candidate);
-    Ok(true)
 }
 
 pub fn battery_badge_text(battery: &bridge::BatteryStatus) -> Option<String> {
@@ -298,11 +213,16 @@ pub fn timeline_entries(
 
 pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
     let needle = query.trim().to_lowercase();
+    let audio_running = snap
+        .plugins
+        .iter()
+        .any(|p| p.id == "audio-output" && p.running);
     let mut items = vec![
         PaletteItem {
             id: "cmd-send-file".into(),
             title: "Send file to device".into(),
             subtitle: "Pick a file to transfer now".into(),
+            keywords: "file transfer share upload send".into(),
             shortcut: "",
             action: PaletteAction::SendFile,
         },
@@ -310,13 +230,113 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-send-folder".into(),
             title: "Send folder to device".into(),
             subtitle: "Archive and transfer a folder".into(),
+            keywords: "folder directory files transfer share".into(),
             shortcut: "",
             action: PaletteAction::SendFolder,
+        },
+        PaletteItem {
+            id: "cmd-audio-output".into(),
+            title: if audio_running {
+                "Stop PC audio on phone".into()
+            } else {
+                "Play PC audio on phone".into()
+            },
+            subtitle: "Stream this PC's sound to your phone speaker or headphones".into(),
+            keywords: "audio output speaker headphones sound music stream pc phone".into(),
+            shortcut: "",
+            action: if audio_running {
+                PaletteAction::StopAudioOutput
+            } else {
+                PaletteAction::StartAudioOutput
+            },
+        },
+        PaletteItem {
+            id: "cmd-studio-audio".into(),
+            title: "Audio Output · Companion studio".into(),
+            subtitle: "Configure Phone as Audio Output".into(),
+            keywords: "audio speaker sound mic output headphones extensions studio".into(),
+            shortcut: "",
+            action: PaletteAction::OpenStudio("audio"),
+        },
+        PaletteItem {
+            id: "cmd-studio-control".into(),
+            title: "Remote Control & Media · Companion studio".into(),
+            subtitle: "Control phone keyboard, trackpad, volume, ringer, and playback".into(),
+            keywords:
+                "control remote input keyboard mouse trackpad media volume torch flashlight ringer"
+                    .into(),
+            shortcut: "",
+            action: PaletteAction::OpenStudio("input"),
+        },
+        PaletteItem {
+            id: "cmd-studio-sms".into(),
+            title: "SMS & Calls · Companion studio".into(),
+            subtitle: "Send text messages and dial numbers from your PC".into(),
+            keywords: "sms text message messages call calls dial telephony phone".into(),
+            shortcut: "",
+            action: PaletteAction::OpenStudio("messages"),
+        },
+        PaletteItem {
+            id: "cmd-studio-camera".into(),
+            title: "Camera & Snap · Companion studio".into(),
+            subtitle: "Use phone camera or snap a photo directly to PC".into(),
+            keywords: "camera webcam video photo snap picture torch".into(),
+            shortcut: "",
+            action: PaletteAction::OpenStudio("camera"),
+        },
+        PaletteItem {
+            id: "cmd-studio-storage".into(),
+            title: "Browse Phone Storage · Companion studio".into(),
+            subtitle: "Explore folders and pull files from your phone".into(),
+            keywords: "files storage folders browse explorer cloud phone".into(),
+            shortcut: "",
+            action: PaletteAction::OpenStudio("storage"),
+        },
+        PaletteItem {
+            id: "cmd-media-play-pause".into(),
+            title: "Play / Pause phone media".into(),
+            subtitle: "Toggle media playback on the connected phone".into(),
+            keywords: "media music play pause audio control".into(),
+            shortcut: "",
+            action: PaletteAction::MediaCommand("play_pause"),
+        },
+        PaletteItem {
+            id: "cmd-vol-up".into(),
+            title: "Phone volume up".into(),
+            subtitle: "Raise media volume on the paired phone".into(),
+            keywords: "volume louder audio sound control".into(),
+            shortcut: "",
+            action: PaletteAction::MediaCommand("vol_up"),
+        },
+        PaletteItem {
+            id: "cmd-vol-down".into(),
+            title: "Phone volume down".into(),
+            subtitle: "Lower media volume on the paired phone".into(),
+            keywords: "volume quieter audio sound control".into(),
+            shortcut: "",
+            action: PaletteAction::MediaCommand("vol_down"),
+        },
+        PaletteItem {
+            id: "cmd-snap-photo".into(),
+            title: "Snap photo on phone".into(),
+            subtitle: "Open phone camera and sync the captured photo back to PC".into(),
+            keywords: "camera photo snap picture capture".into(),
+            shortcut: "",
+            action: PaletteAction::SnapPhoto,
+        },
+        PaletteItem {
+            id: "cmd-phone-screenshot".into(),
+            title: "Take phone screenshot".into(),
+            subtitle: "Capture the phone screen and sync it to PC".into(),
+            keywords: "screenshot screen capture image control".into(),
+            shortcut: "",
+            action: PaletteAction::PhoneScreenshot,
         },
         PaletteItem {
             id: "cmd-ring-phone".into(),
             title: "Find My Phone (Ring phone)".into(),
             subtitle: "Play an audible alarm on the paired phone".into(),
+            keywords: "find ring phone alarm locate sound control".into(),
             shortcut: "",
             action: PaletteAction::RingPhone,
         },
@@ -324,20 +344,15 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-stop-ring".into(),
             title: "Stop ringing phone".into(),
             subtitle: "Silence an active Find My Phone alarm".into(),
+            keywords: "stop silence quiet ring alarm phone".into(),
             shortcut: "",
             action: PaletteAction::StopRingPhone,
         },
         PaletteItem {
-            id: "cmd-toggle-shelf".into(),
-            title: "Toggle Slide-out Shelf".into(),
-            subtitle: "Stage files, folders, and links for batch send".into(),
-            shortcut: "Ctrl+Alt+S",
-            action: PaletteAction::ToggleShelf,
-        },
-        PaletteItem {
             id: "cmd-nav-extensions".into(),
             title: "Go to Extensions".into(),
-            subtitle: "Enhanced phone access and optional add-ons".into(),
+            subtitle: "Enhanced phone access and Companion studio".into(),
+            keywords: "extensions plugins addons studio audio camera sms control".into(),
             shortcut: "Ctrl+9",
             action: PaletteAction::Navigate("extensions"),
         },
@@ -345,6 +360,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-grant-elevated".into(),
             title: "Unlock Enhanced phone access".into(),
             subtitle: "Enable verification codes and background clipboard without root".into(),
+            keywords: "elevated enhanced shizuku sui otp clipboard permissions adb".into(),
             shortcut: "",
             action: PaletteAction::GrantElevated,
         },
@@ -352,6 +368,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-nav-timeline".into(),
             title: "Go to Timeline".into(),
             subtitle: "Unified searchable feed of notifications, transfers, and links".into(),
+            keywords: "timeline history activity feed search".into(),
             shortcut: "Ctrl+8",
             action: PaletteAction::Navigate("timeline"),
         },
@@ -359,6 +376,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-nav-overview".into(),
             title: "Go to Overview".into(),
             subtitle: "Connection summary, battery, and paired devices".into(),
+            keywords: "home overview status battery connection devices".into(),
             shortcut: "Ctrl+1",
             action: PaletteAction::Navigate("overview"),
         },
@@ -366,13 +384,15 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-nav-transfers".into(),
             title: "Go to Transfers".into(),
             subtitle: "Active and completed file transfers".into(),
+            keywords: "transfers files downloads uploads queue".into(),
             shortcut: "Ctrl+2",
             action: PaletteAction::Navigate("transfers"),
         },
         PaletteItem {
             id: "cmd-nav-notifications".into(),
             title: "Go to Notifications".into(),
-            subtitle: "Mirrored phone notifications".into(),
+            subtitle: "Mirrored phone notifications and verification codes".into(),
+            keywords: "notifications alerts otp sms messages reply".into(),
             shortcut: "Ctrl+3",
             action: PaletteAction::Navigate("notifications"),
         },
@@ -380,6 +400,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-nav-links".into(),
             title: "Go to Shared links".into(),
             subtitle: "Handoff URLs, maps, and video timestamps".into(),
+            keywords: "links urls browser handoff maps".into(),
             shortcut: "Ctrl+4",
             action: PaletteAction::Navigate("links"),
         },
@@ -387,6 +408,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-open-received".into(),
             title: "Open received files folder".into(),
             subtitle: "Show downloads in Explorer".into(),
+            keywords: "downloads received folder explorer files".into(),
             shortcut: "",
             action: PaletteAction::OpenReceivedFolder,
         },
@@ -398,6 +420,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
                 "Pause / Disconnect Conduit".into()
             },
             subtitle: "Toggle the active daemon connection".into(),
+            keywords: "connect disconnect pause resume network".into(),
             shortcut: "",
             action: PaletteAction::ToggleConnection,
         },
@@ -405,6 +428,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-doctor".into(),
             title: "Run Connection Doctor".into(),
             subtitle: "Inspect route, LAN, USB, and relay health".into(),
+            keywords: "doctor diagnostics troubleshoot network lan relay usb".into(),
             shortcut: "",
             action: PaletteAction::RunDoctor,
         },
@@ -412,6 +436,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-updates".into(),
             title: "Check for updates".into(),
             subtitle: "Query GitHub Releases for a newer version".into(),
+            keywords: "update upgrade release version".into(),
             shortcut: "",
             action: PaletteAction::CheckUpdates,
         },
@@ -419,6 +444,7 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-nav-pairing".into(),
             title: "Go to Pairing".into(),
             subtitle: "Pair a phone or another PC".into(),
+            keywords: "pair qr device phone computer".into(),
             shortcut: "Ctrl+5",
             action: PaletteAction::Navigate("pairing"),
         },
@@ -426,32 +452,78 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             id: "cmd-nav-settings".into(),
             title: "Go to Settings".into(),
             subtitle: "Relays, folders, notifications, and Windows integration".into(),
+            keywords: "settings preferences theme appearance relay folder autostart".into(),
             shortcut: "Ctrl+6",
             action: PaletteAction::Navigate("settings"),
         },
     ];
 
     if !needle.is_empty() {
-        for link in snap.links.iter().take(6) {
+        for link in &snap.links {
             items.push(PaletteItem {
                 id: format!("cmd-link-{}", link.id),
                 title: format!("Open: {}", link.title),
                 subtitle: link.url.clone(),
+                keywords: format!("link url {}", link.source),
                 shortcut: "",
                 action: PaletteAction::OpenUrl(link.url.clone()),
             });
         }
+        for n in snap.notifications.iter().take(24) {
+            let title = if !n.title.is_empty() {
+                &n.title
+            } else {
+                &n.app
+            };
+            items.push(PaletteItem {
+                id: format!("cmd-notif-{}", n.id),
+                title: format!("Notification · {}: {}", n.app, title),
+                subtitle: n.body.clone(),
+                keywords: format!("notification {} {}", n.app, n.package),
+                shortcut: "",
+                action: PaletteAction::Navigate("notifications"),
+            });
+        }
+        for t in snap.transfers.iter().take(24) {
+            items.push(PaletteItem {
+                id: format!("cmd-transfer-{}", t.id),
+                title: format!("Transfer · {}", t.name),
+                subtitle: format!("{} · {}", t.direction, t.state),
+                keywords: format!("file transfer {} {}", t.direction, t.detail),
+                shortcut: "",
+                action: PaletteAction::Navigate("transfers"),
+            });
+        }
     }
 
-    items
+    let tokens: Vec<&str> = needle.split_whitespace().collect();
+    let mut matched: Vec<(u8, PaletteItem)> = items
         .into_iter()
-        .filter(|item| {
-            needle.is_empty()
-                || item.title.to_lowercase().contains(&needle)
-                || item.subtitle.to_lowercase().contains(&needle)
+        .filter_map(|item| {
+            if tokens.is_empty() {
+                return Some((0, item));
+            }
+            let title_l = item.title.to_lowercase();
+            let sub_l = item.subtitle.to_lowercase();
+            let kw_l = item.keywords.to_lowercase();
+            let all_hit = tokens
+                .iter()
+                .all(|tok| title_l.contains(tok) || sub_l.contains(tok) || kw_l.contains(tok));
+            if !all_hit {
+                return None;
+            }
+            let rank = if tokens.iter().all(|tok| title_l.contains(tok)) {
+                0
+            } else if tokens.iter().all(|tok| sub_l.contains(tok)) {
+                1
+            } else {
+                2
+            };
+            Some((rank, item))
         })
-        .take(10)
-        .collect()
+        .collect();
+    matched.sort_by_key(|(rank, _)| *rank);
+    matched.into_iter().map(|(_, item)| item).take(10).collect()
 }
 
 #[cfg(test)]
@@ -502,22 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn shelf_stages_deduplicates_and_validates_files_and_links() {
-        let mut items = Vec::new();
-        let added = stage_files(
-            &mut items,
-            &[PathBuf::from("a.txt"), PathBuf::from("a.txt")],
-        );
-        assert_eq!(added, 1);
-        assert_eq!(items.len(), 1);
-        assert!(stage_link(&mut items, "https://example.com/watch?t=90").unwrap());
-        assert!(!stage_link(&mut items, "https://example.com/watch?t=90").unwrap());
-        assert!(stage_link(&mut items, "geo:35.6812,139.7671?q=Tokyo").unwrap());
-        assert!(stage_link(&mut items, "javascript:alert(1)").is_err());
-        assert_eq!(items.len(), 3);
-    }
-
-    #[test]
     fn timeline_aggregates_and_filters_entries() {
         let mut snap = bridge::Snapshot::default();
         snap.notifications.push(bridge::Notification {
@@ -555,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn command_palette_filters_commands_and_matching_links() {
+    fn command_palette_matches_audio_control_sms_and_live_items() {
         let mut snap = bridge::Snapshot::default();
         snap.links.push(bridge::SharedLink {
             id: "l1".into(),
@@ -564,12 +620,43 @@ mod tests {
             url: "https://doc.rust-lang.org".into(),
             source: "Phone".into(),
         });
+        snap.notifications.push(bridge::Notification {
+            id: "n1".into(),
+            timestamp_ms: 2000,
+            app: "Messages".into(),
+            title: "Bank OTP".into(),
+            body: "Your code is 482910".into(),
+            ..Default::default()
+        });
         let ring = palette_items("ring", &snap);
         assert!(ring.iter().any(|i| i.action == PaletteAction::RingPhone));
+        let audio = palette_items("audio", &snap);
+        assert!(
+            audio
+                .iter()
+                .any(|i| i.action == PaletteAction::StartAudioOutput)
+        );
+        let control = palette_items("control", &snap);
+        assert!(
+            control
+                .iter()
+                .any(|i| i.action == PaletteAction::OpenStudio("input"))
+        );
+        let sms = palette_items("sms", &snap);
+        assert!(
+            sms.iter()
+                .any(|i| i.action == PaletteAction::OpenStudio("messages"))
+        );
         let docs = palette_items("rust-lang", &snap);
         assert!(
             docs.iter()
                 .any(|i| matches!(&i.action, PaletteAction::OpenUrl(u) if u.contains("rust-lang")))
+        );
+        let notif = palette_items("482910", &snap);
+        assert!(
+            notif
+                .iter()
+                .any(|i| i.action == PaletteAction::Navigate("notifications"))
         );
     }
 }

@@ -12,10 +12,11 @@ import android.util.Log
 private const val TAG = "conduit.screenshot"
 
 /**
- * The target OnePlus/ColorOS device publishes screenshots here. Keep this narrow rather than
+ * Standard Android & OEM screenshot directories. Keep this narrow rather than
  * treating every image whose name happens to contain "Screenshot" as a capture.
  */
 private const val PATH = "Pictures/Screenshots/%"
+private const val DCIM_PATH = "DCIM/Screenshots/%"
 private const val NAME_PREFIX = "Screenshot_"
 
 /**
@@ -90,18 +91,24 @@ class Screenshots(private val context: Context, private val links: () -> List<Li
             arrayOf(
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.DATE_TAKEN,
             ),
-            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND " +
+            "(${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?) AND " +
                 "${MediaStore.Images.Media.DATE_ADDED} > ? AND " +
                 "${MediaStore.Images.Media._ID} > ?",
-            arrayOf(PATH, since.toString(), lastId.toString()),
+            arrayOf(PATH, DCIM_PATH, since.toString(), lastId.toString()),
             // Oldest first so a burst is drained rather than collapsed to its last row.
             "${MediaStore.Images.Media._ID} ASC",
         )?.use { cursor ->
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(0)
                 val name = cursor.getString(1).orEmpty()
-                if (!name.startsWith(NAME_PREFIX)) continue
+                val relPath = cursor.getString(2).orEmpty()
+                val dateAdded = cursor.getLong(3)
+                val dateTaken = if (cursor.isNull(4)) null else cursor.getLong(4)
+                if (!isNewScreenshot(relPath, name, dateAdded, dateTaken, since)) continue
                 return@use id to ContentUris.withAppendedId(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                     id,
@@ -110,4 +117,30 @@ class Screenshots(private val context: Context, private val links: () -> List<Li
             null
         }
     }.onFailure { Log.w(TAG, "could not query screenshots", it) }.getOrNull()
+
+    companion object {
+        internal const val CAPTURE_CLOCK_SKEW_SECS = 30L
+
+        internal fun isNewScreenshot(
+            relativePath: String?,
+            displayName: String?,
+            dateAddedSec: Long,
+            dateTakenMs: Long?,
+            sinceSec: Long,
+        ): Boolean {
+            val norm = relativePath?.replace('\\', '/').orEmpty()
+            val inDir =
+                norm.startsWith("Pictures/Screenshots/", ignoreCase = true) ||
+                    norm.startsWith("DCIM/Screenshots/", ignoreCase = true)
+            if (!inDir) return false
+            val name = displayName.orEmpty()
+            if (!name.startsWith(NAME_PREFIX, ignoreCase = true)) return false
+            if (dateAddedSec <= sinceSec) return false
+            if (dateTakenMs != null && dateTakenMs > 0L) {
+                val minTakenMs = (sinceSec - CAPTURE_CLOCK_SKEW_SECS).coerceAtLeast(0L) * 1000L
+                if (dateTakenMs < minTakenMs) return false
+            }
+            return true
+        }
+    }
 }

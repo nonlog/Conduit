@@ -17,18 +17,24 @@ internal fun selectClipboardSyncMode(
     lsposedActive: Boolean,
     accessibilityEnabled: Boolean,
     elevatedAppOpGranted: Boolean = false,
+    preference: String = "auto",
 ): ClipboardSyncMode =
-    when {
-        lsposedActive -> ClipboardSyncMode.Lsposed
-        elevatedAppOpGranted -> ClipboardSyncMode.Elevated
-        accessibilityEnabled -> ClipboardSyncMode.Accessibility
-        else -> ClipboardSyncMode.Unavailable
+    when (preference.trim().lowercase()) {
+        "lsposed" -> if (lsposedActive) ClipboardSyncMode.Lsposed else ClipboardSyncMode.Unavailable
+        "elevated" -> if (elevatedAppOpGranted) ClipboardSyncMode.Elevated else ClipboardSyncMode.Unavailable
+        "accessibility" -> if (accessibilityEnabled) ClipboardSyncMode.Accessibility else ClipboardSyncMode.Unavailable
+        else -> when {
+            lsposedActive -> ClipboardSyncMode.Lsposed
+            elevatedAppOpGranted -> ClipboardSyncMode.Elevated
+            accessibilityEnabled -> ClipboardSyncMode.Accessibility
+            else -> ClipboardSyncMode.Unavailable
+        }
     }
 
 /**
  * Runtime clipboard-access capability. LSPosed replaces only [isLsposedActive] in Conduit's own
  * process; non-root installs prefer Elevated AppOp (`READ_CLIPBOARD_IN_BACKGROUND`) when granted
- * via ADB/Shizuku and fall back to Accessibility otherwise.
+ * via Sui/Shizuku/ADB and fall back to Accessibility otherwise.
  */
 internal object ClipboardAccess {
     @Volatile
@@ -51,10 +57,19 @@ internal object ClipboardAccess {
             .any { it == expected }
     }
 
-    fun mode(context: Context): ClipboardSyncMode =
+    fun mode(context: Context, preference: String = Settings.clipboardModePreferenceFast()): ClipboardSyncMode =
         selectClipboardSyncMode(
             lsposedActive = isLsposedActive(),
             accessibilityEnabled = isAccessibilityEnabled(context),
             elevatedAppOpGranted = ElevatedMode.hasBackgroundClipboardOp(context),
+            preference = preference,
         )
+
+    /** True only when Accessibility is the active clipboard sync backend. */
+    fun shouldUseAccessibilityCompatibility(context: Context): Boolean {
+        val pref = Settings.clipboardModePreferenceFast()
+        if (pref == "lsposed" || pref == "elevated") return false
+        if (pref == "accessibility") return true
+        return !isLsposedActive() && !ElevatedMode.hasBackgroundClipboardOp(context)
+    }
 }

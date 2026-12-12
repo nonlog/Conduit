@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.conduit.sync.proto.AudioPcm
 import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.ClipImageChunk
 import com.conduit.sync.proto.ClipImageHeader
@@ -1302,6 +1303,11 @@ class Link(
 
             Kind.PLUGIN_CONTROL -> {
                 events.onPluginControl(PluginControl.parseFrom(envelope.payload))
+            }
+
+            Kind.AUDIO_PCM -> {
+                val frame = AudioPcm.parseFrom(envelope.payload)
+                AudioOutputPlayer.write(frame.sampleRate, frame.channels, frame.pcm16.toByteArray())
             }
 
             else -> {
