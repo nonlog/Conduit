@@ -350,6 +350,9 @@ class Link(
     val physicallyBoundNetwork: Network?
         get() = current?.takeIf { it.physicallyBound && !it.socket.isClosed }?.network
 
+    val hasAuthenticatedSession: Boolean
+        get() = current?.let { it.authenticated && usable(it) } == true
+
     private fun usable(owner: Connection): Boolean = current === owner && !owner.socket.isClosed && owner.live != null
 
     private fun report(upload: Upload) {
@@ -818,7 +821,10 @@ class Link(
         runCatching { owner.socket.close() }
     }
 
-    fun sendText(text: String) {
+    fun sendText(
+        text: String,
+        reportOffline: Boolean = false,
+    ) {
         val clip =
             ClipText
                 .newBuilder()
@@ -826,7 +832,7 @@ class Link(
                 .setMime("text/plain")
                 .setTimestampMs(System.currentTimeMillis())
                 .build()
-        send(Kind.CLIP_TEXT, clip.toByteArray(), "clip")
+        send(Kind.CLIP_TEXT, clip.toByteArray(), "clip", reportOffline = reportOffline)
     }
 
     fun sendSharedUrl(
@@ -861,7 +867,7 @@ class Link(
                 .setSourcePlatform("android")
                 .setTimestampMs(System.currentTimeMillis())
                 .build()
-        send(Kind.UPDATE_HINT, hint.toByteArray(), "update hint")
+        send(Kind.UPDATE_HINT, hint.toByteArray(), "update hint", reportOffline = false)
     }
 
     fun sendDeviceBattery(
@@ -879,7 +885,7 @@ class Link(
                 .setTemperatureTenthsC(temperatureTenthsC)
                 .setTimestampMs(System.currentTimeMillis())
                 .build()
-        send(Kind.DEVICE_BATTERY, msg.toByteArray(), "device battery")
+        send(Kind.DEVICE_BATTERY, msg.toByteArray(), "device battery", reportOffline = false)
     }
 
     fun sendDeviceRing(
@@ -908,8 +914,11 @@ class Link(
         }
     }
 
-    fun sendPluginControl(msg: PluginControl) {
-        send(Kind.PLUGIN_CONTROL, msg.toByteArray(), "add-on control")
+    fun sendPluginControl(
+        msg: PluginControl,
+        reportOffline: Boolean = false,
+    ) {
+        send(Kind.PLUGIN_CONTROL, msg.toByteArray(), "add-on control", reportOffline = reportOffline)
     }
 
     /** The phone owns the roster; a desktop only ever receives it on this authenticated channel. */
@@ -926,22 +935,24 @@ class Link(
         kind: Kind,
         payload: ByteArray,
         what: String,
-    ) = send(kind, what) { payload }
+        reportOffline: Boolean = true,
+    ) = send(kind, what, reportOffline) { payload }
 
     fun send(
         kind: Kind,
         what: String,
+        reportOffline: Boolean = true,
         build: () -> ByteArray,
     ) {
         val owner = current?.takeIf { it.authenticated && usable(it) }
         if (owner == null) {
-            events.onSendRejected("$what: desktop is offline")
+            if (reportOffline) events.onSendRejected("$what: desktop is offline")
             return
         }
         control(owner) { live ->
             val payload =
                 runCatching { build() }.getOrElse {
-                    events.onSendRejected("$what could not be prepared")
+                    if (reportOffline) events.onSendRejected("$what could not be prepared")
                     return@control
                 }
             if (usable(owner)) live.send(kind, payload)

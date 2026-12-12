@@ -577,6 +577,36 @@ impl Ui {
         });
     }
 
+    fn operation_direct(
+        &mut self,
+        success: &'static str,
+        task: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let handle = HANDLE.get().cloned();
+        std::thread::spawn(move || {
+            let result = task();
+            let next = bridge::snapshot();
+            if let Some(handle) = handle {
+                handle.update(move |ui, _| {
+                    ui.sync(next);
+                    ui.busy = false;
+                    match result {
+                        Ok(()) => {
+                            ui.show_notice(success, NoticeKind::Success);
+                        }
+                        Err(error) => {
+                            ui.show_notice(error, NoticeKind::Error);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     fn navigate(&mut self, page: Page) {
         if self.page != page {
             self.search.replace_text("");
@@ -714,12 +744,12 @@ impl Ui {
     }
 
     fn peer_command(&mut self, action: &'static str, id: String) {
-        let (message, success) = match action {
-            "select" => ("Updating send target", "Send target updated"),
-            "connect" => ("Connecting computer", "Computer connection enabled"),
-            _ => ("Disconnecting computer", "Computer disconnected"),
+        let success = match action {
+            "select" => "Send target updated",
+            "connect" => "Computer connection enabled",
+            _ => "Computer disconnected",
         };
-        self.operation_as(message, success, move || {
+        self.operation_direct(success, move || {
             bridge::daemon_command(&["peer", action, &id]).map(|_| ())
         });
     }
@@ -846,11 +876,7 @@ impl Ui {
     }
 
     fn clear_usb_tunnel(&mut self) {
-        self.operation_as(
-            "Disconnecting USB link",
-            "USB cable link disconnected",
-            || bridge::usb_clear(),
-        );
+        self.operation_direct("USB cable link disconnected", || bridge::usb_clear());
     }
 
     fn check_updates(&mut self) {
@@ -875,14 +901,6 @@ impl Ui {
         }
         let enable = self.snap.connection.paused;
         self.link_busy = true;
-        let ticket = self.show_notice(
-            if enable {
-                "Resuming connection..."
-            } else {
-                "Disconnecting..."
-            },
-            NoticeKind::Progress,
-        );
         let handle = HANDLE.get().cloned();
         std::thread::spawn(move || {
             let result =
@@ -897,7 +915,14 @@ impl Ui {
                     } else {
                         "Disconnected. Pairing is preserved; connect to resume."
                     };
-                    ui.complete_notice(ticket, result.map(|_| ()), success);
+                    match result {
+                        Ok(_) => {
+                            ui.show_notice(success, NoticeKind::Success);
+                        }
+                        Err(error) => {
+                            ui.show_notice(error, NoticeKind::Error);
+                        }
+                    }
                 });
             }
         });
@@ -2756,30 +2781,36 @@ fn notifications(ui: &Ui, paint: Paint) -> El {
         return list;
     }
     let mut day = String::new();
+    let mut day_counts = std::collections::BTreeMap::<String, usize>::new();
     for notification in records {
         let stamp = notification_time::format(notification.timestamp_ms);
         if day != stamp.day_key {
             day = stamp.day_key.clone();
+            let occurrence = {
+                let count = day_counts.entry(day.clone()).or_insert(0);
+                *count += 1;
+                *count
+            };
+            let header_key = if occurrence == 1 {
+                format!("notification-day-{day}")
+            } else {
+                format!("notification-day-{day}-{occurrence}")
+            };
             list = list.child(
-                row()
-                    .key(format!("notification-day-{day}"))
-                    .w_full()
-                    .h(26.0)
-                    .center_y()
-                    .child(
-                        row()
-                            .h(22.0)
-                            .px(10.0)
-                            .radius(7.0)
-                            .continuous_corners()
-                            .fill(paint.inset)
-                            .center()
-                            .child(
-                                text(stamp.day.clone())
-                                    .font(rune::TextStyle::new(11.0, 580.0))
-                                    .color(paint.subdued),
-                            ),
-                    ),
+                row().key(header_key).w_full().h(26.0).center_y().child(
+                    row()
+                        .h(22.0)
+                        .px(10.0)
+                        .radius(7.0)
+                        .continuous_corners()
+                        .fill(paint.inset)
+                        .center()
+                        .child(
+                            text(stamp.day.clone())
+                                .font(rune::TextStyle::new(11.0, 580.0))
+                                .color(paint.subdued),
+                        ),
+                ),
             );
         }
         list = list.child(notification_card(ui, notification, paint));
@@ -9179,9 +9210,12 @@ mod tests {
                 .expect(&thumb_key);
             assert!(thumb.rect[3] >= 30.0 && thumb.rect[3] < track.rect[3]);
             let x = track.rect[0] + track.rect[2] * 0.5;
+            let y_start = thumb.rect[1] + (thumb.rect[3] * 0.5).min(12.0);
             let y_bottom = track.rect[1] + track.rect[3] - 4.0;
-            p_rt.pointer_down(x, y_bottom);
+            p_rt.pointer_down(x, y_start);
+            p_rt.pointer_move(x, y_bottom);
             p_rt.pointer_up(x, y_bottom);
+            p_rt.frame(1.0 / 60.0);
             p_rt.frame(1.0 / 60.0);
             let moved_thumb = p_rt
                 .elements()

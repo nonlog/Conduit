@@ -203,6 +203,11 @@ internal fun decideNotificationDelivery(
  * Everything is edge-triggered by the platform callbacks. No polling, no timer, and no
  * call to `getActiveNotifications`, which would be a binder round trip per event.
  */
+internal fun shouldForwardNotificationRemoval(
+    ownPackage: String,
+    removedPackage: String,
+): Boolean = removedPackage.isNotEmpty() && removedPackage != ownPackage
+
 class NotificationRelay : NotificationListenerService() {
 
     companion object {
@@ -550,7 +555,7 @@ class NotificationRelay : NotificationListenerService() {
                     .setProgressStatus(snapshot.progressStatus)
                     .build()
                     .toByteArray()
-                targets.forEach { (_, link) -> link.send(Kind.NOTIF_UPDATE, updatePayload, "notif update") }
+                targets.forEach { (_, link) -> link.send(Kind.NOTIF_UPDATE, updatePayload, "notif update", reportOffline = false) }
                 return
             }
             DeliveryPlan.SEND_NEW, DeliveryPlan.SEND_NEW_SILENT -> {
@@ -568,7 +573,7 @@ class NotificationRelay : NotificationListenerService() {
         // Keep the platform callback short. PackageManager/Icon loading and PNG encoding can
         // block while the phone is dozing, and NotificationListenerService callbacks run on the
         // main thread. Link builds this payload on its existing serialized sender thread.
-        for ((desktopId, link) in targets) link.send(Kind.NOTIF_NEW, "notif") {
+        for ((desktopId, link) in targets) link.send(Kind.NOTIF_NEW, "notif", reportOffline = false) {
             val new = NotifNew.newBuilder()
                 .setKey(key)
                 .setPackage(packageName)
@@ -604,6 +609,7 @@ class NotificationRelay : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        if (!shouldForwardNotificationRemoval(packageName, sbn.packageName)) return
         // Removed unconditionally: a key we never posted is absent anyway, and letting
         // the desktop hide a toast it does not have is harmless.
         posted.remove(sbn.key)
@@ -618,7 +624,7 @@ class NotificationRelay : NotificationListenerService() {
         if (targets.isEmpty()) return
         val remove = NotifRemove.newBuilder()
             .setKey(sbn.key).setTag(sbn.tag.orEmpty()).setPackage(sbn.packageName).build()
-        targets.forEach { (_, link) -> link.send(Kind.NOTIF_REMOVE, remove.toByteArray(), "notif remove") }
+        targets.forEach { (_, link) -> link.send(Kind.NOTIF_REMOVE, remove.toByteArray(), "notif remove", reportOffline = false) }
     }
 
     override fun onDestroy() {
