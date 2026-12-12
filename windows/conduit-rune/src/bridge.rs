@@ -1902,7 +1902,8 @@ fn known_downloads_dir() -> Option<PathBuf> {
     use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
 
     let mut raw: *mut u16 = std::ptr::null_mut();
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw) };
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw) };
     if hr != 0 || raw.is_null() {
         return None;
     }
@@ -2409,7 +2410,12 @@ mod downloads_dir_tests {
 
     #[test]
     fn known_downloads_dir_resolves_existing_folder() {
-        let dir = known_downloads_dir().expect("SHGetKnownFolderPath(FOLDERID_Downloads) should resolve");
-        assert!(dir.is_dir(), "resolved downloads dir should exist: {}", dir.display());
+        let dir =
+            known_downloads_dir().expect("SHGetKnownFolderPath(FOLDERID_Downloads) should resolve");
+        assert!(
+            dir.is_dir(),
+            "resolved downloads dir should exist: {}",
+            dir.display()
+        );
     }
 }
