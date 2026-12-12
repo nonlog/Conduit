@@ -83,16 +83,17 @@ internal fun ExpressiveDeviceCard(
     val paired = pairedDeviceId != null
     val linked = state == LinkState.Connected
     val requested = isLinkRequestedState(state)
+    val connecting = paired && requested && !linked && !pairing
     val online = devices.count { it.state == LinkState.Connected }
     val allPaused = devices.isNotEmpty() && devices.all { it.state == LinkState.Paused }
     val stateLabel =
         when {
-            pairing -> "Pairing"
+            pairing -> "Pairing…"
             devices.size > 1 && online > 0 -> "Linked · $online/${devices.size}"
             allPaused -> "Paused"
             !paired -> "Not paired"
             linked -> "Linked"
-            requested -> "Connecting"
+            connecting -> "Connecting…"
             else -> "Not connected"
         }
     val cleanPath = cleanRouteLabel(path)
@@ -155,7 +156,7 @@ internal fun ExpressiveDeviceCard(
                             style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.weight(1f),
                         )
-                        StatusPill(stateLabel, active = linked, showDot = true)
+                        StatusPill(stateLabel, active = linked || connecting, showDot = !connecting, loading = connecting)
                     }
                     Row(
                         Modifier.fillMaxWidth(),
@@ -191,7 +192,13 @@ internal fun ExpressiveDeviceCard(
                                 when {
                                     allPaused -> "Paused"
                                     linked -> ""
-                                    pairing -> "Pairing"
+                                    pairing -> "Pairing…"
+                                    connecting ->
+                                        if (cleanPath.isNotEmpty()) {
+                                            "Connecting via $cleanPath…"
+                                        } else {
+                                            "Connecting to desktop…"
+                                        }
                                     paired -> "Offline"
                                     else -> "Tap + to pair"
                                 }
@@ -274,7 +281,28 @@ internal fun ExpressiveDeviceCard(
                                     contentColor = toggleContent,
                                 ),
                         ) {
-                            Box(Modifier.graphicsLayer { rotationZ = -toggleProgress * 40f }) {
+                            Box(
+                                Modifier.graphicsLayer { rotationZ = -toggleProgress * 40f },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (connecting) {
+                                    if (motion) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(46.dp),
+                                            strokeWidth = 2.5.dp,
+                                            color = toggleContent.copy(alpha = 0.72f),
+                                            trackColor = toggleContent.copy(alpha = 0.16f),
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(
+                                            progress = { 0.65f },
+                                            modifier = Modifier.size(46.dp),
+                                            strokeWidth = 2.5.dp,
+                                            color = toggleContent.copy(alpha = 0.72f),
+                                            trackColor = toggleContent.copy(alpha = 0.16f),
+                                        )
+                                    }
+                                }
                                 Crossfade(
                                     targetState =
                                         when {
@@ -289,10 +317,26 @@ internal fun ExpressiveDeviceCard(
                                     Icon(
                                         painterResource(glyph),
                                         contentDescription = null,
-                                        modifier = Modifier.size(25.dp),
+                                        modifier = Modifier.size(if (connecting) 20.dp else 25.dp),
                                     )
                                 }
                             }
+                        }
+                    }
+                    if (connecting) {
+                        if (motion) {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                                color = c.primary,
+                                trackColor = ExpressiveSurface.pillNeutral(),
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { 0.45f },
+                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                                color = c.primary,
+                                trackColor = ExpressiveSurface.pillNeutral(),
+                            )
                         }
                     }
                 }
@@ -465,6 +509,9 @@ private fun ExpressiveComputerRow(
                             connected ->
                                 "Connected" +
                                     routeClean.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                            isLinkRequestedState(device.state) ->
+                                "Connecting…" +
+                                    routeClean.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                             else -> "Offline"
                         },
                     style = MaterialTheme.typography.bodySmall,
@@ -526,6 +573,7 @@ internal fun StatusPill(
     text: String,
     active: Boolean = false,
     showDot: Boolean = false,
+    loading: Boolean = false,
 ) {
     val c = MaterialTheme.colorScheme
     val motion = LocalConduitMotion.current
@@ -546,7 +594,22 @@ internal fun StatusPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (showDot) {
+            if (loading) {
+                if (motion) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(11.dp),
+                        strokeWidth = 1.6.dp,
+                        color = if (active) c.primary else contentColor,
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        progress = { 0.65f },
+                        modifier = Modifier.size(11.dp),
+                        strokeWidth = 1.6.dp,
+                        color = if (active) c.primary else contentColor,
+                    )
+                }
+            } else if (showDot) {
                 Box(
                     Modifier
                         .size(6.dp)

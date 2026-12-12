@@ -312,7 +312,12 @@ class MainActivity : ComponentActivity() {
                     oplusAppFreezeSupported = oplusAppFreezeSupported,
                     onRequestBatteryOptimization = ::requestBatteryOptimization,
                     onOpenOplusFreezeSettings = ::openOplusFreezeSettings,
-                    onConnect = { send(ACTION_CONNECT) },
+                    onConnect = {
+                        if (LinkStatus.pairedDeviceId != null && LinkStatus.state != LinkState.Connected) {
+                            LinkStatus.state = LinkState.Discovering
+                        }
+                        send(ACTION_CONNECT)
+                    },
                     onDisconnect = { send(ACTION_DISCONNECT) },
                     onPair = ::sendPair,
                     onScanPairQr = ::scanPairingQr,
@@ -2195,6 +2200,7 @@ private fun DeviceManagementCard(
                                 when {
                                     paused -> "Paused"
                                     connected -> "Connected"
+                                    isLinkRequestedState(device.state) -> "Connecting…"
                                     else -> "Offline"
                                 } +
                                 routeClean
@@ -2203,15 +2209,18 @@ private fun DeviceManagementCard(
                                     .orEmpty(),
                         onClick = { onSelectDevice(device.id) },
                         trailing = {
+                            val rowConnecting = !paused && !connected && isLinkRequestedState(device.state)
                             StatusPill(
                                 text =
                                     when {
                                         paused -> "Paused"
                                         connected -> "Online"
+                                        rowConnecting -> "Connecting…"
                                         else -> "Offline"
                                     },
-                                active = connected,
+                                active = connected || rowConnecting,
                                 showDot = connected,
+                                loading = rowConnecting,
                             )
                         },
                     )

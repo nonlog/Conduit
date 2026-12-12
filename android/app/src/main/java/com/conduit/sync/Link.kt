@@ -69,7 +69,8 @@ private const val RELAY_PARK_READ_DEADLINE_MS = 0
 internal fun initialReadDeadlineMs(rendezvous: String?): Int = if (rendezvous == null) READ_DEADLINE_MS else RELAY_PARK_READ_DEADLINE_MS
 
 private const val CONNECT_TIMEOUT_MS = 5_000
-private const val IROH_CONNECT_TIMEOUT_MS = 20_000
+private const val LAN_CONNECT_TIMEOUT_MS = 1_800
+private const val IROH_CONNECT_TIMEOUT_MS = 12_000
 
 /** A hostname, not an essay. Long enough for any real machine name. */
 private const val PEER_NAME_MAX = 64
@@ -1035,7 +1036,12 @@ class Link(
                 sock.tcpNoDelay = true
                 sock.keepAlive = true
                 sock.soTimeout = initialReadDeadlineMs(rendezvous)
-                val connectTimeout = if (rendezvous == null && irohPeerId == null && target.address?.isLoopbackAddress == true) 1_200 else CONNECT_TIMEOUT_MS
+                val connectTimeout =
+                    when {
+                        rendezvous == null && irohPeerId == null && target.address?.isLoopbackAddress == true -> 1_200
+                        rendezvous == null && irohPeerId == null -> LAN_CONNECT_TIMEOUT_MS
+                        else -> CONNECT_TIMEOUT_MS
+                    }
                 sock.connect(target, connectTimeout)
                 if (rendezvous != null) {
                     sock.getOutputStream().apply {

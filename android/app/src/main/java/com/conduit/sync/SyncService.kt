@@ -557,6 +557,8 @@ class SyncService : Service() {
      * thread.
      */
     private var retryMs = RETRY_MIN_MS
+    private var lanHintAttemptNetwork: Network? = null
+    private var immediateRedialOnIdle = false
 
     /**
      * `uptimeMillis` matches Handler's delayed-callback clock and excludes deep sleep. Recovery
@@ -630,6 +632,7 @@ class SyncService : Service() {
                     networkUp = true
                     if (previousDefault != null && previousDefault != net) {
                         consecutiveShortSessions = 0
+                        IrohBridge.networkChanged()
                     }
                     cancelRetry()
                     // onAvailable can repeat the current default. Only a new default
@@ -650,8 +653,11 @@ class SyncService : Service() {
                         Log.i(TAG, "default network changed $previousDefault -> $net; reconnecting on the new route")
                         relayLanRecheckDone = false
                         deferredLanHandoff = null
+                        lanHintAttemptNetwork = null
+                        immediateRedialOnIdle = false
                         discovery.stop()
                         link.disconnect()
+                        redial(net)
                     } else if (LinkStatus.state == LinkState.Connected) {
                         maybeRecheckLanAfterRelay(net)
                     } else if (pairingActive()) {
@@ -678,9 +684,12 @@ class SyncService : Service() {
                     // A Relay socket is bound to the vanished system route even if some
                     // alternate network is already up; otherwise it may look connected for
                     // ten minutes. Keep an independently bound physical LAN stream intact.
+                    IrohBridge.networkChanged()
                     if (!isLocalUnboundDirectSession() && (link.boundNetwork == null || link.isBoundTo(net) || !networkUp)) {
                         Log.i(TAG, "default network lost: $net; closing obsolete session")
                         relayLanRecheckDone = false
+                        lanHintAttemptNetwork = null
+                        if (networkUp) immediateRedialOnIdle = true
                         main.removeCallbacks(retry)
                         link.disconnect()
                     }
@@ -724,14 +733,17 @@ class SyncService : Service() {
                     if (deferredLanHandoff?.network == net) deferredLanHandoff = null
                     networkUp = connectivity.activeNetwork != null || physicalLanNetwork() != null
                     Log.i(TAG, "physical LAN lost: $net")
+                    IrohBridge.networkChanged()
                     if (link.isBoundTo(net) ||
                         shouldReconnectRelayForPhysicalLanLoss(
                             lostKnownLan = wasKnownLan,
-                            relaySocketActive = relayAttempt != null && link.hasOpenSocket && link.boundNetwork == null,
+                            relaySocketActive = (relayAttempt != null || irohAttempted) && link.hasOpenSocket && link.boundNetwork == null,
                             relayNetworkClass = relayNetworkClass,
                         )
                     ) {
                         Log.i(TAG, "network $net owned the last active route; reconnecting")
+                        lanHintAttemptNetwork = null
+                        if (networkUp) immediateRedialOnIdle = true
                         link.disconnect()
                     }
                     if (::companions.isInitialized) companions.onPhysicalLanLost(net)
@@ -764,11 +776,13 @@ class SyncService : Service() {
                         ) ||
                         shouldReconnectRelayForPhysicalLanLoss(
                             lostKnownLan = true,
-                            relaySocketActive = relayAttempt != null && link.hasOpenSocket && link.boundNetwork == null,
+                            relaySocketActive = (relayAttempt != null || irohAttempted) && link.hasOpenSocket && link.boundNetwork == null,
                             relayNetworkClass = relayNetworkClass,
                         )
                     ) {
                         Log.i(TAG, "physical LAN lost its IPv4 address; reconnecting")
+                        lanHintAttemptNetwork = null
+                        if (networkUp) immediateRedialOnIdle = true
                         link.disconnect()
                     }
                     if (::companions.isInitialized) companions.onPhysicalLanLost(net)
@@ -788,7 +802,7 @@ class SyncService : Service() {
                     previousAddresses != null &&
                         shouldReconnectRelayForPhysicalLanLoss(
                             lostKnownLan = true,
-                            relaySocketActive = relayAttempt != null && link.hasOpenSocket && link.boundNetwork == null,
+                            relaySocketActive = (relayAttempt != null || irohAttempted) && link.hasOpenSocket && link.boundNetwork == null,
                             relayNetworkClass = relayNetworkClass,
                         )
                 )
@@ -797,6 +811,9 @@ class SyncService : Service() {
                 // address; DHCP replacing it without replacing Network invalidates
                 // the socket even when the VPN/default Network identity is unchanged.
                 Log.i(TAG, "LAN address changed $previousAddresses -> $addresses; reconnecting obsolete route")
+                IrohBridge.networkChanged()
+                lanHintAttemptNetwork = null
+                immediateRedialOnIdle = true
                 link.disconnect()
             } else if (LinkStatus.state == LinkState.Connected && relayAttemptConnected) {
                 maybeRecheckLanAfterRelay(net)
@@ -1008,6 +1025,26 @@ class SyncService : Service() {
                                                 )
                                             }
                                         }
+                                    }
+                                    if (immediateRedialOnIdle && networkUp && Settings.linkWanted && !pairingActive()) {
+                                        immediateRedialOnIdle = false
+                                        lanHintAttemptNetwork = null
+                                        clearRelayPlan()
+                                        main.removeCallbacks(retry)
+                                        retryMs = RETRY_MIN_MS
+                                        Log.i(TAG, "re-dialling immediately after explicit connect or route change")
+                                        redial()
+                                        return@post
+                                    }
+                                    val failedHintNet = lanHintAttemptNetwork
+                                    lanHintAttemptNetwork = null
+                                    if (failedHintNet != null && !wasLinked && networkUp && Settings.linkWanted && !pairingActive() && isPhysicalLanNetwork(failedHintNet)) {
+                                        Log.i(TAG, "remembered LAN hint unreachable; running quick mDNS check")
+                                        LinkStatus.state = LinkState.Discovering
+                                        LinkStatus.path = "LAN"
+                                        publishPeerConnections()
+                                        discovery.burst(failedHintNet, FAST_LAN_BURST_MS)
+                                        return@post
                                     }
                                     if (shouldFallbackToRelayAfterLanFailure(
                                             wasLinked = wasLinked,
@@ -1764,8 +1801,23 @@ class SyncService : Service() {
                     PairedDesktops.enableAll(filesDir)
                     companions.reconcile(knownPeer)
                 }
+                val alreadyLinked = LinkStatus.state == LinkState.Connected
                 relayLanRecheckDone = false
+                lanHintAttemptNetwork = null
                 cancelRetry()
+                IrohBridge.networkChanged()
+                if (!alreadyLinked && knownPeer != null) {
+                    LinkStatus.state = LinkState.Discovering
+                    publishPeerConnections()
+                    showConnectingNotification()
+                }
+                immediateRedialOnIdle = false
+                if (!alreadyLinked && link.hasOpenSocket) {
+                    Log.i(TAG, "explicit Connect tapped while previous dial socket still open; superseding immediately")
+                    discovery.stop()
+                    clearRelayPlan()
+                    link.disconnect()
+                }
                 redial()
             }
 
@@ -2197,23 +2249,44 @@ class SyncService : Service() {
             }
             return
         }
+        val rememberedHint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
         val lan = physicalLanNetwork(net)
+        LinkStatus.state = LinkState.Discovering
         if (lan != null) {
-            Log.i(TAG, "network up on a LAN, bursting on $lan")
             clearRelayPlan()
+            irohAttempted = false
             LinkStatus.path = "LAN"
-            discovery.burst(lan)
+            publishPeerConnections()
+            val hinted = LanDiscoveryPolicy.hintTarget(rememberedHint, lanSubnets(lan))
+            if (hinted != null) {
+                Log.i(TAG, "network up on LAN $lan; dialling remembered hint $hinted immediately")
+                lanHintAttemptNetwork = lan
+                link.connect(hinted, lan)
+            } else {
+                val tetherTarget = resolveLocalTetherTarget(rememberedHint)
+                if (tetherTarget != null) {
+                    Log.i(TAG, "local hotspot/tether route available alongside Wi-Fi; dialling $tetherTarget")
+                    lanHintAttemptNetwork = lan
+                    link.connect(tetherTarget, null)
+                } else {
+                    Log.i(TAG, "network up on a LAN, running fast mDNS burst on $lan")
+                    lanHintAttemptNetwork = null
+                    discovery.burst(lan, FAST_LAN_BURST_MS)
+                }
+            }
         } else {
-            val rememberedHint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
+            lanHintAttemptNetwork = null
             val tetherTarget = resolveLocalTetherTarget(rememberedHint)
             if (tetherTarget != null) {
                 Log.i(TAG, "local hotspot/tether route available, dialling desktop directly at $tetherTarget")
                 clearRelayPlan()
                 irohAttempted = false
                 LinkStatus.path = "LAN"
+                publishPeerConnections()
                 link.connect(tetherTarget, null)
             } else {
                 Log.i(TAG, "network up off-LAN, going straight to the relay")
+                publishPeerConnections()
                 dialRelay()
             }
         }
@@ -2283,7 +2356,9 @@ class SyncService : Service() {
                 relayAttemptConnected = false
                 relayConnectedAtMs = 0L
                 relayAttemptStartedAtMs = SystemClock.elapsedRealtime()
+                LinkStatus.state = LinkState.Discovering
                 LinkStatus.path = "Iroh · WAN"
+                publishPeerConnections()
                 Log.i(TAG, "self-hosted relays exhausted; falling back to iroh WAN for ${peerIrohId.take(12)}")
                 Thread({
                     IrohBridge.ensureStarted(applicationContext, filesDir)

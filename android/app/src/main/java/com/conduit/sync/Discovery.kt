@@ -15,6 +15,7 @@ import java.util.ArrayDeque
 private const val TAG = "conduit.nsd"
 private const val SERVICE_TYPE = "_conduit._tcp."
 private const val BURST_MS = 8_000L
+internal const val FAST_LAN_BURST_MS = 2_500L
 private const val MAX_RESOLVES_PER_BURST = 16
 
 /** Event-triggered, bounded mDNS discovery. Every callback belongs to exactly one burst. */
