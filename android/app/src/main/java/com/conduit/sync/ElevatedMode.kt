@@ -83,13 +83,14 @@ internal object ElevatedMode {
      * when Android framework / binder classes are absent).
      */
     fun ensureSuiInitialized(context: Context): Boolean {
-        if (suiInitialized.compareAndSet(false, true)) {
-            suiDetected = runCatching { Sui.init(context.packageName) }.getOrDefault(false)
-            if (suiDetected) {
-                Log.i(ELEVATED_TAG, "Zygisk-Sui detected and initialized")
-            }
+        if (suiDetected) return true
+        val ok = runCatching { Sui.init(context.packageName) }.getOrDefault(false)
+        if (ok) {
+            suiDetected = true
+            suiInitialized.set(true)
+            Log.i(ELEVATED_TAG, "Zygisk-Sui detected and initialized")
         }
-        return suiDetected
+        return ok
     }
 
     fun isSuiAvailable(context: Context): Boolean {
@@ -200,6 +201,7 @@ internal object ElevatedMode {
         val appCtx = context.applicationContext
         ensureSuiInitialized(appCtx)
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        Log.i(ELEVATED_TAG, "grantViaSuiOrShizuku: suiDetected=$suiDetected alive=$alive")
         if (!alive) {
             mainHandler.post {
                 onComplete(false, "Zygisk-Sui / Shizuku service is not running")
@@ -210,13 +212,24 @@ internal object ElevatedMode {
             runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }
                 .getOrDefault(false)
         if (granted) {
+            Log.i(ELEVATED_TAG, "Sui/Shizuku permission already granted; binding UserService")
             bindAndRunGrant(appCtx, onComplete)
+            return
+        }
+        val permanentlyDenied =
+            runCatching { Shizuku.shouldShowRequestPermissionRationale() }.getOrDefault(false)
+        if (permanentlyDenied) {
+            Log.w(ELEVATED_TAG, "Sui/Shizuku permission previously denied with rationale")
+            mainHandler.post {
+                onComplete(false, "Permission was denied in Sui / Shizuku — allow Conduit in Sui / Shizuku manager")
+            }
             return
         }
         val listener = object : Shizuku.OnRequestPermissionResultListener {
             override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
                 if (requestCode != SHIZUKU_PERMISSION_REQ_CODE) return
                 runCatching { Shizuku.removeRequestPermissionResultListener(this) }
+                Log.i(ELEVATED_TAG, "Sui/Shizuku permission result: grantResult=$grantResult")
                 if (grantResult == PackageManager.PERMISSION_GRANTED) {
                     bindAndRunGrant(appCtx, onComplete)
                 } else {
@@ -226,6 +239,7 @@ internal object ElevatedMode {
         }
         runCatching {
             Shizuku.addRequestPermissionResultListener(listener)
+            Log.i(ELEVATED_TAG, "Requesting Sui/Shizuku permission (code=$SHIZUKU_PERMISSION_REQ_CODE)")
             Shizuku.requestPermission(SHIZUKU_PERMISSION_REQ_CODE)
         }.onFailure { err ->
             runCatching { Shizuku.removeRequestPermissionResultListener(listener) }
@@ -245,7 +259,7 @@ internal object ElevatedMode {
                 .daemon(false)
                 .processNameSuffix("elevated_grant")
                 .debuggable(false)
-                .version(1)
+                .version(runCatching { appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).longVersionCode.toInt() }.getOrDefault(1))
         val finished = AtomicBoolean(false)
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -288,9 +302,18 @@ internal object ElevatedMode {
                 }
             }
         }
+        val timeout = Runnable {
+            if (finished.compareAndSet(false, true)) {
+                Log.w(ELEVATED_TAG, "Timed out waiting for ElevatedGrantUserService")
+                runCatching { Shizuku.unbindUserService(args, conn, true) }
+                onComplete(false, "Timed out waiting for Sui / Shizuku service")
+            }
+        }
+        mainHandler.postDelayed(timeout, 8_000L)
         runCatching {
             Shizuku.bindUserService(args, conn)
         }.onFailure { err ->
+            mainHandler.removeCallbacks(timeout)
             Log.w(ELEVATED_TAG, "bindUserService failed", err)
             if (finished.compareAndSet(false, true)) {
                 mainHandler.post { onComplete(false, "Could not bind Sui/Shizuku service: ${err.message}") }

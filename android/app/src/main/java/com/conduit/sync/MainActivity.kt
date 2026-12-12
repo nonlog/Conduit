@@ -318,7 +318,11 @@ class MainActivity : ComponentActivity() {
                         }
                         send(ACTION_CONNECT)
                     },
-                    onDisconnect = { send(ACTION_DISCONNECT) },
+                    onDisconnect = {
+                        LinkStatus.state = LinkState.Idle
+                        LinkStatus.path = null
+                        send(ACTION_DISCONNECT)
+                    },
                     onPair = ::sendPair,
                     onScanPairQr = ::scanPairingQr,
                     onCancelPair = { send(ACTION_CANCEL_PAIR) },
@@ -1494,6 +1498,13 @@ private fun addonIconRes(id: String): Int =
         else -> R.drawable.ic_blocks_addon
     }
 
+internal fun shouldShowSuiGrantAction(
+    currentPref: String,
+    elevatedOp: Boolean,
+    lsposedActive: Boolean,
+    binderReady: Boolean,
+): Boolean = !elevatedOp && binderReady && (currentPref == "elevated" || (currentPref == "auto" && !lsposedActive))
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ClipboardSyncModeSheet(
@@ -1511,6 +1522,27 @@ private fun ClipboardSyncModeSheet(
     val elevSnap = androidx.compose.runtime.remember(tick) { ElevatedMode.inspect(ctx) }
     val currentPref = Settings.clipboardModePreference
     val activeMode = selectClipboardSyncMode(lsposedActive, a11yEnabled, elevatedOp, currentPref)
+    var suiGranting by androidx.compose.runtime.remember { mutableStateOf(false) }
+    var suiFeedback by androidx.compose.runtime.remember { mutableStateOf<String?>(null) }
+
+    fun requestSuiGrant() {
+        if (suiGranting) return
+        suiGranting = true
+        suiFeedback = null
+        ElevatedMode.grantViaSuiOrShizuku(ctx) { _, msg ->
+            suiGranting = false
+            suiFeedback = msg
+            tick++
+            onChanged()
+            runCatching {
+                ctx.startService(
+                    Intent(ctx, SyncService::class.java)
+                        .setAction(ACTION_REFRESH_CAPABILITIES),
+                )
+            }
+            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1566,8 +1598,22 @@ private fun ClipboardSyncModeSheet(
                         .clip(RoundedCornerShape(14.dp))
                         .selectable(selected = selected, role = Role.RadioButton) {
                             Settings.clipboardModePreference = value
+                            suiFeedback = null
                             tick++
                             onChanged()
+                            if (value == "elevated") {
+                                val latestElev = ElevatedMode.inspect(ctx)
+                                val hasOp = ElevatedMode.hasBackgroundClipboardOp(ctx)
+                                if (!hasOp) {
+                                    if (latestElev.binderReady) {
+                                        requestSuiGrant()
+                                    } else {
+                                        val msg = "Zygisk-Sui / Shizuku is not running. Start Sui / Shizuku or grant via PC ADB."
+                                        suiFeedback = msg
+                                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
                         }
                         .padding(vertical = 8.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.Top,
@@ -1589,22 +1635,34 @@ private fun ClipboardSyncModeSheet(
                     )
                 }
             }
-            if ((currentPref == "elevated" || currentPref == "auto") && !elevatedOp && !lsposedActive && elevSnap.binderReady) {
+            if (shouldShowSuiGrantAction(currentPref, elevatedOp, lsposedActive, elevSnap.binderReady)) {
                 FilledTonalButton(
-                    onClick = {
-                        ElevatedMode.grantViaSuiOrShizuku(ctx) { ok, msg ->
-                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
-                            if (ok) {
-                                tick++
-                                onChanged()
-                            }
-                        }
-                    },
+                    onClick = { requestSuiGrant() },
+                    enabled = !suiGranting,
                     modifier = Modifier.fillMaxWidth(),
                     shape = CircleShape,
                 ) {
-                    Text("Grant background clipboard via ${elevSnap.providerDisplayName}")
+                    Text(
+                        if (suiGranting) "Granting via ${elevSnap.providerDisplayName}…"
+                        else "Grant background clipboard via ${elevSnap.providerDisplayName}",
+                    )
                 }
+            }
+            if (currentPref == "elevated" && !elevatedOp && !elevSnap.binderReady) {
+                ExpressiveBlock(Modifier.fillMaxWidth()) {
+                    Text(
+                        "Zygisk-Sui / Shizuku was not detected. Ensure Sui or Shizuku is running, or run `conduit-daemon elevated grant` from your PC.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.onSurfaceVariant,
+                    )
+                }
+            }
+            suiFeedback?.takeIf { it.isNotBlank() }?.let { note ->
+                Text(
+                    note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (elevatedOp) c.primary else c.onSurfaceVariant,
+                )
             }
             if (currentPref == "accessibility" || (activeMode == ClipboardSyncMode.Unavailable && !lsposedActive && !elevatedOp)) {
                 OutlinedButton(

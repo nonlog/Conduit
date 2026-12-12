@@ -139,7 +139,7 @@ pub extern "system" fn Java_com_conduit_sync_IrohBridge_nativeNetworkChanged(
             return;
         }
         let h = unsafe { &*(handle as *const Handle) };
-        h.runtime.block_on(h.node.network_change());
+        let _ = h.runtime.block_on(tokio::time::timeout(Duration::from_millis(1500), h.node.network_change()));
     }));
 }
 
@@ -154,7 +154,10 @@ pub extern "system" fn Java_com_conduit_sync_IrohBridge_nativeStop(
             return;
         }
         let h = unsafe { Box::from_raw(handle as *mut Handle) };
-        h.runtime.block_on(h.node.close());
-        h.runtime.shutdown_timeout(Duration::from_secs(2));
+        let _ = h.runtime.block_on(tokio::time::timeout(
+            Duration::from_millis(600),
+            h.node.close(),
+        ));
+        h.runtime.shutdown_timeout(Duration::from_millis(400));
     }));
 }
