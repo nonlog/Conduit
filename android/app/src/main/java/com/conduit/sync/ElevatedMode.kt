@@ -121,7 +121,7 @@ internal object ElevatedMode {
 
     fun adbShellCommand(packageName: String = "com.conduit.sync"): String =
         "adb shell \"cmd appops set $packageName RECEIVE_SENSITIVE_NOTIFICATIONS allow; " +
-            "cmd appops set $packageName READ_CLIPBOARD_IN_BACKGROUND allow; " +
+            "cmd appops set $packageName READ_CLIPBOARD allow; " +
             "dumpsys deviceidle whitelist +$packageName\""
 
     private fun checkAppOpExplicitlyAllowed(
@@ -134,8 +134,22 @@ internal object ElevatedMode {
                 AppOpsManager.MODE_ALLOWED
         }.getOrDefault(false)
 
+    fun hasSuiOrShizukuPermission(context: Context): Boolean {
+        ensureSuiInitialized(context)
+        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!alive) return false
+        return runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
     fun hasBackgroundClipboardOp(context: Context): Boolean =
-        checkAppOpExplicitlyAllowed(context, OP_READ_CLIPBOARD_IN_BACKGROUND)
+        hasSuiOrShizukuPermission(context) ||
+            runCatching {
+                context.checkSelfPermission("android.permission.READ_CLIPBOARD_IN_BACKGROUND") ==
+                    PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false) ||
+            checkAppOpExplicitlyAllowed(context, OP_READ_CLIPBOARD_IN_BACKGROUND)
 
     fun hasSensitiveNotificationsOp(context: Context): Boolean =
         checkAppOpExplicitlyAllowed(context, OP_RECEIVE_SENSITIVE_NOTIFICATIONS)

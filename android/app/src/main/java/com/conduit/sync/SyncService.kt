@@ -1716,6 +1716,7 @@ class SyncService : Service() {
             }
 
             intent?.action == ACTION_REFRESH_CAPABILITIES -> {
+                reconcileSuiClipboardObserver()
                 queueIo.execute {
                     if (!destroyed) {
                         val manifest = PluginBoundary.buildManifest(this)
@@ -2794,7 +2795,33 @@ class SyncService : Service() {
         // unregisterContentObserver/listener callbacks can already be queued when a session drops.
         // Never read the clipboard after the authenticated desktop is gone.
         if (connectedLinks().isEmpty()) return
-        sendLocalClip(clipboard.primaryClip, "listener")
+        val clip =
+            clipboard.primaryClip
+                ?: if (ElevatedMode.hasSuiOrShizukuPermission(this)) {
+                    SuiClipboardBridge.readPrimaryClip(this)
+                } else {
+                    null
+                }
+        sendLocalClip(clip, "listener")
+    }
+
+    private fun reconcileSuiClipboardObserver() {
+        val pref = Settings.clipboardModePreferenceFast()
+        val wantSui =
+            syncObserversActive &&
+                ElevatedMode.hasSuiOrShizukuPermission(this) &&
+                (pref == "elevated" || (pref == "auto" && !ClipboardAccess.isLsposedActive()))
+        if (wantSui) {
+            SuiClipboardBridge.startListening(this) { clip ->
+                main.post {
+                    if (connectedLinks().isNotEmpty()) {
+                        sendLocalClip(clip, "sui")
+                    }
+                }
+            }
+        } else {
+            SuiClipboardBridge.stopListening()
+        }
     }
 
     private fun setSyncObserversActive(active: Boolean) {
@@ -2802,12 +2829,14 @@ class SyncService : Service() {
         syncObserversActive = active
         if (active) {
             clipboard.addPrimaryClipChangedListener(clipListener)
+            reconcileSuiClipboardObserver()
             photos.start()
             screenshots.start()
             wallpaperManager.addOnColorsChangedListener(wallpaperListener, main)
             Log.i(TAG, "linked: clipboard/capture/wallpaper observers enabled")
         } else {
             runCatching { clipboard.removePrimaryClipChangedListener(clipListener) }
+            runCatching { SuiClipboardBridge.stopListening() }
             runCatching { photos.stop() }
             runCatching { screenshots.stop() }
             runCatching { wallpaperManager.removeOnColorsChangedListener(wallpaperListener) }
