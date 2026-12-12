@@ -257,7 +257,6 @@ const val ACTION_PUSH_CLIP_TEXT = "com.conduit.sync.PUSH_CLIP_TEXT"
 const val ACTION_SET_DEVICE_FEATURE = "com.conduit.sync.SET_DEVICE_FEATURE"
 const val ACTION_CONNECT_USB = "com.conduit.sync.CONNECT_USB"
 const val ACTION_BROADCAST_UPDATE_HINT = "com.conduit.sync.BROADCAST_UPDATE_HINT"
-const val ACTION_RING_DESKTOP = "com.conduit.sync.RING_DESKTOP"
 const val ACTION_STOP_RING = "com.conduit.sync.STOP_RING"
 const val ACTION_REFRESH_CAPABILITIES = "com.conduit.sync.REFRESH_CAPABILITIES"
 const val ACTION_PLUGIN_CONTROL = "com.conduit.sync.PLUGIN_CONTROL"
@@ -908,7 +907,6 @@ class SyncService : Service() {
                                         if (!destroyed) {
                                             link.sendCapabilityManifest(PluginBoundary.buildManifest(this@SyncService))
                                             PhoneQuickController.pushStateToLink(this@SyncService, link)
-                                            PhoneQuickController.pushAppsToLink(this@SyncService, link)
                                             PluginBoundary.pushStorageListingToLink("", link)
                                         }
                                     }
@@ -1676,14 +1674,6 @@ class SyncService : Service() {
                 link.connect(InetSocketAddress("127.0.0.1", PORT))
             }
 
-            intent?.action == ACTION_RING_DESKTOP -> {
-                val stop = intent.getBooleanExtra("stop", false)
-                val duration = intent.getIntExtra("duration_secs", 12)
-                connectedLinks().forEach { (_, peerLink) ->
-                    peerLink.sendDeviceRing(stop, duration, "Find My PC", localDeviceName)
-                }
-            }
-
             intent?.action == ACTION_STOP_RING -> {
                 DeviceRinger.stop(this)
             }
@@ -1832,6 +1822,7 @@ class SyncService : Service() {
         runCatching { unregisterReceiver(batteryReceiver) }
         runCatching { unregisterReceiver(tetherReceiver) }
         DeviceRinger.stop(this)
+        AudioOutputPlayer.stop()
         PluginBoundary.unbindAll(this)
         PeerCapabilities.reset()
         discovery.stop()

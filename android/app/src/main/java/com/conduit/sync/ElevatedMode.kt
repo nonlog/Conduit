@@ -1,41 +1,70 @@
 package com.conduit.sync
 
 import android.app.AppOpsManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Parcel
 import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings as AndroidSettings
+import android.util.Log
+import rikka.shizuku.Shizuku
+import rikka.sui.Sui
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val ELEVATED_TAG = "conduit.elevated"
+private const val SHIZUKU_PERMISSION_REQ_CODE = 4201
 
 internal enum class ElevatedTier(
     val wireName: String,
     val label: String,
 ) {
-    Lsposed("lsposed", "Enhanced · System"),
-    AdbAppOps("adb", "Enhanced · USB / Wi-Fi"),
-    Shizuku("shizuku", "Shizuku available"),
+    Lsposed("lsposed", "Enhanced · LSPosed"),
+    AdbAppOps("adb", "Enhanced · Active"),
+    Sui("sui", "Zygisk-Sui ready"),
+    Shizuku("shizuku", "Shizuku ready"),
     None("none", "Standard access"),
 }
 
 internal data class ElevatedStatusSnapshot(
     val tier: ElevatedTier = ElevatedTier.None,
+    val lsposedActive: Boolean = false,
     val sensitiveNotificationsAllowed: Boolean = false,
     val backgroundClipboardAllowed: Boolean = false,
     val accessibilityEnabled: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
+    val suiAvailable: Boolean = false,
+    val shizukuRunning: Boolean = false,
     val shizukuInstalled: Boolean = false,
     val adbEnabled: Boolean = false,
 ) {
     val isElevated: Boolean
         get() = tier == ElevatedTier.Lsposed || tier == ElevatedTier.AdbAppOps ||
             sensitiveNotificationsAllowed || backgroundClipboardAllowed
+
+    /** True when either Zygisk-Sui or the Shizuku binder is live and ready to grant permissions. */
+    val binderReady: Boolean
+        get() = suiAvailable || shizukuRunning
+
+    val providerDisplayName: String
+        get() = when {
+            suiAvailable -> "Zygisk-Sui"
+            shizukuRunning || shizukuInstalled -> "Shizuku"
+            else -> "Shizuku / Sui"
+        }
 }
 
 /**
- * Pure + on-demand inspection of non-root Elevated permissions granted via USB ADB,
- * Wireless Debugging (`conduit-daemon elevated grant`), Shizuku, or LSPosed.
+ * Pure + on-demand inspection and one-tap privilege grant via Zygisk-Sui, Shizuku,
+ * USB/Wireless ADB (`conduit-daemon elevated grant`), or LSPosed.
  * Zero background polling or hidden timers.
  */
 internal object ElevatedMode {
@@ -44,16 +73,48 @@ internal object ElevatedMode {
     private const val OP_READ_CLIPBOARD_IN_BACKGROUND = "android:read_clipboard_in_background"
     private const val OP_RECEIVE_SENSITIVE_NOTIFICATIONS = "android:receive_sensitive_notifications"
 
+    private val suiInitialized = AtomicBoolean(false)
+    @Volatile
+    private var suiDetected = false
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    /**
+     * Probes Zygisk-Sui once per process. Safe to call in unit tests (falls back gracefully
+     * when Android framework / binder classes are absent).
+     */
+    fun ensureSuiInitialized(context: Context): Boolean {
+        if (suiInitialized.compareAndSet(false, true)) {
+            suiDetected = runCatching { Sui.init(context.packageName) }.getOrDefault(false)
+            if (suiDetected) {
+                Log.i(ELEVATED_TAG, "Zygisk-Sui detected and initialized")
+            }
+        }
+        return suiDetected
+    }
+
+    fun isSuiAvailable(context: Context): Boolean {
+        val inited = ensureSuiInitialized(context)
+        val isSuiFlag = runCatching { Sui.isSui() }.getOrDefault(false)
+        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        return (inited || isSuiFlag) && binderAlive
+    }
+
+    fun isShizukuBinderRunning(): Boolean =
+        runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+
     fun selectTier(
         lsposedActive: Boolean,
         sensitiveNotificationsAllowed: Boolean,
         backgroundClipboardAllowed: Boolean,
         shizukuInstalled: Boolean,
+        suiAvailable: Boolean = false,
+        shizukuRunning: Boolean = false,
     ): ElevatedTier =
         when {
             lsposedActive -> ElevatedTier.Lsposed
             sensitiveNotificationsAllowed || backgroundClipboardAllowed -> ElevatedTier.AdbAppOps
-            shizukuInstalled -> ElevatedTier.Shizuku
+            suiAvailable -> ElevatedTier.Sui
+            shizukuRunning || shizukuInstalled -> ElevatedTier.Shizuku
             else -> ElevatedTier.None
         }
 
@@ -76,11 +137,7 @@ internal object ElevatedMode {
         checkAppOpExplicitlyAllowed(context, OP_READ_CLIPBOARD_IN_BACKGROUND)
 
     fun hasSensitiveNotificationsOp(context: Context): Boolean =
-        if (Build.VERSION.SDK_INT >= 35) {
-            checkAppOpExplicitlyAllowed(context, OP_RECEIVE_SENSITIVE_NOTIFICATIONS)
-        } else {
-            checkAppOpExplicitlyAllowed(context, OP_RECEIVE_SENSITIVE_NOTIFICATIONS)
-        }
+        checkAppOpExplicitlyAllowed(context, OP_RECEIVE_SENSITIVE_NOTIFICATIONS)
 
     fun isShizukuInstalled(context: Context): Boolean =
         runCatching {
@@ -98,7 +155,9 @@ internal object ElevatedMode {
                     .getSystemService(PowerManager::class.java)
                     ?.isIgnoringBatteryOptimizations(context.packageName) == true
             }.getOrDefault(false)
-        val shizuku = isShizukuInstalled(context)
+        val sui = isSuiAvailable(context)
+        val shizukuRun = isShizukuBinderRunning()
+        val shizukuPkg = isShizukuInstalled(context)
         val adbEnabled =
             runCatching {
                 AndroidSettings.Global.getInt(
@@ -112,17 +171,131 @@ internal object ElevatedMode {
                 lsposedActive = lsposed,
                 sensitiveNotificationsAllowed = sensitive,
                 backgroundClipboardAllowed = bgClip,
-                shizukuInstalled = shizuku,
+                shizukuInstalled = shizukuPkg,
+                suiAvailable = sui,
+                shizukuRunning = shizukuRun,
             )
         return ElevatedStatusSnapshot(
             tier = tier,
+            lsposedActive = lsposed,
             sensitiveNotificationsAllowed = sensitive,
             backgroundClipboardAllowed = bgClip,
             accessibilityEnabled = accessibility,
             batteryOptimizationIgnored = batteryIgnored,
-            shizukuInstalled = shizuku,
+            suiAvailable = sui,
+            shizukuRunning = shizukuRun,
+            shizukuInstalled = shizukuPkg,
             adbEnabled = adbEnabled,
         )
+    }
+
+    /**
+     * Requests Sui/Shizuku permission if needed, then binds [ElevatedGrantUserService] to grant
+     * Conduit's AppOps and battery exemption directly on-device.
+     */
+    fun grantViaSuiOrShizuku(
+        context: Context,
+        onComplete: (Boolean, String) -> Unit,
+    ) {
+        val appCtx = context.applicationContext
+        ensureSuiInitialized(appCtx)
+        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!alive) {
+            mainHandler.post {
+                onComplete(false, "Zygisk-Sui / Shizuku service is not running")
+            }
+            return
+        }
+        val granted =
+            runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }
+                .getOrDefault(false)
+        if (granted) {
+            bindAndRunGrant(appCtx, onComplete)
+            return
+        }
+        val listener = object : Shizuku.OnRequestPermissionResultListener {
+            override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
+                if (requestCode != SHIZUKU_PERMISSION_REQ_CODE) return
+                runCatching { Shizuku.removeRequestPermissionResultListener(this) }
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    bindAndRunGrant(appCtx, onComplete)
+                } else {
+                    mainHandler.post { onComplete(false, "Permission denied in Sui / Shizuku") }
+                }
+            }
+        }
+        runCatching {
+            Shizuku.addRequestPermissionResultListener(listener)
+            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQ_CODE)
+        }.onFailure { err ->
+            runCatching { Shizuku.removeRequestPermissionResultListener(listener) }
+            Log.w(ELEVATED_TAG, "Shizuku/Sui permission request failed", err)
+            mainHandler.post { onComplete(false, "Could not request Sui/Shizuku permission: ${err.message}") }
+        }
+    }
+
+    private fun bindAndRunGrant(
+        appCtx: Context,
+        onComplete: (Boolean, String) -> Unit,
+    ) {
+        val args =
+            Shizuku.UserServiceArgs(
+                ComponentName(appCtx.packageName, ElevatedGrantUserService::class.java.name),
+            )
+                .daemon(false)
+                .processNameSuffix("elevated_grant")
+                .debuggable(false)
+                .version(1)
+        val finished = AtomicBoolean(false)
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                if (service == null || !service.pingBinder()) {
+                    if (finished.compareAndSet(false, true)) {
+                        mainHandler.post { onComplete(false, "Privileged service binder unavailable") }
+                    }
+                    return
+                }
+                Thread {
+                    var ok = false
+                    var msg = "Grant failed"
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        data.writeInterfaceToken(ElevatedGrantUserService.DESCRIPTOR)
+                        data.writeString(appCtx.packageName)
+                        if (service.transact(ElevatedGrantUserService.TX_GRANT, data, reply, 0)) {
+                            reply.readException()
+                            ok = reply.readInt() == 1
+                            msg = reply.readString().orEmpty().ifBlank { if (ok) "Enhanced access granted" else "Grant failed" }
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(ELEVATED_TAG, "UserService grant transaction failed", e)
+                        msg = e.message ?: "Grant transaction failed"
+                    } finally {
+                        reply.recycle()
+                        data.recycle()
+                        runCatching { Shizuku.unbindUserService(args, this, true) }
+                    }
+                    if (finished.compareAndSet(false, true)) {
+                        mainHandler.post { onComplete(ok, msg) }
+                    }
+                }.start()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                if (finished.compareAndSet(false, true)) {
+                    mainHandler.post { onComplete(false, "Privileged service disconnected") }
+                }
+            }
+        }
+        runCatching {
+            Shizuku.bindUserService(args, conn)
+        }.onFailure { err ->
+            Log.w(ELEVATED_TAG, "bindUserService failed", err)
+            if (finished.compareAndSet(false, true)) {
+                mainHandler.post { onComplete(false, "Could not bind Sui/Shizuku service: ${err.message}") }
+            }
+        }
     }
 
     fun openDeveloperOptions(context: Context) {

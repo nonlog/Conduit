@@ -109,22 +109,37 @@ class Photos(private val context: Context, private val links: () -> List<Link>) 
     private fun newest(): Pair<Long, Uri>? = runCatching {
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            arrayOf(MediaStore.Images.Media._ID),
-            // DCIM is where cameras write. Pictures/Screenshots deliberately is not: the
-            // feature is "a photo was taken", and a screenshot is not that.
-            //
-            // Pending rows are excluded for free — a half-written capture belongs to the
-            // camera app, and another app's pending row is invisible to this query.
+            arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.DATE_TAKEN,
+            ),
+            // Only real camera captures under DCIM/Camera/. Subfolders like DCIM/MyAlbums/
+            // (user albums or extracted archives) and images without a fresh DATE_TAKEN
+            // must never trigger photo sync. Screenshots are handled separately by [Screenshots].
             "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND " +
-                "${MediaStore.Images.Media.DATE_ADDED} > ?",
-            arrayOf("DCIM/%", since.toString()),
+                "${MediaStore.Images.Media.DATE_ADDED} > ? AND " +
+                "${MediaStore.Images.Media.DATE_TAKEN} IS NOT NULL AND " +
+                "${MediaStore.Images.Media.DATE_TAKEN} >= ?",
+            arrayOf(
+                CAMERA_PATH_PREFIX,
+                since.toString(),
+                ((since - CAPTURE_CLOCK_SKEW_SECS).coerceAtLeast(0L) * 1000L).toString(),
+            ),
             // Ids are monotonic, so this orders by arrival and matches the dedupe key
             // exactly. No LIMIT in the sort order: Android 11 rejects that.
             "${MediaStore.Images.Media._ID} DESC",
         )?.use { cursor ->
-            if (!cursor.moveToFirst()) return@use null
-            val id = cursor.getLong(0)
-            id to ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val relPath = cursor.getString(1).orEmpty()
+                val dateAdded = cursor.getLong(2)
+                val dateTaken = if (cursor.isNull(3)) null else cursor.getLong(3)
+                if (!isNewCameraPhoto(relPath, dateAdded, dateTaken, since)) continue
+                return@use id to ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            }
+            null
         }
     }.onFailure { Log.w(TAG, "could not query MediaStore", it) }.getOrNull()
 
@@ -148,6 +163,29 @@ class Photos(private val context: Context, private val links: () -> List<Link>) 
     }.onFailure { Log.w(TAG, "could not read $uri", it) }.getOrNull()
 
     companion object {
+        internal const val CAMERA_PATH_PREFIX = "DCIM/Camera/%"
+        internal const val CAPTURE_CLOCK_SKEW_SECS = 15L
+
+        /**
+         * Pure predicate: true only for newly captured camera photos in `DCIM/Camera/`
+         * with a fresh `DATE_TAKEN` timestamp. Rejects extracted archive images in
+         * `DCIM/MyAlbums/...`, screenshots, and old copied photos.
+         */
+        internal fun isNewCameraPhoto(
+            relativePath: String?,
+            dateAddedSec: Long,
+            dateTakenMs: Long?,
+            sinceSec: Long,
+        ): Boolean {
+            val norm = relativePath?.replace('\\', '/').orEmpty()
+            if (!norm.startsWith("DCIM/Camera/", ignoreCase = true)) return false
+            if (dateAddedSec <= sinceSec) return false
+            val taken = dateTakenMs ?: return false
+            if (taken <= 0L) return false
+            val minTakenMs = (sinceSec - CAPTURE_CLOCK_SKEW_SECS).coerceAtLeast(0L) * 1000L
+            return taken >= minTakenMs
+        }
+
         /**
          * Reading photos split away from reading storage in Android 13, so which one to
          * ask for is a version question. Defined here rather than in the activity because

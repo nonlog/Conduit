@@ -112,10 +112,10 @@ internal fun HomeRemoteControlCard(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    QuickDeckChip("Mirror on PC", R.drawable.ic_cast_screen) {
+                    QuickDeckChip("PC Audio -> Phone", R.drawable.ic_volume_up) {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        dispatchPcRemoteCommand(ctx, "screen-mirror", "start")
-                        Toast.makeText(ctx, "Opening Screen Mirror on $host", Toast.LENGTH_SHORT).show()
+                        dispatchPcRemoteCommand(ctx, "audio-output", "start")
+                        Toast.makeText(ctx, "Streaming audio from $host", Toast.LENGTH_SHORT).show()
                     }
                     QuickDeckChip("Camera -> PC", R.drawable.ic_webcam) {
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)

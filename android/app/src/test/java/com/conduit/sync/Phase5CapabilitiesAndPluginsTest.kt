@@ -55,6 +55,16 @@ class Phase5CapabilitiesAndPluginsTest {
             ),
         )
         assertEquals(
+            ElevatedTier.Sui,
+            ElevatedMode.selectTier(
+                lsposedActive = false,
+                sensitiveNotificationsAllowed = false,
+                backgroundClipboardAllowed = false,
+                shizukuInstalled = false,
+                suiAvailable = true,
+            ),
+        )
+        assertEquals(
             ElevatedTier.Shizuku,
             ElevatedMode.selectTier(
                 lsposedActive = false,
@@ -71,7 +81,74 @@ class Phase5CapabilitiesAndPluginsTest {
                 elevatedAppOpGranted = true,
             ),
         )
+        assertEquals(
+            ClipboardSyncMode.Unavailable,
+            selectClipboardSyncMode(
+                lsposedActive = false,
+                accessibilityEnabled = true,
+                elevatedAppOpGranted = false,
+                preference = "lsposed",
+            ),
+        )
+        assertEquals(
+            ClipboardSyncMode.Lsposed,
+            selectClipboardSyncMode(
+                lsposedActive = true,
+                accessibilityEnabled = true,
+                elevatedAppOpGranted = true,
+                preference = "lsposed",
+            ),
+        )
         assertTrue(ElevatedMode.adbShellCommand("com.conduit.sync").contains("RECEIVE_SENSITIVE_NOTIFICATIONS allow"))
+    }
+
+    @Test
+    fun photoAndScreenshotFiltersRejectUnzippedAlbumsAndAcceptRealCaptures() {
+        val since = 1_797_060_000L
+        assertTrue(
+            Photos.isNewCameraPhoto(
+                relativePath = "DCIM/Camera/",
+                dateAddedSec = since + 5,
+                dateTakenMs = (since + 4) * 1000L,
+                sinceSec = since,
+            ),
+        )
+        assertFalse(
+            "Extracted archive in DCIM/MyAlbums/temp/ must be rejected",
+            Photos.isNewCameraPhoto(
+                relativePath = "DCIM/MyAlbums/temp/",
+                dateAddedSec = since + 5,
+                dateTakenMs = null,
+                sinceSec = since,
+            ),
+        )
+        assertFalse(
+            "Old copied photo in DCIM/Camera/ with stale DATE_TAKEN must be rejected",
+            Photos.isNewCameraPhoto(
+                relativePath = "DCIM/Camera/",
+                dateAddedSec = since + 5,
+                dateTakenMs = (since - 3600) * 1000L,
+                sinceSec = since,
+            ),
+        )
+        assertTrue(
+            Screenshots.isNewScreenshot(
+                relativePath = "Pictures/Screenshots/",
+                displayName = "Screenshot_2026-12-12-15-18-31.jpg",
+                dateAddedSec = since + 5,
+                dateTakenMs = (since + 5) * 1000L,
+                sinceSec = since,
+            ),
+        )
+        assertFalse(
+            Screenshots.isNewScreenshot(
+                relativePath = "DCIM/MyAlbums/temp/",
+                displayName = "18_vampire.png",
+                dateAddedSec = since + 5,
+                dateTakenMs = null,
+                sinceSec = since,
+            ),
+        )
     }
 
     @Test
@@ -82,7 +159,8 @@ class Phase5CapabilitiesAndPluginsTest {
         assertFalse(PluginBoundary.verifySameSignature(emptySet(), host))
         assertFalse(PluginBoundary.verifySameSignature(host, emptySet()))
 
-        assertTrue(PluginBoundary.isValidPluginId("screen-mirror"))
+        assertTrue(PluginBoundary.isValidPluginId("audio-output"))
+        assertFalse(PluginBoundary.isValidPluginId("screen-mirror"))
         assertTrue(PluginBoundary.isValidPluginId("telephony-sms"))
         assertFalse(PluginBoundary.isValidPluginId("../evil"))
 
@@ -95,12 +173,15 @@ class Phase5CapabilitiesAndPluginsTest {
         dir.mkdirs()
         try {
             Settings.loadFromDirForTest(dir)
-            Settings.setAddonEnabled("screen-mirror", true)
-            assertTrue(Settings.isAddonEnabled("screen-mirror"))
+            Settings.setAddonEnabled("audio-output", true)
+            assertTrue(Settings.isAddonEnabled("audio-output"))
             Settings.loadFromDirForTest(dir)
-            assertTrue(Settings.isAddonEnabled("screen-mirror"))
-            Settings.setAddonEnabled("screen-mirror", false)
-            assertFalse(Settings.isAddonEnabled("screen-mirror"))
+            assertTrue(Settings.isAddonEnabled("audio-output"))
+            Settings.setAddonEnabled("audio-output", false)
+            assertFalse(Settings.isAddonEnabled("audio-output"))
+            Settings.clipboardModePreference = "lsposed"
+            Settings.loadFromDirForTest(dir)
+            assertEquals("lsposed", Settings.clipboardModePreference)
         } finally {
             dir.deleteRecursively()
         }
@@ -111,17 +192,17 @@ class Phase5CapabilitiesAndPluginsTest {
                 .setPlatform("windows")
                 .setElevatedMode("adb")
                 .addCapabilities("clipboard.text")
-                .addCapabilities("plugin.screen-mirror")
+                .addCapabilities("plugin.audio-output")
                 .addPlugins(
                     PluginDescriptor
                         .newBuilder()
-                        .setId("screen-mirror")
+                        .setId("audio-output")
                         .setEnabled(true)
                         .build(),
                 ).build()
         PeerCapabilities.update("pc-1", manifest)
         assertEquals("adb", PeerCapabilities.snapshot.elevatedMode)
-        assertTrue("screen-mirror" in PeerCapabilities.snapshot.readyAddons)
+        assertTrue("audio-output" in PeerCapabilities.snapshot.readyAddons)
         PeerCapabilities.reset()
     }
 }

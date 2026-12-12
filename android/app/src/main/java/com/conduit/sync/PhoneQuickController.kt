@@ -211,58 +211,6 @@ internal object PhoneQuickController {
         links.forEach { (_, link) -> link.sendPluginControl(reply) }
     }
 
-    fun buildInstalledAppsTsv(context: Context): String {
-        val pm = context.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved =
-            runCatching {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.queryIntentActivities(intent, 0)
-                }
-            }.getOrDefault(emptyList())
-
-        val seen = HashSet<String>()
-        val rows = ArrayList<Pair<String, String>>(resolved.size)
-        for (info in resolved) {
-            val pkg = info.activityInfo?.packageName?.trim().orEmpty()
-            if (pkg.isEmpty() || pkg == context.packageName || !seen.add(pkg)) continue
-            val label =
-                runCatching { info.loadLabel(pm)?.toString().orEmpty() }
-                    .getOrDefault("")
-                    .replace(Regex("[\\t\\r\\n]"), " ")
-                    .trim()
-                    .ifEmpty { pkg }
-            rows.add(label to pkg)
-        }
-        rows.sortBy { it.first.lowercase() }
-        val sb = StringBuilder(4096)
-        for ((label, pkg) in rows.take(150)) {
-            val line = "$label\t$pkg\n"
-            if (sb.length + line.length > 14 * 1024) break
-            sb.append(line)
-        }
-        return sb.toString()
-    }
-
-    fun pushAppsToLink(
-        context: Context,
-        link: Link,
-    ) {
-        val tsv = buildInstalledAppsTsv(context)
-        val reply =
-            PluginControl
-                .newBuilder()
-                .setPluginId("screen-mirror")
-                .setAction("apps_reply")
-                .setIrohAlpn("conduit/plugin/screen-mirror/1")
-                .setPayload(ByteString.copyFromUtf8(tsv))
-                .setTimestampMs(System.currentTimeMillis())
-                .build()
-        link.sendPluginControl(reply)
-    }
 
     fun setTorch(
         context: Context,

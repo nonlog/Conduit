@@ -10,5 +10,12 @@
 # The framework supplies this compileOnly API inside system_server.
 -dontwarn de.robv.android.xposed.**
 
+# Shizuku / Zygisk-Sui UserService instantiated reflectively in the privileged server process.
+-keep class com.conduit.sync.ElevatedGrantUserService { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class rikka.sui.** { *; }
+-dontwarn rikka.shizuku.**
+-dontwarn rikka.sui.**
+
 # Only the three primitives are used; let R8 drop the rest of BouncyCastle.
 -dontwarn org.bouncycastle.**

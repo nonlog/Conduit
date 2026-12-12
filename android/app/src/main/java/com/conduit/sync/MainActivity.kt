@@ -244,6 +244,7 @@ class MainActivity : ComponentActivity() {
         // The activity can be the first component to run, so it loads history too rather
         // than showing an empty list until the service happens to start.
         History.load(this)
+        ElevatedMode.ensureSuiInitialized(this)
         refreshClipboardAccessMode()
         refreshBatteryOptimization()
         request()
@@ -572,14 +573,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestBatteryOptimization() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || batteryOptimizationIgnored) return
+        refreshBatteryOptimization()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || batteryOptimizationIgnored) {
+            openBackgroundDeliverySettings()
+            return
+        }
         val request =
             Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                 .setData(Uri.parse("package:$packageName"))
         runCatching { startActivity(request) }
             .onFailure {
                 Log.w(TAG, "battery optimization request unavailable", it)
-                startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                openBackgroundDeliverySettings()
             }
     }
 
@@ -919,10 +924,6 @@ private fun HomeTab(
                 onSendFiles = { pickFiles.launch("*/*") },
                 onSendPhoto = { pickPhoto.launch("image/*") },
                 devices = devices,
-                onRingDesktop = {
-                    ctx.startForegroundService(Intent(ctx, SyncService::class.java).setAction(ACTION_RING_DESKTOP))
-                    Toast.makeText(ctx, "Ringing ${peerName ?: "your computer"}...", Toast.LENGTH_SHORT).show()
-                },
             )
         }
         if (pairedDeviceId != null || devices.isNotEmpty()) {
@@ -987,7 +988,27 @@ private fun SettingsTab(
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
+    val settingsCtx = LocalContext.current
     var showTheme by rememberSaveable { mutableStateOf(false) }
+    var showClipboardModeSheet by rememberSaveable { mutableStateOf(false) }
+    var clipboardModeTick by androidx.compose.runtime.remember { mutableStateOf(0) }
+    val effectiveClipboardMode =
+        androidx.compose.runtime.remember(clipboardMode, clipboardAccessibilityEnabled, Settings.clipboardModePreference, clipboardModeTick) {
+            ClipboardAccess.mode(settingsCtx)
+        }
+    if (showClipboardModeSheet) {
+        ClipboardSyncModeSheet(
+            onDismiss = { showClipboardModeSheet = false },
+            onOpenAccessibility = {
+                showClipboardModeSheet = false
+                onOpenClipboardAccessibility()
+            },
+            onChanged = {
+                clipboardModeTick++
+                ClipboardAccessibilityService.setLinkActive(SyncService.connectedLinks().isNotEmpty())
+            },
+        )
+    }
     MotionAlertDialog(
         visible = showTheme,
         onDismissRequest = { showTheme = false },
@@ -1106,17 +1127,24 @@ private fun SettingsTab(
                             onClick = onOpenHistory,
                         )
                         SettingsDivider()
+                        val prefLabel =
+                            when (Settings.clipboardModePreference) {
+                                "lsposed" -> "LSPosed"
+                                "elevated" -> "Enhanced"
+                                "accessibility" -> "Accessibility"
+                                else -> "Auto"
+                            }
                         PreferenceRow(
                             icon = R.drawable.ic_sync,
                             title = "Clipboard sync mode",
                             subtitle =
-                                when (clipboardMode) {
-                                    ClipboardSyncMode.Lsposed -> "System hook active · Instant background sync"
-                                    ClipboardSyncMode.Elevated -> "Enhanced access · Syncs seamlessly in background"
-                                    ClipboardSyncMode.Accessibility -> "Standard mode · Syncs via Accessibility"
-                                    ClipboardSyncMode.Unavailable -> "Tap to enable background clipboard sync"
+                                when (effectiveClipboardMode) {
+                                    ClipboardSyncMode.Lsposed -> "$prefLabel · LSPosed hook active"
+                                    ClipboardSyncMode.Elevated -> "$prefLabel · Enhanced access active"
+                                    ClipboardSyncMode.Accessibility -> "$prefLabel · Accessibility active"
+                                    ClipboardSyncMode.Unavailable -> "$prefLabel · Not active yet — tap to configure"
                                 },
-                            onClick = onOpenClipboardAccessibility,
+                            onClick = { showClipboardModeSheet = true },
                         )
                         SettingsDivider()
                         SwitchPreferenceRow(
@@ -1329,16 +1357,6 @@ private fun SettingsTab(
                         },
                     )
                     SettingsDivider()
-                    PreferenceRow(
-                        icon = R.drawable.ic_radar_ring,
-                        title = "Find my PC",
-                        subtitle = "Play a sound on your connected computer to locate it",
-                        onClick = {
-                            ctx.startForegroundService(Intent(ctx, SyncService::class.java).setAction(ACTION_RING_DESKTOP))
-                            Toast.makeText(ctx, "Ringing paired computer...", Toast.LENGTH_SHORT).show()
-                        },
-                    )
-                    SettingsDivider()
                     val updSubtitle =
                         when {
                             updateSnap.checking -> "Checking for updates..."
@@ -1463,13 +1481,138 @@ internal fun BackgroundDeliverySettingsCard(
 
 private fun addonIconRes(id: String): Int =
     when (id) {
-        "screen-mirror" -> R.drawable.ic_cast_screen
+        "audio-output" -> R.drawable.ic_volume_up
         "virtual-webcam" -> R.drawable.ic_webcam
         "telephony-sms" -> R.drawable.ic_sms_chat
         "remote-input" -> R.drawable.ic_touchpad
         "cloud-files" -> R.drawable.ic_folder_cloud
         else -> R.drawable.ic_blocks_addon
     }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ClipboardSyncModeSheet(
+    onDismiss: () -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onChanged: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val c = MaterialTheme.colorScheme
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var tick by androidx.compose.runtime.remember { mutableStateOf(0) }
+    val lsposedActive = androidx.compose.runtime.remember(tick) { ClipboardAccess.isLsposedActive() }
+    val elevatedOp = androidx.compose.runtime.remember(tick) { ElevatedMode.hasBackgroundClipboardOp(ctx) }
+    val a11yEnabled = androidx.compose.runtime.remember(tick) { ClipboardAccess.isAccessibilityEnabled(ctx) }
+    val elevSnap = androidx.compose.runtime.remember(tick) { ElevatedMode.inspect(ctx) }
+    val currentPref = Settings.clipboardModePreference
+    val activeMode = selectClipboardSyncMode(lsposedActive, a11yEnabled, elevatedOp, currentPref)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, end = 24.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Clipboard sync mode", style = MaterialTheme.typography.headlineSmall)
+                StatusPill(
+                    text = if (activeMode == ClipboardSyncMode.Unavailable) "Inactive" else activeMode.label,
+                    active = activeMode != ClipboardSyncMode.Unavailable,
+                    showDot = activeMode != ClipboardSyncMode.Unavailable,
+                )
+            }
+            val options =
+                listOf(
+                    Triple("auto", "Auto (Recommended)", "Uses LSPosed -> Enhanced access -> Accessibility automatically"),
+                    Triple(
+                        "lsposed",
+                        "LSPosed hook",
+                        if (lsposedActive) "Active in LSPosed · Instant background sync"
+                        else "Not detected · Enable Conduit for System Framework + Conduit in LSPosed, then restart",
+                    ),
+                    Triple(
+                        "elevated",
+                        "Enhanced access (Sui / Shizuku / ADB)",
+                        if (elevatedOp) "Granted · Background clipboard permission active"
+                        else "Not granted · Unlock via ${elevSnap.providerDisplayName} or PC",
+                    ),
+                    Triple(
+                        "accessibility",
+                        "Accessibility service",
+                        if (a11yEnabled) "Enabled · Compatibility mode"
+                        else "Disabled · Only needed if LSPosed and Enhanced access are unavailable",
+                    ),
+                )
+            options.forEach { (value, label, desc) ->
+                val selected = currentPref == value
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .selectable(selected = selected, role = Role.RadioButton) {
+                            Settings.clipboardModePreference = value
+                            tick++
+                            onChanged()
+                        }
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    RadioButton(selected = selected, onClick = null)
+                    Spacer(Modifier.width(12.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(label, style = MaterialTheme.typography.bodyLarge, color = c.onSurface)
+                        Text(desc, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant)
+                    }
+                }
+            }
+            if (currentPref == "lsposed" && !lsposedActive) {
+                ExpressiveBlock(Modifier.fillMaxWidth()) {
+                    Text(
+                        "LSPosed hook is not active in this process yet. Open LSPosed Manager, enable Conduit with both System Framework and Conduit checked in scope, then force-stop Conduit (or reboot).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.onSurfaceVariant,
+                    )
+                }
+            }
+            if ((currentPref == "elevated" || currentPref == "auto") && !elevatedOp && !lsposedActive && elevSnap.binderReady) {
+                FilledTonalButton(
+                    onClick = {
+                        ElevatedMode.grantViaSuiOrShizuku(ctx) { ok, msg ->
+                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                            if (ok) {
+                                tick++
+                                onChanged()
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = CircleShape,
+                ) {
+                    Text("Grant background clipboard via ${elevSnap.providerDisplayName}")
+                }
+            }
+            if (currentPref == "accessibility" || (activeMode == ClipboardSyncMode.Unavailable && !lsposedActive && !elevatedOp)) {
+                OutlinedButton(
+                    onClick = onOpenAccessibility,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = CircleShape,
+                ) {
+                    Text(if (a11yEnabled) "Manage Accessibility service" else "Open Accessibility settings")
+                }
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -1480,6 +1623,8 @@ internal fun ElevatedModeAndExtensionsCard() {
     var refreshTick by androidx.compose.runtime.remember { mutableStateOf(0) }
     var showGuide by rememberSaveable { mutableStateOf(false) }
     var showAddonTrackpad by rememberSaveable { mutableStateOf(false) }
+    var addonsExpanded by rememberSaveable { mutableStateOf(false) }
+    var grantingViaSui by androidx.compose.runtime.remember { mutableStateOf(false) }
     val telephonyPermLauncher =
         rememberLauncherForActivityResult(RequestMultiplePermissions()) {
             refreshTick++
@@ -1530,17 +1675,52 @@ internal fun ElevatedModeAndExtensionsCard() {
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            "No root needed · Stays active until your phone restarts",
+                            when {
+                                elev.suiAvailable -> "Zygisk-Sui detected · Grant directly on this phone"
+                                elev.shizukuRunning -> "Shizuku service running · Grant directly on this phone"
+                                elev.lsposedActive -> "LSPosed active · System clipboard hook running"
+                                else -> "Supports Zygisk-Sui, Shizuku, LSPosed, or PC ADB"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = c.onSurfaceVariant,
                         )
                     }
                 }
                 Text(
-                    "Android hides verification codes and background clipboard by default. Connect your phone once over USB or Wi-Fi, then click \"Unlock phone access\" in Conduit on Windows.",
+                    if (elev.binderReady) {
+                        "${elev.providerDisplayName} is active on this device. Tap below to grant verification code access, background clipboard, and unrestricted battery directly without a PC."
+                    } else {
+                        "Android hides verification codes and background clipboard by default. Grant via Zygisk-Sui / Shizuku on this phone, or click \"Unlock\" in Conduit on Windows."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = c.onSurface,
                 )
+                if (elev.binderReady) {
+                    Button(
+                        onClick = {
+                            if (!grantingViaSui) {
+                                grantingViaSui = true
+                                ElevatedMode.grantViaSuiOrShizuku(ctx) { ok, msg ->
+                                    grantingViaSui = false
+                                    refreshTick++
+                                    runCatching {
+                                        ctx.startService(
+                                            Intent(ctx, SyncService::class.java)
+                                                .setAction(ACTION_REFRESH_CAPABILITIES),
+                                        )
+                                    }
+                                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                                    if (ok) showGuide = false
+                                }
+                            }
+                        },
+                        enabled = !grantingViaSui,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = CircleShape,
+                    ) {
+                        Text(if (grantingViaSui) "Granting via ${elev.providerDisplayName}..." else "Grant via ${elev.providerDisplayName}")
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1589,7 +1769,7 @@ internal fun ElevatedModeAndExtensionsCard() {
                         )
                     }
                 }
-                if (elev.shizukuInstalled) {
+                if (elev.shizukuInstalled && !elev.suiAvailable) {
                     TextButton(
                         onClick = {
                             showGuide = false
@@ -1612,12 +1792,20 @@ internal fun ElevatedModeAndExtensionsCard() {
                     title = "Enhanced access",
                     subtitle =
                         when {
+                            elev.isElevated && elev.suiAvailable ->
+                                "Unlocked · Zygisk-Sui ready"
+                            elev.isElevated && elev.lsposedActive ->
+                                "Unlocked · LSPosed active"
                             elev.isElevated ->
                                 "Verification codes and background clipboard unlocked"
+                            elev.suiAvailable ->
+                                "Zygisk-Sui detected · Tap to grant access"
+                            elev.shizukuRunning ->
+                                "Shizuku running · Tap to grant access"
                             elev.shizukuInstalled ->
                                 "Shizuku available · Tap to finish setup"
                             else ->
-                                "Unlock verification codes and background clipboard without root"
+                                "Unlock verification codes and background clipboard"
                         },
                     onClick = { showGuide = true },
                     trailing = {
@@ -1656,10 +1844,12 @@ internal fun ElevatedModeAndExtensionsCard() {
 
         ExpressiveCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth()) {
+                val enabledCount = slots.count { it.enabled }
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 6.dp),
+                        .clickable { addonsExpanded = !addonsExpanded }
+                        .padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = if (addonsExpanded) 8.dp else 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -1669,17 +1859,28 @@ internal fun ElevatedModeAndExtensionsCard() {
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            "Extra features that stay off until you turn them on",
+                            if (enabledCount > 0) "$enabledCount active · Tap to ${if (addonsExpanded) "collapse" else "expand"}"
+                            else "Extra features that stay off until you turn them on",
                             style = MaterialTheme.typography.bodySmall,
                             color = c.onSurfaceVariant,
                         )
                     }
-                    val enabledCount = slots.count { it.enabled }
-                    if (enabledCount > 0) {
-                        StatusPill("$enabledCount on", active = true)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (enabledCount > 0) {
+                            StatusPill("$enabledCount on", active = true)
+                        }
+                        StatusPill(
+                            text = if (addonsExpanded) "Hide" else "Show",
+                            active = addonsExpanded,
+                        )
                     }
                 }
-                slots.forEachIndexed { index, slot ->
+                if (addonsExpanded) {
+                    SettingsDivider()
+                    slots.forEachIndexed { index, slot ->
                     val sendPluginCmd = { act: String, payload: String, toastMsg: String ->
                         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         runCatching {
@@ -1741,22 +1942,25 @@ internal fun ElevatedModeAndExtensionsCard() {
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             when (slot.spec.id) {
-                                "screen-mirror" -> {
+                                "audio-output" -> {
                                     Surface(
-                                        onClick = { sendPluginCmd("start", "", "Opening Screen Mirror on PC...") },
+                                        onClick = { sendPluginCmd("start", "", "Streaming PC audio to this phone...") },
                                         shape = CircleShape,
                                         color = c.primaryContainer,
                                     ) {
                                         Text(
-                                            "Open mirror on PC",
+                                            "Play PC audio here",
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = c.onPrimaryContainer,
                                         )
                                     }
-                                    if (slot.desktopRunning || slot.running) {
+                                    if (slot.desktopRunning || slot.running || AudioOutputPlayer.active) {
                                         Surface(
-                                            onClick = { sendPluginCmd("stop", "", "Stopping Screen Mirror...") },
+                                            onClick = {
+                                                AudioOutputPlayer.stop()
+                                                sendPluginCmd("stop", "", "Stopping PC audio stream...")
+                                            },
                                             shape = CircleShape,
                                             color = c.secondaryContainer,
                                         ) {
@@ -1945,6 +2149,7 @@ internal fun ElevatedModeAndExtensionsCard() {
                     if (index < slots.lastIndex) {
                         SettingsDivider()
                     }
+                }
                 }
             }
         }

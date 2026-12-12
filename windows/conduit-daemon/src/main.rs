@@ -8,6 +8,7 @@
 
 mod admission;
 mod advert;
+mod audio_out;
 mod autostart;
 mod battery;
 mod clip;
@@ -2282,6 +2283,7 @@ async fn serve(
     let mut notif_controls = notif_control_tx.subscribe();
     let mut manifest_refreshes = manifest_refresh_tx.subscribe();
     let mut plugin_controls = plugin_control_tx.subscribe();
+    let mut audio_pcm_rx = plugin_manager.subscribe_audio_pcm();
     // At most one image in flight, and it dies with the session: a peer that vanishes
     // mid-transfer cannot leave a partial buffer behind for the next one to inherit.
     let mut incoming: Option<image::Assembly> = None;
@@ -2955,6 +2957,19 @@ async fn serve(
                         .send(&mut stream, pb::Kind::PluginControl, &msg.encode_to_vec())
                         .await?;
                     metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            pcm_frame = audio_pcm_rx.recv(), if phone && !heartbeat.awaiting_pong() && control_ready => {
+                match pcm_frame {
+                    Ok(frame) => {
+                        session
+                            .send(&mut stream, pb::Kind::AudioPcm, &frame.encode_to_vec())
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {}
                 }
                 continue;
             }
@@ -3677,6 +3692,9 @@ async fn serve(
         }
     }
     }.await;
+    if phone {
+        plugin_manager.stop_audio_output(data_dir);
+    }
     if session_res.is_err() {
         if let Some(active) = sending.take() {
             if !active.cancel_sent

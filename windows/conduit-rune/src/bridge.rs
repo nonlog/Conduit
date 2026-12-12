@@ -768,10 +768,10 @@ pub fn default_plugin_slots() -> Vec<PluginSlot> {
     let ver = env!("CARGO_PKG_VERSION");
     [
         (
-            "screen-mirror",
-            "Screen Mirror & Audio",
-            "conduit/plugin/screen-mirror/1",
-            "View and control your phone screen with audio on this PC",
+            "audio-output",
+            "Phone as Audio Output",
+            "conduit/plugin/audio-output/1",
+            "Play this PC's audio on your phone speaker or headphones over the link",
         ),
         (
             "virtual-webcam",
@@ -2248,10 +2248,10 @@ mod tests {
         assert!(elev.sensitive_notifications && elev.background_clipboard);
 
         let slot = parse_plugin_slot(
-            "screen-mirror\tScreen Mirror & Audio\t0.1.34\tnamed-pipe+iroh\tconduit/plugin/screen-mirror/1\t1\t1\t0\t1\t\\\\.\\pipe\\Conduit.Plugin.screen-mirror.v1\tSummary",
+            "audio-output\tPhone as Audio Output\t0.1.34\tnamed-pipe+iroh\tconduit/plugin/audio-output/1\t1\t1\t0\t1\t\\\\.\\pipe\\Conduit.Plugin.audio-output.v1\tSummary",
         )
         .unwrap();
-        assert_eq!(slot.id, "screen-mirror");
+        assert_eq!(slot.id, "audio-output");
         assert!(slot.installed && slot.enabled && !slot.running && slot.peer_ready);
         assert_eq!(default_plugin_slots().len(), 5);
         assert!(default_capabilities().len() >= 10);

@@ -45,6 +45,7 @@ enum Kind {
   DEVICE_RING         = 44;  // peer <-> peer Find My Device audible ring / stop
   CAPABILITY_MANIFEST = 45;  // peer <-> peer capability matrix, elevated tier & add-on boundary
   PLUGIN_CONTROL      = 46;  // peer <-> peer on-demand out-of-process add-on start/stop/status
+  AUDIO_PCM           = 47;  // desktop -> phone native WASAPI loopback PCM audio output
 }
 
 message Envelope {
@@ -378,4 +379,11 @@ message PluginControl {
   string iroh_alpn    = 3;
   bytes  payload      = 4;  // bounded <= 16 KiB metadata
   uint64 timestamp_ms = 5;
+}
+
+message AudioPcm {
+  uint32 sample_rate = 1;
+  uint32 channels    = 2;
+  bytes  pcm16       = 3;  // 16-bit signed little-endian PCM frames (<= 16 KiB)
+  uint32 seq         = 4;
 }

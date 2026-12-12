@@ -25,7 +25,7 @@ use rune::{Env, Runtime};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use surfaces::{PaletteAction, ShelfItem, TimelineFilter, TimelineKind};
+use surfaces::{PaletteAction, TimelineFilter, TimelineKind};
 
 const PREVIEW_TITLE: &str = "Conduit";
 const STABLE_TITLE: &str = "Conduit";
@@ -190,7 +190,7 @@ impl Page {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StudioTab {
     #[default]
-    ScreenApps,
+    AudioOutput,
     CameraSnap,
     InputMedia,
     MessagesCalls,
@@ -258,9 +258,6 @@ struct Ui {
     drop_over: bool,
     palette_open: bool,
     palette_query: TextEdit,
-    shelf_open: bool,
-    shelf_items: Vec<ShelfItem>,
-    shelf_link: TextEdit,
     timeline_filter: TimelineFilter,
     doctor_open: bool,
     wireless_open: bool,
@@ -269,7 +266,6 @@ struct Ui {
     dial_number: TextEdit,
     sms_body: TextEdit,
     studio_tab: StudioTab,
-    app_filter: TextEdit,
     phone_type_input: TextEdit,
     notif_reply_input: TextEdit,
     new_folder_input: TextEdit,
@@ -327,9 +323,6 @@ impl Ui {
             drop_over: false,
             palette_open: false,
             palette_query: TextEdit::new(""),
-            shelf_open: false,
-            shelf_items: Vec::new(),
-            shelf_link: TextEdit::new(""),
             timeline_filter: TimelineFilter::All,
             doctor_open: false,
             wireless_open: false,
@@ -337,8 +330,7 @@ impl Ui {
             wireless_code: TextEdit::new(""),
             dial_number: TextEdit::new(""),
             sms_body: TextEdit::new(""),
-            studio_tab: StudioTab::ScreenApps,
-            app_filter: TextEdit::new(""),
+            studio_tab: StudioTab::AudioOutput,
             phone_type_input: TextEdit::new(""),
             notif_reply_input: TextEdit::new(""),
             new_folder_input: TextEdit::new(""),
@@ -952,10 +944,6 @@ impl Ui {
     }
 
     fn send_dropped(&mut self, files: &[PathBuf]) {
-        if self.shelf_open {
-            self.stage_shelf_files(files);
-            return;
-        }
         let files = files.to_vec();
         if files.is_empty() {
             return;
@@ -990,126 +978,6 @@ impl Ui {
         if self.palette_open {
             self.palette_query.replace_text("");
         }
-    }
-
-    fn toggle_shelf(&mut self) {
-        self.shelf_open = !self.shelf_open;
-    }
-
-    fn stage_shelf_files(&mut self, files: &[PathBuf]) {
-        let added = surfaces::stage_files(&mut self.shelf_items, files);
-        if added > 0 {
-            self.show_notice(
-                format!(
-                    "Staged {added} item{} on the Shelf",
-                    if added == 1 { "" } else { "s" }
-                ),
-                NoticeKind::Success,
-            );
-        }
-    }
-
-    fn stage_shelf_link(&mut self) {
-        let raw = self.shelf_link.text.trim().to_owned();
-        match surfaces::stage_link(&mut self.shelf_items, &raw) {
-            Ok(true) => {
-                self.shelf_link.replace_text("");
-                self.show_notice("Link staged on the Shelf", NoticeKind::Success);
-            }
-            Ok(false) => {
-                self.show_notice("Link is already on the Shelf", NoticeKind::Error);
-            }
-            Err(err) => {
-                self.show_notice(err, NoticeKind::Error);
-            }
-        }
-    }
-
-    fn remove_shelf_item(&mut self, index: usize) {
-        if index < self.shelf_items.len() {
-            self.shelf_items.remove(index);
-        }
-    }
-
-    fn clear_shelf(&mut self) {
-        self.shelf_items.clear();
-    }
-
-    fn pick_shelf_files(&mut self) {
-        let handle = HANDLE.get().cloned();
-        std::thread::spawn(move || {
-            let Some(paths) = rfd::FileDialog::new()
-                .set_title("Stage files on Shelf")
-                .pick_files()
-            else {
-                return;
-            };
-            if let Some(handle) = handle {
-                handle.update(move |ui, tx| {
-                    ui.stage_shelf_files(&paths);
-                    tx.instant();
-                });
-            }
-        });
-    }
-
-    fn pick_shelf_folder(&mut self) {
-        let handle = HANDLE.get().cloned();
-        std::thread::spawn(move || {
-            let Some(path) = rfd::FileDialog::new()
-                .set_title("Stage folder on Shelf")
-                .pick_folder()
-            else {
-                return;
-            };
-            if let Some(handle) = handle {
-                handle.update(move |ui, tx| {
-                    ui.stage_shelf_files(&[path]);
-                    tx.instant();
-                });
-            }
-        });
-    }
-
-    fn send_shelf_all(&mut self) {
-        if self.shelf_items.is_empty() {
-            self.show_notice("Shelf is empty", NoticeKind::Error);
-            return;
-        }
-        let items = std::mem::take(&mut self.shelf_items);
-        self.operation_as("Sending Shelf items", "Shelf items queued", move || {
-            let mut failures = Vec::new();
-            for item in items {
-                match item {
-                    ShelfItem::File(path) => {
-                        let handle = HANDLE.get().cloned();
-                        if let Err(err) =
-                            bridge::send_file_to_with_error(&path, None, move |error| {
-                                let next = bridge::snapshot();
-                                if let Some(handle) = handle {
-                                    handle.update(move |ui, _| {
-                                        ui.sync(next);
-                                        ui.show_notice(&error, NoticeKind::Error);
-                                    });
-                                }
-                            })
-                        {
-                            failures.push(err);
-                        }
-                    }
-                    ShelfItem::Link(url) => {
-                        if let Err(err) = bridge::share_url(&url, None) {
-                            failures.push(err);
-                        }
-                    }
-                }
-            }
-            if failures.is_empty() {
-                Ok(())
-            } else {
-                Err(failures.join("; "))
-            }
-        });
     }
 
     fn ring_phone(&mut self, stop: bool) {
@@ -1197,18 +1065,89 @@ impl Ui {
             PaletteAction::Navigate("settings") => self.navigate(Page::Settings),
             PaletteAction::Navigate("about") => self.navigate(Page::About),
             PaletteAction::Navigate(_) => self.navigate(Page::Overview),
+            PaletteAction::OpenStudio(tab) => {
+                self.navigate(Page::Extensions);
+                self.studio_tab = match tab {
+                    "camera" => StudioTab::CameraSnap,
+                    "input" => StudioTab::InputMedia,
+                    "messages" => StudioTab::MessagesCalls,
+                    "storage" => {
+                        if !self.snap.remote_storage.loaded {
+                            self.invoke_plugin(
+                                "cloud-files",
+                                "list",
+                                String::new(),
+                                "Loading phone storage",
+                                "Phone storage loaded",
+                            );
+                        }
+                        StudioTab::PhoneStorage
+                    }
+                    _ => StudioTab::AudioOutput,
+                };
+            }
+            PaletteAction::StartAudioOutput => {
+                self.run_plugin_action("start", "audio-output".into());
+            }
+            PaletteAction::StopAudioOutput => {
+                self.run_plugin_action("stop", "audio-output".into());
+            }
             PaletteAction::SendFile => self.open_picker(),
             PaletteAction::SendFolder => self.open_folder_picker(),
             PaletteAction::RingPhone => self.ring_phone(false),
             PaletteAction::StopRingPhone => self.ring_phone(true),
             PaletteAction::GrantElevated => self.grant_elevated(),
-            PaletteAction::ToggleShelf => self.toggle_shelf(),
             PaletteAction::OpenReceivedFolder => {
                 self.operation("Opening downloads", || bridge::open_folder("received"))
             }
             PaletteAction::ToggleConnection => self.toggle_connection(),
             PaletteAction::RunDoctor => self.run_doctor(),
             PaletteAction::CheckUpdates => self.check_updates(),
+            PaletteAction::SnapPhoto => {
+                self.invoke_plugin(
+                    "virtual-webcam",
+                    "snap_photo",
+                    String::new(),
+                    "Opening phone camera",
+                    "Take a photo on your phone — it syncs here automatically",
+                );
+            }
+            PaletteAction::PhoneScreenshot => {
+                self.invoke_plugin(
+                    "remote-input",
+                    "screenshot",
+                    String::new(),
+                    "Capturing phone screenshot",
+                    "Phone screenshot triggered",
+                );
+            }
+            PaletteAction::MediaCommand("vol_up") => {
+                self.invoke_plugin(
+                    "remote-input",
+                    "volume",
+                    "up".into(),
+                    "Raising volume",
+                    "Phone volume raised",
+                );
+            }
+            PaletteAction::MediaCommand("vol_down") => {
+                self.invoke_plugin(
+                    "remote-input",
+                    "volume",
+                    "down".into(),
+                    "Lowering volume",
+                    "Phone volume lowered",
+                );
+            }
+            PaletteAction::MediaCommand(cmd) => {
+                self.invoke_plugin(
+                    "remote-input",
+                    "media",
+                    cmd.into(),
+                    "Sending media control",
+                    "Phone media updated",
+                );
+            }
             PaletteAction::OpenUrl(url) => {
                 self.operation("Opening link", move || bridge::open_external(&url))
             }
@@ -4780,174 +4719,9 @@ fn scrollbar_style(paint: Paint) -> smooth_scroll::ScrollbarStyle {
     }
 }
 
-fn shelf_drawer(ui: &Ui, cx: &mut Cx<Ui>, paint: Paint) -> El {
-    let mut list = col().w_full().gap(6.0);
-    if ui.shelf_items.is_empty() {
-        list = list.child(tonal_block(paint, col().w_full().gap(6.0).child(heading("Stage items here", paint)).child(muted("Drop files anywhere while the Shelf is open, or add files, folders, and links below.", paint).max_lines(3))));
-    } else {
-        for (index, item) in ui.shelf_items.iter().enumerate() {
-            let glyph = match item {
-                ShelfItem::Link(_) => &icons::LINK,
-                ShelfItem::File(path) if path.is_dir() => &icons::FOLDER,
-                ShelfItem::File(path) => file_glyph(&path.to_string_lossy()),
-            };
-            list = list.child(
-                row()
-                    .key(format!("shelf-item-{index}"))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(9.0)
-                    .center_y()
-                    .radius(10.0)
-                    .continuous_corners()
-                    .fill(paint.block)
-                    .child(icon(glyph, 16.0).color(paint.subdued))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text(item.label())
-                                    .font(rune::TextStyle::new(12.5, 580.0))
-                                    .color(paint.t.text)
-                                    .truncate(),
-                            )
-                            .child(muted(item.subtitle(), paint).truncate_middle()),
-                    )
-                    .child(button(
-                        format!("shelf-remove-{index}"),
-                        "Remove",
-                        paint,
-                        false,
-                        move |ui| ui.remove_shelf_item(index),
-                    )),
-            );
-        }
-    }
-    col()
-        .key("shelf-drawer")
-        .w(300.0)
-        .h_full()
-        .padding(16.0)
-        .gap(12.0)
-        .fill(paint.card)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(heading(&format!("Shelf ({})", ui.shelf_items.len()), paint))
-                .child(compact_button(
-                    "shelf-close",
-                    "Close",
-                    Some(&icons::CLOSE),
-                    paint,
-                    false,
-                    |ui| ui.shelf_open = false,
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(compact_button(
-                    "shelf-add-files",
-                    "Files",
-                    Some(&icons::PLUS),
-                    paint,
-                    false,
-                    |ui| ui.pick_shelf_files(),
-                ))
-                .child(compact_button(
-                    "shelf-add-folder",
-                    "Folder",
-                    Some(&icons::FOLDER_PLUS),
-                    paint,
-                    false,
-                    |ui| ui.pick_shelf_folder(),
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    row()
-                        .role("textbox")
-                        .grow(1.0)
-                        .h(34.0)
-                        .px(10.0)
-                        .center_y()
-                        .radius(9.0)
-                        .continuous_corners()
-                        .fill(paint.inset)
-                        .child(
-                            text_input(&ui.shelf_link, type_::BODY)
-                                .key("shelf-link-input")
-                                .w_full()
-                                .single_line()
-                                .placeholder("https:// or geo:...", paint.t.text_secondary)
-                                .color(paint.t.text)
-                                .caret(paint.accent, paint.accent.alpha(0.22))
-                                .on_edit(|ui: &mut Ui| &mut ui.shelf_link),
-                        ),
-                )
-                .child(compact_button(
-                    "shelf-add-link",
-                    "Add",
-                    Some(&icons::LINK),
-                    paint,
-                    false,
-                    |ui| ui.stage_shelf_link(),
-                )),
-        )
-        .child(
-            ui.wheel_scroll.viewport_with_scrollbar::<Ui>(
-                col()
-                    .key("shelf-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .scroll_edge_fade(16.0)
-                    .scroll_margin(12.0)
-                    .child(list),
-                "shelf-scroll".into(),
-                ui.motion_allowed,
-                cx,
-                scrollbar_style(paint),
-            ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(action_button(
-                    "shelf-send-all",
-                    "Send all",
-                    Some(&icons::SEND),
-                    paint,
-                    true,
-                    |ui| ui.send_shelf_all(),
-                ))
-                .child(action_button(
-                    "shelf-clear",
-                    "Clear",
-                    Some(&icons::TRASH),
-                    paint,
-                    false,
-                    |ui| ui.clear_shelf(),
-                )),
-        )
-}
-
 fn plugin_glyph(id: &str) -> &'static Icon {
     match id {
-        "screen-mirror" => &icons::CAST,
+        "audio-output" => &icons::VOLUME_2,
         "virtual-webcam" => &icons::CAMERA,
         "telephony-sms" => &icons::MESSAGE_SQUARE,
         "remote-input" => &icons::MOUSE_POINTER,
@@ -5059,46 +4833,6 @@ fn subtle_button(
             .font(rune::TextStyle::new(11.5, 600.0))
             .color(fg),
     )
-}
-
-fn launcher_app_icon(ui: &Ui, app: &bridge::PhoneAppEntry, paint: Paint) -> El {
-    let base = el()
-        .size(32.0, 32.0)
-        .min_w(32.0)
-        .radius(9.0)
-        .continuous_corners()
-        .center();
-    if let Some((_, image)) = ui.notification_icons.get(&app.package) {
-        return base
-            .fill(paint.inset)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit);
-    }
-    let palette: [&str; 6] = if paint.dark {
-        [
-            "#7aa7ff", "#57c7a0", "#e6a95c", "#b38cff", "#f0809b", "#56bfd8",
-        ]
-    } else {
-        [
-            "#2563eb", "#0f8a5f", "#b86b11", "#6d4aff", "#c93b60", "#0e7490",
-        ]
-    };
-    let hash = app.package.bytes().fold(0usize, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(b as usize)
-    });
-    let tint = rune::color::hex(palette[hash % palette.len()]).expect("valid app monogram tint");
-    let initial = app
-        .name
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .unwrap_or('A')
-        .to_uppercase()
-        .to_string();
-    base.fill(tint.alpha(if paint.dark { 0.16 } else { 0.11 }))
-        .child(
-            text(initial)
-                .font(rune::TextStyle::new(13.0, 640.0))
-                .color(tint),
-        )
 }
 
 fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
@@ -5379,7 +5113,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
 
     let studio_panel = companion_studio_panel(ui, paint, compact);
     let active_plugin_id = match ui.studio_tab {
-        StudioTab::ScreenApps => "screen-mirror",
+        StudioTab::AudioOutput => "audio-output",
         StudioTab::CameraSnap => "virtual-webcam",
         StudioTab::InputMedia => "remote-input",
         StudioTab::MessagesCalls => "telephony-sms",
@@ -5479,7 +5213,7 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         let enabled = slot.enabled;
         let running = slot.running;
         let target_tab = match slot.id.as_str() {
-            "screen-mirror" => StudioTab::ScreenApps,
+            "audio-output" => StudioTab::AudioOutput,
             "virtual-webcam" => StudioTab::CameraSnap,
             "remote-input" => StudioTab::InputMedia,
             "telephony-sms" => StudioTab::MessagesCalls,
@@ -5605,12 +5339,12 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         .continuous_corners()
         .fill(paint.inset)
         .child(studio_tab_button(
-            "studio-tab-screen",
-            &icons::CAST,
-            "Screen & Apps",
-            ui.studio_tab == StudioTab::ScreenApps,
+            "studio-tab-audio",
+            &icons::VOLUME_2,
+            "Audio Output",
+            ui.studio_tab == StudioTab::AudioOutput,
             paint,
-            |ui| ui.studio_tab = StudioTab::ScreenApps,
+            |ui| ui.studio_tab = StudioTab::AudioOutput,
         ))
         .child(studio_tab_button(
             "studio-tab-camera",
@@ -6151,16 +5885,32 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                     );
                 },
             ))
-            .child(compact_button(
-                "qc-mirror",
-                "Mirror screen",
-                Some(&icons::CAST),
-                paint,
-                false,
-                |ui| {
-                    ui.run_plugin_action("start", "screen-mirror".into());
-                },
-            ));
+            .child({
+                let audio_running = ui
+                    .snap
+                    .plugins
+                    .iter()
+                    .any(|p| p.id == "audio-output" && p.running);
+                compact_button(
+                    "qc-audio-output",
+                    if audio_running {
+                        "Stop PC audio"
+                    } else {
+                        "PC audio -> Phone"
+                    },
+                    Some(if audio_running {
+                        &icons::SQUARE
+                    } else {
+                        &icons::VOLUME_2
+                    }),
+                    paint,
+                    audio_running,
+                    move |ui| {
+                        let act = if audio_running { "stop" } else { "start" };
+                        ui.run_plugin_action(act, "audio-output".into());
+                    },
+                )
+            });
     }
 
     col()
@@ -6202,7 +5952,7 @@ fn overview_phone_hub(ui: &Ui, paint: Paint, compact: bool) -> El {
 
 fn companion_studio_panel(ui: &Ui, paint: Paint, compact: bool) -> El {
     match ui.studio_tab {
-        StudioTab::ScreenApps => studio_screen_and_apps(ui, paint, compact),
+        StudioTab::AudioOutput => studio_audio_output(ui, paint),
         StudioTab::CameraSnap => studio_camera_and_snap(ui, paint),
         StudioTab::InputMedia => studio_input_and_media(ui, paint, compact),
         StudioTab::MessagesCalls => studio_messages_and_calls(ui, paint),
@@ -6210,255 +5960,62 @@ fn companion_studio_panel(ui: &Ui, paint: Paint, compact: bool) -> El {
     }
 }
 
-fn studio_screen_and_apps(ui: &Ui, paint: Paint, compact: bool) -> El {
-    let mirror_running = ui
+fn studio_audio_output(ui: &Ui, paint: Paint) -> El {
+    let audio_running = ui
         .snap
         .plugins
         .iter()
-        .any(|p| p.id == "screen-mirror" && p.running);
+        .any(|p| p.id == "audio-output" && p.running);
 
-    let mut mirror_bar = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(action_button(
-            "studio-mirror-start",
-            "Mirror screen & audio",
-            Some(&icons::CAST),
-            paint,
-            !mirror_running,
-            |ui| ui.run_plugin_action("start", "screen-mirror".into()),
-        ))
-        .child(action_button(
-            "studio-mirror-privacy",
-            "Screen off",
-            Some(&icons::EYE_OFF),
-            paint,
-            false,
-            |ui| {
-                ui.invoke_plugin(
-                    "screen-mirror",
-                    "mirror_screen_off",
-                    String::new(),
-                    "Starting privacy screen mirror",
-                    "Mirroring on PC with phone display turned off",
-                );
-            },
-        ))
-        .child(action_button(
-            "studio-mirror-audio",
-            "Audio only",
-            Some(&icons::VOLUME_2),
-            paint,
-            false,
-            |ui| {
-                ui.invoke_plugin(
-                    "screen-mirror",
-                    "audio_only",
-                    String::new(),
-                    "Starting phone audio stream",
-                    "Streaming phone audio to PC speakers",
-                );
-            },
-        ));
-    if mirror_running {
-        mirror_bar = mirror_bar.child(action_button(
-            "studio-mirror-stop",
+    let mut controls = row().w_full().gap(8.0).center_y().child(action_button(
+        "studio-audio-start",
+        if audio_running {
+            "Streaming PC audio to phone"
+        } else {
+            "Play PC audio on phone"
+        },
+        Some(&icons::VOLUME_2),
+        paint,
+        !audio_running,
+        |ui| ui.run_plugin_action("start", "audio-output".into()),
+    ));
+    if audio_running {
+        controls = controls.child(action_button(
+            "studio-audio-stop",
             "Stop",
             Some(&icons::SQUARE),
             paint,
             true,
-            |ui| ui.run_plugin_action("stop", "screen-mirror".into()),
+            |ui| ui.run_plugin_action("stop", "audio-output".into()),
         ));
     }
-
-    let filter = ui.app_filter.text.trim().to_lowercase();
-    let matching_apps: Vec<_> = ui
-        .snap
-        .phone_apps
-        .iter()
-        .filter(|app| {
-            filter.is_empty()
-                || app.name.to_lowercase().contains(&filter)
-                || app.package.to_lowercase().contains(&filter)
-        })
-        .collect();
-    let total_matching = matching_apps.len();
-    let visible_apps: Vec<_> = matching_apps.into_iter().take(24).collect();
-    let count_label = if ui.snap.phone_apps.is_empty() {
-        String::new()
-    } else if total_matching > visible_apps.len() {
-        format!("{} of {}", visible_apps.len(), total_matching)
-    } else {
-        format!("{total_matching} apps")
-    };
-
-    let mut apps_list = col().key("phone-apps-grid").w_full().gap(6.0);
-    if ui.snap.phone_apps.is_empty() {
-        apps_list = apps_list.child(muted(
-            "Connect your phone and refresh to launch Android apps in desktop windows.",
-            paint,
-        ));
-    } else if visible_apps.is_empty() {
-        apps_list = apps_list.child(muted("No phone apps match your search.", paint));
-    } else {
-        let per_row = if compact { 1 } else { 2 };
-        for chunk in visible_apps.chunks(per_row) {
-            let mut r = row().w_full().gap(8.0);
-            for app in chunk {
-                let pkg = app.package.clone();
-                let pkg_tile = app.package.clone();
-                let pkg_phone = app.package.clone();
-                let label = app.name.clone();
-                let label_tile = app.name.clone();
-                r = r.child(
-                    row()
-                        .key(format!("phone-app-{}", app.package))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(10.0)
-                        .py(7.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(10.0)
-                        .continuous_corners()
-                        .fill(paint.block)
-                        .border(1.0, paint.line)
-                        .child(
-                            row()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(10.0)
-                                .center_y()
-                                .radius(8.0)
-                                .continuous_corners()
-                                .hover(paint.hover_wash)
-                                .press(paint.press_wash)
-                                .on_press(move |ui: &mut Ui| {
-                                    ui.invoke_plugin(
-                                        "screen-mirror",
-                                        "launch_app",
-                                        format!("{pkg_tile}\n{label_tile}"),
-                                        "Launching phone app window",
-                                        "Opened phone app in its own desktop window",
-                                    );
-                                })
-                                .child(launcher_app_icon(ui, app, paint))
-                                .child(
-                                    text(&app.name)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .font(rune::TextStyle::new(12.5, 580.0))
-                                        .color(paint.t.text)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(subtle_button(
-                            format!("app-phone-{}", app.package),
-                            "Phone",
-                            Some(&icons::SMARTPHONE),
-                            paint,
-                            false,
-                            move |ui| {
-                                ui.invoke_plugin(
-                                    "screen-mirror",
-                                    "open_on_phone",
-                                    pkg_phone.clone(),
-                                    "Opening on phone",
-                                    "Opened app on your phone",
-                                );
-                            },
-                        ))
-                        .child(subtle_button(
-                            format!("app-win-{}", app.package),
-                            "Window",
-                            Some(&icons::ARROW_UP_RIGHT),
-                            paint,
-                            true,
-                            move |ui| {
-                                ui.invoke_plugin(
-                                    "screen-mirror",
-                                    "launch_app",
-                                    format!("{pkg}\n{label}"),
-                                    "Launching phone app window",
-                                    "Opened phone app in its own desktop window",
-                                );
-                            },
-                        )),
-                );
-            }
-            if !compact && chunk.len() == 1 {
-                r = r.child(el().grow(1.0));
-            }
-            apps_list = apps_list.child(r);
-        }
-        if total_matching > visible_apps.len() {
-            apps_list = apps_list.child(
-                text(format!(
-                    "Showing {} of {} apps · type above to filter",
-                    visible_apps.len(),
-                    total_matching
-                ))
-                .font(rune::TextStyle::new(11.0, 450.0))
-                .color(paint.faint),
-            );
-        }
-    }
-
-    let mut search_bar = row().w_full().gap(8.0).center_y().child(
-        row()
-            .role("textbox")
-            .grow(1.0)
-            .min_w(0.0)
-            .h(34.0)
-            .px(11.0)
-            .center_y()
-            .radius(9.0)
-            .continuous_corners()
-            .fill(paint.inset)
-            .border(1.0, paint.line)
-            .child(
-                text_input(&ui.app_filter, type_::BODY)
-                    .key("phone-app-search")
-                    .w_full()
-                    .single_line()
-                    .placeholder("Filter phone apps...", paint.subdued)
-                    .color(paint.t.text)
-                    .caret(paint.accent, paint.accent.alpha(0.22))
-                    .on_edit(|ui: &mut Ui| &mut ui.app_filter),
-            ),
-    );
-    if !count_label.is_empty() {
-        search_bar = search_bar.child(
-            text(count_label)
-                .font(rune::TextStyle::new(11.5, 520.0))
-                .color(paint.faint),
-        );
-    }
-    search_bar = search_bar.child(action_button(
-        "refresh-phone-apps",
-        "Refresh",
-        Some(&icons::REFRESH),
-        paint,
-        false,
-        |ui| {
-            ui.invoke_plugin(
-                "screen-mirror",
-                "list_apps",
-                String::new(),
-                "Syncing installed phone apps",
-                "Phone apps list updated",
-            );
-        },
-    ));
 
     col()
-        .key("studio-panel-screen")
+        .key("studio-panel-audio")
         .w_full()
         .gap(12.0)
-        .child(mirror_bar)
-        .child(search_bar)
-        .child(apps_list)
+        .child(controls)
+        .child(tonal_block(
+            paint,
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(heading("Native zero-window audio output", paint))
+                .child(
+                    muted(
+                        "Streams this PC's system audio directly to your phone's speaker or headphones over the encrypted Conduit link — no extra windows or drivers required.",
+                        paint,
+                    )
+                    .max_lines(3),
+                )
+                .child(
+                    muted(
+                        "Note: Using your phone as a Windows system microphone requires a signed kernel virtual audio driver (such as VB-Cable) and is not enabled here.",
+                        paint,
+                    )
+                    .max_lines(3),
+                ),
+        ))
 }
 
 fn studio_camera_and_snap(ui: &Ui, paint: Paint) -> El {
@@ -7416,28 +6973,14 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 ),
         );
     }
-    let shelf_label = if ui.shelf_items.is_empty() {
-        "Shelf".to_owned()
-    } else {
-        format!("Shelf ({})", ui.shelf_items.len())
-    };
-    right = right
-        .child(compact_button(
-            "header-palette",
-            "Palette",
-            Some(&icons::SEARCH),
-            paint,
-            ui.palette_open,
-            |ui| ui.toggle_palette(),
-        ))
-        .child(compact_button(
-            "header-shelf",
-            shelf_label,
-            Some(&icons::LAYERS),
-            paint,
-            ui.shelf_open,
-            |ui| ui.toggle_shelf(),
-        ));
+    right = right.child(compact_button(
+        "header-palette",
+        "Palette",
+        Some(&icons::SEARCH),
+        paint,
+        ui.palette_open,
+        |ui| ui.toggle_palette(),
+    ));
     let pad = if compact { 20.0 } else { 26.0 };
     let mut body = col()
         .key("main")
@@ -7490,15 +7033,12 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             scrollbar_style(paint),
         ),
     );
-    let mut shell_body = row()
+    let shell_body = row()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(sidebar(ui, paint, compact))
         .child(body);
-    if ui.shelf_open {
-        shell_body = shell_body.child(shelf_drawer(ui, cx, paint));
-    }
     let mut root = col()
         .key("window")
         .role("window")
@@ -7637,8 +7177,6 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
         Key::Escape => {
             if ui.palette_open {
                 ui.palette_open = false;
-            } else if ui.shelf_open {
-                ui.shelf_open = false;
             } else {
                 ui.confirm = None;
                 ui.dismiss_notice();
@@ -7707,9 +7245,6 @@ fn on_global_hotkey(action: window_chrome::HotkeyAction) {
                 window_chrome::HotkeyAction::CommandPalette => {
                     ui.palette_open = true;
                     ui.palette_query.replace_text("");
-                }
-                window_chrome::HotkeyAction::Shelf => {
-                    ui.shelf_open = !ui.shelf_open;
                 }
             }
             tx.instant();
@@ -8969,12 +8504,7 @@ mod tests {
         rt.pointer_up(px, py);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("command-palette").is_some());
-
-        let (sx, sy) = rt.find("header-shelf").expect("shelf button");
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("shelf-drawer").is_some());
+        assert!(rt.find("header-shelf").is_none());
 
         let (tx, ty) = rt.find("nav-Timeline").expect("timeline nav");
         rt.pointer_down(tx, ty);
@@ -9015,7 +8545,7 @@ mod tests {
                 );
             }
             for key in [
-                "plugin-row-screen-mirror",
+                "plugin-row-audio-output",
                 "extensions-capabilities",
                 "pillar-clipboard",
             ] {
@@ -9055,13 +8585,13 @@ mod tests {
     }
 
     #[test]
-    fn studio_tabs_phone_hub_and_app_launcher_render_cleanly() {
+    fn studio_tabs_phone_hub_and_audio_output_render_cleanly() {
         let mut ui = Ui::init();
         qa_extensions(&mut ui);
         let mut rt = Runtime::new(ui, view, (1060.0, 820.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("studio-panel-screen").is_some());
-        assert!(rt.find("phone-app-com.android.settings").is_some());
+        assert!(rt.find("studio-panel-audio").is_some());
+        assert!(rt.find("studio-audio-start").is_some());
 
         for (tab_key, panel_key) in [
             ("studio-tab-camera", "studio-panel-camera"),
@@ -9137,8 +8667,8 @@ mod tests {
         let mut rt = Runtime::new(ui, view, (1060.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         for key in [
-            "studio-plugin-toggle-screen-mirror",
-            "plugin-toggle-screen-mirror",
+            "studio-plugin-toggle-audio-output",
+            "plugin-toggle-audio-output",
             "plugin-toggle-virtual-webcam",
             "plugin-toggle-telephony-sms",
             "plugin-toggle-remote-input",

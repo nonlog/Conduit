@@ -504,13 +504,6 @@ async fn handle(
                             iroh_alpn: slot.alpn.to_owned(),
                             payload: Vec::new(),
                         });
-                    } else if slot.id == "screen-mirror" {
-                        let _ = plugin_control_tx.send(PluginControlSignal {
-                            plugin_id: slot.id.to_owned(),
-                            action: "list_apps".to_owned(),
-                            iroh_alpn: slot.alpn.to_owned(),
-                            payload: Vec::new(),
-                        });
                     } else if matches!(slot.id, "remote-input" | "telephony-sms") {
                         let _ = plugin_control_tx.send(PluginControlSignal {
                             plugin_id: slot.id.to_owned(),
@@ -562,13 +555,7 @@ async fn handle(
                     plugin_manager.set_plugin_enabled(&dir, slot.id, true)?;
                     if matches!(
                         subaction,
-                        "camera_front"
-                            | "camera_back"
-                            | "camera_back_torch"
-                            | "camera_back_nomic"
-                            | "mirror_screen_off"
-                            | "audio_only"
-                            | "launch_app"
+                        "camera_front" | "camera_back" | "camera_back_torch" | "camera_back_nomic"
                     ) {
                         plugin_manager.start_plugin_mode_payload(
                             &dir,
