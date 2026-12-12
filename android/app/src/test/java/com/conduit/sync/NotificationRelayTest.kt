@@ -25,4 +25,11 @@ class NotificationRelayTest {
         val changed = repost.copy(body = "🍗🍗🍗🍗🍗🍗 今天的签到收益是7个🍗，正常发挥")
         assertFalse(posted["0|fork.risin42.nagramx|1326238159|null|10618"] == changed)
     }
+
+    @Test
+    fun own_link_notification_removal_is_ignored_on_disconnect() {
+        assertFalse(shouldForwardNotificationRemoval("com.conduit.sync", "com.conduit.sync"))
+        assertFalse(shouldForwardNotificationRemoval("com.conduit.sync", "~~"))
+        assertTrue(shouldForwardNotificationRemoval("com.conduit.sync", "com.tencent.mm"))
+    }
 }

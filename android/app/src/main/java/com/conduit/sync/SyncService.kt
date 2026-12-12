@@ -296,16 +296,17 @@ class SyncService : Service() {
         @Volatile private var desktopFeaturesSnapshot: Map<String, PairedDesktop> = emptyMap()
 
         /** Immutable snapshot: one authenticated transport per simultaneously linked computer. */
-        fun connectedLinks(): List<Pair<String, Link>> = connectedSnapshot
+        fun connectedLinks(): List<Pair<String, Link>> =
+            connectedSnapshot.filter { (_, link) -> link.hasAuthenticatedSession }
 
         fun notificationLinks(): List<Pair<String, Link>> =
-            connectedSnapshot.filter { (id, _) -> desktopFeaturesSnapshot[id]?.notificationsEnabled != false }
+            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.notificationsEnabled != false }
 
         fun clipboardLinks(): List<Pair<String, Link>> =
-            connectedSnapshot.filter { (id, _) -> desktopFeaturesSnapshot[id]?.clipboardEnabled != false }
+            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.clipboardEnabled != false }
 
         fun captureLinks(): List<Pair<String, Link>> =
-            connectedSnapshot.filter { (id, _) -> desktopFeaturesSnapshot[id]?.capturesEnabled != false }
+            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.capturesEnabled != false }
 
         fun isClipboardEnabledFor(desktopId: String?): Boolean =
             desktopId == null || desktopFeaturesSnapshot[desktopId]?.clipboardEnabled != false
@@ -2021,6 +2022,7 @@ class SyncService : Service() {
         deferredLanHandoff = null
         LinkStatus.state = LinkState.Idle
         LinkStatus.path = null
+        publishPeerConnections()
         hideLinkNotification()
         LinkTileService.refresh(this)
         stopSelf()
@@ -2817,7 +2819,7 @@ class SyncService : Service() {
                 Images.fromClipboard(this, clip)
             }
         clipboardLinks().forEach { (_, destination) ->
-            destination.sendImage("clip image") { payload.value }
+            destination.sendImage("clip image", emptyIsNoop = true) { payload.value }
         }
     }
 
@@ -2839,7 +2841,7 @@ class SyncService : Service() {
         if (!photo && !screenshot && !isClipboardEnabledFor(origin)) return
         clipboardLinks().forEach { (id, destination) ->
             if (id != origin) {
-                destination.sendImage("clipboard image") {
+                destination.sendImage("clipboard image", emptyIsNoop = true) {
                     Images.Payload(png, "image/png")
                 }
             }

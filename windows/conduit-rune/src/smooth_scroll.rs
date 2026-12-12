@@ -201,12 +201,18 @@ impl SmoothScroll {
         } else {
             (Live::new([THUMB_X, 0.0, THUMB_WIDTH, 0.0]), Live::new(0.0))
         };
+        let initial_rect = thumb_rect.get();
+        let initial_opacity = thumb_opacity.get();
 
         let scrollable = self.viewport::<S>(element, key.clone(), enabled);
         let thumb = el()
             .key(thumb_key)
-            .absolute(THUMB_X, 0.0)
-            .size(THUMB_WIDTH, MIN_THUMB_HEIGHT)
+            .absolute(initial_rect[0], initial_rect[1])
+            .size(
+                initial_rect[2].max(THUMB_WIDTH),
+                initial_rect[3].max(MIN_THUMB_HEIGHT),
+            )
+            .opacity(initial_opacity)
             .radius(THUMB_WIDTH * 0.5)
             .continuous_corners()
             .fill(style.thumb)
@@ -228,6 +234,7 @@ impl SmoothScroll {
             .label("Vertical scroll bar")
             .child(thumb)
             .on_drag(move |_: &mut S, drag: &mut Drag, tx: &mut Tx| {
+                tx.live_only();
                 let Ok(mut state) = drag_state.lock() else {
                     return;
                 };
@@ -251,6 +258,8 @@ impl SmoothScroll {
                                 0.0
                             };
                             entry.cancel_glide();
+                            entry.current.offset[1] = target;
+                            entry.sync_thumb();
                             tx.scroll_to_y(drag_key.clone(), target);
                             tx.instant();
                         }
@@ -262,13 +271,18 @@ impl SmoothScroll {
                             0.0
                         };
                         entry.cancel_glide();
+                        entry.current.offset[1] = target;
+                        entry.sync_thumb();
                         tx.scroll_to_y(drag_key.clone(), target);
                         tx.instant();
                     }
                     Phase::Up => {
                         if drag.cancelled() {
+                            let target = entry.drag_start_offset;
                             entry.cancel_glide();
-                            tx.scroll_to_y(drag_key.clone(), entry.drag_start_offset);
+                            entry.current.offset[1] = target;
+                            entry.sync_thumb();
+                            tx.scroll_to_y(drag_key.clone(), target);
                             tx.instant();
                         }
                     }
