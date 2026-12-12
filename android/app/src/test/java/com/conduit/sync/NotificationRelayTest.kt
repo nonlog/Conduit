@@ -29,7 +29,7 @@ class NotificationRelayTest {
     @Test
     fun own_link_notification_removal_is_ignored_on_disconnect() {
         assertFalse(shouldForwardNotificationRemoval("com.conduit.sync", "com.conduit.sync"))
-        assertFalse(shouldForwardNotificationRemoval("com.conduit.sync", "~~"))
+        assertFalse(shouldForwardNotificationRemoval("com.conduit.sync", ""))
         assertTrue(shouldForwardNotificationRemoval("com.conduit.sync", "com.tencent.mm"))
     }
 }
