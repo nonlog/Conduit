@@ -18,7 +18,10 @@ import android.provider.Settings as AndroidSettings
 import android.util.Log
 import rikka.shizuku.Shizuku
 import rikka.sui.Sui
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 private const val ELEVATED_TAG = "conduit.elevated"
 private const val SHIZUKU_PERMISSION_REQ_CODE = 4201
@@ -343,6 +346,100 @@ internal object ElevatedMode {
             if (finished.compareAndSet(false, true)) {
                 mainHandler.post { onComplete(false, "Could not bind Sui/Shizuku service: ${err.message}") }
             }
+        }
+    }
+
+    /**
+     * Single-shot, zero-idle-cost APK install via Zygisk-Sui / Shizuku UserService.
+     * Returns null when neither Sui nor Shizuku is running and already granted.
+     */
+    fun installApkViaBinderBlocking(
+        context: Context,
+        uri: Uri,
+        sizeBytes: Long,
+    ): Pair<Boolean, String>? {
+        val appCtx = context.applicationContext
+        val sui = isSuiAvailable(appCtx)
+        val shizuku = isShizukuBinderRunning()
+        if (!sui && !shizuku) return null
+        val granted =
+            runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }
+                .getOrDefault(false)
+        if (!granted) return null
+        val pfd =
+            runCatching { appCtx.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                ?: return false to "Could not open APK file descriptor"
+
+        val args =
+            Shizuku.UserServiceArgs(
+                ComponentName(appCtx.packageName, ElevatedGrantUserService::class.java.name),
+            )
+                .daemon(false)
+                .processNameSuffix("elevated_install")
+                .debuggable(false)
+                .version(
+                    runCatching {
+                        appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).longVersionCode.toInt()
+                    }.getOrDefault(1),
+                )
+
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<Pair<Boolean, String>?>(null)
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                if (service == null || !service.pingBinder()) {
+                    resultRef.compareAndSet(null, false to "Privileged service binder unavailable")
+                    latch.countDown()
+                    return
+                }
+                Thread({
+                    var outcome: Pair<Boolean, String> = false to "APK install failed"
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        data.writeInterfaceToken(ElevatedGrantUserService.DESCRIPTOR)
+                        data.writeLong(sizeBytes)
+                        data.writeFileDescriptor(pfd.fileDescriptor)
+                        if (service.transact(ElevatedGrantUserService.TX_INSTALL_APK, data, reply, 0)) {
+                            reply.readException()
+                            val ok = reply.readInt() == 1
+                            val msg = reply.readString().orEmpty().ifBlank { if (ok) "Success" else "Install failed" }
+                            outcome = ok to msg
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(ELEVATED_TAG, "UserService APK install transaction failed", e)
+                        outcome = false to (e.message ?: "APK install transaction failed")
+                    } finally {
+                        reply.recycle()
+                        data.recycle()
+                        runCatching { Shizuku.unbindUserService(args, this, true) }
+                    }
+                    resultRef.compareAndSet(null, outcome)
+                    latch.countDown()
+                }, "conduit-sui-apk-tx").apply { isDaemon = true; start() }
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                resultRef.compareAndSet(null, false to "Privileged service disconnected")
+                latch.countDown()
+            }
+        }
+        try {
+            val bound = runCatching {
+                Shizuku.bindUserService(args, conn)
+                true
+            }.getOrElse { err ->
+                resultRef.compareAndSet(null, false to "Could not bind Sui/Shizuku service: ${err.message}")
+                latch.countDown()
+                false
+            }
+            if (bound && !latch.await(95L, TimeUnit.SECONDS)) {
+                runCatching { Shizuku.unbindUserService(args, conn, true) }
+                resultRef.compareAndSet(null, false to "Timed out waiting for Sui/Shizuku APK install")
+            }
+            return resultRef.get() ?: (false to "APK install failed")
+        } finally {
+            runCatching { pfd.close() }
         }
     }
 

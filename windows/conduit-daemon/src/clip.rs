@@ -50,6 +50,15 @@ pub enum Clip {
 }
 
 /// Windows puts CRLF on the clipboard; the wire and Android both use LF.
+/// Broadcast clipboard item tagged with its originating peer (`None` = local Windows copy).
+/// Peer sessions skip events whose `origin_peer_id` matches themselves so multi-device relay
+/// (`Phone A -> PC -> Phone B`) never loops back to the sender.
+#[derive(Clone, Debug)]
+pub struct ClipEvent {
+    pub origin_peer_id: Option<String>,
+    pub clip: Clip,
+}
+
 fn to_lf(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
@@ -145,7 +154,7 @@ pub struct Bridge {
     /// Tracks remote writes (echo suppression) and recent local emits (burst debounce).
     guard: Arc<Mutex<EchoGuard>>,
     files_enabled: Arc<AtomicBool>,
-    tx: broadcast::Sender<Clip>,
+    tx: broadcast::Sender<ClipEvent>,
     /// Dropping this posts the monitor's close message, which unblocks the thread.
     /// `Mutex` purely for the `Sync` bound `Arc<Bridge>` needs — the raw `HWND` inside
     /// makes `Shutdown` `Send` but not `Sync`, and it is only ever touched in [`Drop`].
@@ -205,10 +214,19 @@ impl Bridge {
         self.files_enabled.store(enabled, Ordering::Release);
     }
 
-    /// Local clipboard content, already de-duplicated against our own writes. One
+    /// Local and peer-relayed clipboard updates, tagged with origin peer id. One
     /// subscription per session; the bridge outlives all of them.
-    pub fn subscribe(&self) -> broadcast::Receiver<Clip> {
+    pub fn subscribe(&self) -> broadcast::Receiver<ClipEvent> {
         self.tx.subscribe()
+    }
+
+    /// Relays an authenticated peer's clipboard update to all other connected peers without
+    /// looping it back to `origin_peer_id`.
+    pub fn relay_from_peer(&self, origin_peer_id: &str, clip: Clip) {
+        let _ = self.tx.send(ClipEvent {
+            origin_peer_id: Some(origin_peer_id.to_owned()),
+            clip,
+        });
     }
 
     /// Puts remote text on the local clipboard with bounded backoff on `OpenClipboard` contention.
@@ -493,7 +511,7 @@ fn pump(
     monitor: &mut Monitor,
     guard: &Mutex<EchoGuard>,
     files_enabled: &AtomicBool,
-    tx: &broadcast::Sender<Clip>,
+    tx: &broadcast::Sender<ClipEvent>,
 ) {
     loop {
         match monitor.recv() {
@@ -535,7 +553,10 @@ fn pump(
         }
         // No subscriber means no session is up, which is not an error: the clip is
         // simply not going anywhere.
-        let _ = tx.send(clip);
+        let _ = tx.send(ClipEvent {
+            origin_peer_id: None,
+            clip,
+        });
     }
 }
 

@@ -3,16 +3,21 @@ package com.conduit.sync
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
+import android.os.ParcelFileDescriptor
+import java.util.concurrent.TimeUnit
 
 /**
  * Minimal Shizuku / Zygisk-Sui UserService executed inside the privileged Sui/Shizuku process
- * only on explicit user tap. Grants Conduit's AppOps and battery whitelist without needing a PC.
+ * strictly on demand (never kept resident). Grants Conduit's AppOps/battery whitelist or installs
+ * a SHA-256-verified APK streamed over a Binder file descriptor.
  */
 class ElevatedGrantUserService : Binder() {
     companion object {
         const val DESCRIPTOR = "com.conduit.sync.IElevatedGrantService"
         const val TX_GRANT = IBinder.FIRST_CALL_TRANSACTION
         const val TX_DESTROY = IBinder.FIRST_CALL_TRANSACTION + 1
+        const val TX_INSTALL_APK = IBinder.FIRST_CALL_TRANSACTION + 2
+        private const val MAX_APK_BYTES = 512L * 1024L * 1024L
     }
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -35,8 +40,55 @@ class ElevatedGrantUserService : Binder() {
                 reply?.writeNoException()
                 kotlin.system.exitProcess(0)
             }
+            TX_INSTALL_APK -> {
+                data.enforceInterface(DESCRIPTOR)
+                val sizeBytes = data.readLong()
+                val pfd = data.readFileDescriptor()
+                val (ok, detail) = runInstallApk(sizeBytes, pfd)
+                reply?.writeNoException()
+                reply?.writeInt(if (ok) 1 else 0)
+                reply?.writeString(detail)
+                return true
+            }
         }
         return super.onTransact(code, data, reply, flags)
+    }
+
+    private fun runInstallApk(sizeBytes: Long, pfd: ParcelFileDescriptor?): Pair<Boolean, String> {
+        if (pfd == null) return false to "Missing APK file descriptor"
+        if (sizeBytes !in 1L..MAX_APK_BYTES) {
+            runCatching { pfd.close() }
+            return false to "Invalid APK size: $sizeBytes"
+        }
+        return runCatching {
+            val proc =
+                ProcessBuilder("cmd", "package", "install", "-r", "-S", sizeBytes.toString())
+                    .redirectErrorStream(true)
+                    .start()
+            ParcelFileDescriptor.AutoCloseInputStream(pfd).use { src ->
+                proc.outputStream.use { dst ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n <= 0) break
+                        dst.write(buf, 0, n)
+                    }
+                    dst.flush()
+                }
+            }
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            val finished = proc.waitFor(90L, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return false to "Package install timed out after 90s"
+            }
+            val exit = proc.exitValue()
+            val ok = exit == 0 && out.contains("Success", ignoreCase = true)
+            ok to out.ifBlank { if (ok) "Success" else "exit $exit" }
+        }.getOrElse { err ->
+            runCatching { pfd.close() }
+            false to (err.message ?: "APK install failed")
+        }
     }
 
     private fun runGrantCommands(pkg: String): Pair<Boolean, String> {

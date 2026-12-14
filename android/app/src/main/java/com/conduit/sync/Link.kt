@@ -1413,6 +1413,9 @@ class Link(
         rx.close()
         owner.receivedIds.addLast(transferIdString(rx.id))
         while (owner.receivedIds.size > 32) owner.receivedIds.removeFirst()
+        if (phase == TransferPhase.Completed && rx.sha256Verified && rx.sha256Digest.size == 32 && rx.name.endsWith(".apk", ignoreCase = true)) {
+            PluginBoundary.recordVerifiedApk(rx.name, rx.uri, rx.sha256Digest, rx.total)
+        }
         reportIncoming(owner, rx, if (phase == TransferPhase.Completed) rx.total else rx.transferred, phase, error)
         if (result) queueFileResult(owner, rx.id, rx.name, phase == TransferPhase.Completed, error, phase == TransferPhase.Cancelled, sha256 = if (phase == TransferPhase.Completed) rx.sha256Digest else ByteArray(0), resumeOffset = resumeOffset)
         if (current === owner && !hasActiveFileTransfers) events.onTransfersIdle()

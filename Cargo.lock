@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-daemon"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -335,6 +335,8 @@ dependencies = [
  "mdns-sd",
  "prost",
  "prost-build",
+ "serde",
+ "serde_json",
  "sha2 0.11.0",
  "snow",
  "socket2",
@@ -349,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-iroh"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "iroh",
@@ -361,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-relay"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "socket2",
@@ -372,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-share-target"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "windows",
  "winres",
@@ -2766,6 +2768,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "serdect"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4195,3 +4210,9 @@ dependencies = [
  "quote",
  "syn 3.0.4",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

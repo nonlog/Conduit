@@ -681,6 +681,25 @@ impl Ui {
     }
 
     fn open_folder_picker(&mut self) {
+        self.open_folder_picker_for(None);
+    }
+
+    fn open_folder_picker_for(&mut self, peer_id: Option<&str>) {
+        if let Some(id) = peer_id
+            && self
+                .snap
+                .peers
+                .iter()
+                .find(|peer| peer.id == id)
+                .is_some_and(|peer| peer.state != "connected")
+        {
+            self.show_notice(
+                "Connect to this device before sending folders.",
+                NoticeKind::Error,
+            );
+            return;
+        }
+        let peer_id = peer_id.map(str::to_owned);
         let handle = HANDLE.get().cloned();
         self.operation("Opening folder picker", move || {
             let Some(path) = rfd::FileDialog::new()
@@ -689,7 +708,7 @@ impl Ui {
             else {
                 return Ok(());
             };
-            bridge::send_file_to_with_error(&path, None, move |error| {
+            bridge::send_file_to_with_error(&path, peer_id.as_deref(), move |error| {
                 let next = bridge::snapshot();
                 if let Some(handle) = handle {
                     handle.update(move |ui, _| {
@@ -2443,7 +2462,11 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
         true,
         |ui| ui.open_picker(),
     ));
-    let mut body = col().w_full().gap(14.0).child(
+    let mut body = col().w_full().gap(14.0);
+    if ui.snap.peers.len() > 1 {
+        body = body.child(target_device_bar(ui, paint));
+    }
+    body = body.child(
         row()
             .w_full()
             .center_y()
@@ -3252,13 +3275,88 @@ fn pairing(ui: &Ui, paint: Paint) -> El {
                 .max_lines(2),
             );
         }
+        let phone_list: Vec<_> = phones.collect();
+        let multi_phone = phone_list.len() > 1;
+        let multi_peer = ui.snap.peers.len() > 1;
         let mut devices = col().key("paired-devices").w_full().gap(10.0);
-        for peer in phones {
+        for peer in phone_list {
             let id = peer.id.clone();
             let (state, reachable) = peer_route_label(peer);
-            let confirming = ui.confirm.as_deref() == Some("forget-pair");
+            let confirm_key = if multi_phone {
+                format!("forget-peer-{id}")
+            } else {
+                "forget-pair".to_owned()
+            };
+            let confirming = ui.confirm.as_deref() == Some(confirm_key.as_str());
             let toggle_target = id.clone();
+            let forget_target = id.clone();
+            let send_target = id.clone();
+            let select_target = id.clone();
             let enabled = peer.enabled;
+            let mut title_row = row().gap(8.0).center_y().child(
+                text(peer.name.clone())
+                    .font(rune::TextStyle::new(16.0, 620.0))
+                    .color(paint.t.text)
+                    .truncate(),
+            );
+            if multi_peer && peer.selected {
+                title_row = title_row.child(tag("Send target", paint, true));
+            }
+            let mut peer_actions = row().gap(6.0).center_y();
+            if multi_phone && !peer.selected {
+                peer_actions = peer_actions.child(button(
+                    format!("pair-select-{id}"),
+                    "Set target",
+                    paint,
+                    false,
+                    move |ui| ui.peer_command("select", select_target.clone()),
+                ));
+            }
+            if multi_phone && reachable {
+                peer_actions = peer_actions.child(action_button(
+                    format!("pair-send-{id}"),
+                    "Send file",
+                    Some(&icons::SEND),
+                    paint,
+                    false,
+                    move |ui| ui.open_picker_for(Some(&send_target)),
+                ));
+            }
+            peer_actions = peer_actions
+                .child(button(
+                    format!("pair-toggle-{id}"),
+                    if enabled { "Disconnect" } else { "Connect" },
+                    paint,
+                    false,
+                    move |ui| {
+                        ui.peer_command(
+                            if enabled { "disconnect" } else { "connect" },
+                            toggle_target.clone(),
+                        )
+                    },
+                ))
+                .child(button(
+                    confirm_key.clone(),
+                    if confirming {
+                        "Confirm unpair"
+                    } else {
+                        "Forget"
+                    },
+                    paint,
+                    confirming,
+                    move |ui| {
+                        if !ui.confirm_action(&confirm_key) {
+                            return;
+                        }
+                        if multi_phone {
+                            ui.peer_command("forget", forget_target.clone());
+                        } else {
+                            ui.operation("Forgetting device", || {
+                                bridge::daemon_command(&["pair", "forget"]).map(|_| ())
+                            });
+                        }
+                    },
+                ));
             devices = devices.child(tonal_block(
                 paint,
                 row()
@@ -3268,54 +3366,15 @@ fn pairing(ui: &Ui, paint: Paint) -> El {
                     .gap(12.0)
                     .child(icon(&icons::SMARTPHONE, 25.0).color(paint.accent))
                     .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(5.0)
-                            .child(
-                                text(peer.name.clone())
-                                    .font(rune::TextStyle::new(16.0, 620.0))
-                                    .color(paint.t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                row()
-                                    .gap(8.0)
-                                    .center_y()
-                                    .child(muted("Trusted phone", paint))
-                                    .child(tag(state, paint, reachable)),
-                            ),
+                        col().grow(1.0).min_w(0.0).gap(5.0).child(title_row).child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(muted("Trusted phone", paint))
+                                .child(tag(state, paint, reachable)),
+                        ),
                     )
-                    .child(button(
-                        format!("pair-toggle-{id}"),
-                        if enabled { "Disconnect" } else { "Connect" },
-                        paint,
-                        false,
-                        move |ui| {
-                            ui.peer_command(
-                                if enabled { "disconnect" } else { "connect" },
-                                toggle_target.clone(),
-                            )
-                        },
-                    ))
-                    .child(button(
-                        "forget-pair",
-                        if confirming {
-                            "Confirm unpair"
-                        } else {
-                            "Forget"
-                        },
-                        paint,
-                        confirming,
-                        |ui| {
-                            if !ui.confirm_action("forget-pair") {
-                                return;
-                            }
-                            ui.operation("Forgetting device", || {
-                                bridge::daemon_command(&["pair", "forget"]).map(|_| ())
-                            });
-                        },
-                    )),
+                    .child(peer_actions),
             ));
         }
         content = content.child(devices).child(row().child(action_button(
@@ -4338,21 +4397,59 @@ fn peer_route_label(peer: &bridge::PeerDevice) -> (&'static str, bool) {
     }
 }
 
+fn target_device_bar(ui: &Ui, paint: Paint) -> El {
+    let mut chips = row().key("target-device-chips").gap(6.0).center_y();
+    for peer in &ui.snap.peers {
+        let id = peer.id.clone();
+        let (state, reachable) = peer_route_label(peer);
+        let label = if reachable {
+            format!("{} - {}", peer.name, state)
+        } else {
+            format!("{} - Offline", peer.name)
+        };
+        chips = chips.child(button(
+            format!("transfer-target-{id}"),
+            label,
+            paint,
+            peer.selected,
+            move |ui| ui.peer_command("select", id.clone()),
+        ));
+    }
+    tonal_block(
+        paint,
+        row()
+            .key("target-device-bar")
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .child(muted("Send target:", paint))
+            .child(chips),
+    )
+}
+
 fn other_computers(ui: &Ui, paint: Paint) -> El {
-    let desktops: Vec<_> = ui
+    let multi_phone = ui
         .snap
         .peers
         .iter()
-        .filter(|peer| peer.kind == "desktop")
-        .collect();
-    let online = desktops
-        .iter()
-        .filter(|peer| peer_route_label(peer).1)
-        .count();
+        .filter(|peer| peer.kind == "phone")
+        .count()
+        > 1;
+    let peers: Vec<_> = if multi_phone {
+        ui.snap.peers.iter().collect()
+    } else {
+        ui.snap
+            .peers
+            .iter()
+            .filter(|peer| peer.kind == "desktop")
+            .collect()
+    };
+    let online = peers.iter().filter(|peer| peer_route_label(peer).1).count();
     let mut rows = col().key("other-computer-rows").w_full().gap(10.0);
-    for peer in desktops {
+    for peer in peers {
         let (state, reachable) = peer_route_label(peer);
         let id = peer.id.clone();
+        let is_phone = peer.kind == "phone";
         let mut name_row = row().gap(8.0).center_y().child(
             text(peer.name.clone())
                 .font(rune::TextStyle::new(14.0, 600.0))
@@ -4366,7 +4463,8 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
             .gap(8.0)
             .center_y()
             .child(tag(state, paint, reachable));
-        if state != "Online via phone"
+        if !is_phone
+            && state != "Online via phone"
             && matches!(peer.phone_route.as_str(), "lan" | "relay" | "online")
         {
             detail = detail.child(muted("Online via phone", paint));
@@ -4388,14 +4486,14 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
                 move |ui| ui.peer_command("select", target.clone()),
             ));
         }
-        let target = id.clone();
+        let target_file = id.clone();
         actions = actions.child(action_button(
             format!("send-peer-{id}"),
             "Send file",
             Some(&icons::SEND),
             paint,
             false,
-            move |ui| ui.open_picker_for(Some(&target)),
+            move |ui| ui.open_picker_for(Some(&target_file)),
         ));
         let target = id.clone();
         let (toggle, action) = if peer.enabled {
@@ -4423,12 +4521,39 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
                         .continuous_corners()
                         .fill(paint.inset)
                         .center()
-                        .child(icon(&icons::MONITOR, 18.0).color(paint.subdued)),
+                        .child(
+                            icon(
+                                if is_phone {
+                                    &icons::SMARTPHONE
+                                } else {
+                                    &icons::MONITOR
+                                },
+                                18.0,
+                            )
+                            .color(if peer.selected {
+                                paint.accent
+                            } else {
+                                paint.subdued
+                            }),
+                        ),
                 )
                 .child(identity)
                 .child(actions),
         ));
     }
+    let (heading_icon, title, subtitle) = if multi_phone {
+        (
+            &icons::SMARTPHONE,
+            "Paired devices",
+            "Pick a send target or send directly to any connected device",
+        )
+    } else {
+        (
+            &icons::MONITOR,
+            "Other computers",
+            "Synced from your phone · direct encrypted transfer",
+        )
+    };
     card(
         "other-computers",
         paint,
@@ -4440,12 +4565,7 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
                     .w_full()
                     .center_y()
                     .justify_between()
-                    .child(section_heading(
-                        &icons::MONITOR,
-                        "Other computers",
-                        "Synced from your phone · direct encrypted transfer",
-                        paint,
-                    ))
+                    .child(section_heading(heading_icon, title, subtitle, paint))
                     .child(tag(format!("{online} online"), paint, online > 0)),
             )
             .child(rows),
@@ -6817,7 +6937,15 @@ fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
         .gap(18.0);
     if ui.page == Page::Overview {
         body = body.child(summary_connection(ui, paint, compact));
-        if ui.snap.peers.iter().any(|peer| peer.kind == "desktop") {
+        if ui.snap.peers.iter().any(|peer| peer.kind == "desktop")
+            || ui
+                .snap
+                .peers
+                .iter()
+                .filter(|peer| peer.kind == "phone")
+                .count()
+                > 1
+        {
             body = body.child(other_computers(ui, paint));
         }
         body = body.child(overview(ui, paint));
@@ -7294,6 +7422,7 @@ fn setup_native_window(window: &rune::WindowHandle) {
 }
 
 fn connected_scene(ui: &mut Ui) {
+    ui.snap.peers.clear();
     ui.snap.connection = bridge::Connection {
         state: "Connected".into(),
         device: "Android phone".into(),

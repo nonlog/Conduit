@@ -54,6 +54,8 @@ const TASK_NOTIFY_COMMAND: &str = "\0task-notify\0";
 const UPDATE_HINT_COMMAND: &str = "\0update-hint\0";
 const DEVICE_RING_COMMAND: &str = "\0device-ring\0";
 const PLUGIN_ACTION_COMMAND: &str = "\0plugin-action\0";
+const STATUS_COMMAND: &str = "\0status\0";
+const INSTALL_APK_COMMAND: &str = "\0install-apk\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferProgress {
@@ -127,10 +129,26 @@ pub struct DeviceRingRequest {
 
 #[derive(Clone, Debug)]
 pub struct PluginControlSignal {
+    pub target_peer_id: Option<String>,
     pub plugin_id: String,
     pub action: String,
     pub iroh_alpn: String,
     pub payload: Vec<u8>,
+}
+
+/// Inbound PluginControl frame emitted by a connected peer session.
+#[derive(Clone, Debug)]
+pub struct PluginControlReply {
+    pub peer_id: String,
+    pub plugin_id: String,
+    pub action: String,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedPeerInfo {
+    pub id: String,
+    pub name: String,
 }
 
 /// A user-shared web page for one peer (or the selected peer when `to` is unset).
@@ -174,6 +192,7 @@ pub async fn serve(
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     manifest_refresh_tx: broadcast::Sender<()>,
     plugin_control_tx: broadcast::Sender<PluginControlSignal>,
+    plugin_reply_tx: broadcast::Sender<PluginControlReply>,
     plugin_manager: std::sync::Arc<crate::plugins::PluginManager>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
@@ -203,6 +222,7 @@ pub async fn serve(
         let notif_control_tx = notif_control_tx.clone();
         let manifest_refresh_tx = manifest_refresh_tx.clone();
         let plugin_control_tx = plugin_control_tx.clone();
+        let plugin_reply_tx = plugin_reply_tx.clone();
         let plugin_manager = plugin_manager.clone();
         let toasts = toasts.clone();
         let transfers = transfers.clone();
@@ -224,6 +244,7 @@ pub async fn serve(
                 notif_control_tx,
                 manifest_refresh_tx,
                 plugin_control_tx,
+                plugin_reply_tx,
                 plugin_manager,
                 toasts,
                 transfers,
@@ -253,6 +274,7 @@ async fn handle(
     notif_control_tx: broadcast::Sender<NotifControlRequest>,
     manifest_refresh_tx: broadcast::Sender<()>,
     plugin_control_tx: broadcast::Sender<PluginControlSignal>,
+    plugin_reply_tx: broadcast::Sender<PluginControlReply>,
     plugin_manager: std::sync::Arc<crate::plugins::PluginManager>,
     toasts: Option<std::sync::Arc<crate::toast::Notifier>>,
     transfers: std::sync::Arc<crate::transfer::Transfers>,
@@ -327,6 +349,20 @@ async fn handle(
         reply(&mut pipe, outcome).await;
         return Ok(());
     }
+    if request == STATUS_COMMAND {
+        let payload = collect_status_json(&dir, true);
+        reply_data(&mut pipe, &payload).await;
+        return Ok(());
+    }
+    if let Some(rest) = request.strip_prefix(INSTALL_APK_COMMAND) {
+        let outcome =
+            handle_install_apk_command(&dir, rest, &plugin_control_tx, &plugin_reply_tx).await;
+        match outcome {
+            Ok(val) => reply_data(&mut pipe, &val).await,
+            Err(e) => reply(&mut pipe, Err(e)).await,
+        }
+        return Ok(());
+    }
     if let Some(rest) = request.strip_prefix(TASK_NOTIFY_COMMAND) {
         let outcome: Result<()> = (|| {
             let mut fields = rest.splitn(7, '\t');
@@ -348,9 +384,14 @@ async fn handle(
                     bail!("notification URL must be a bounded http or https URL");
                 }
             }
+            let resolved_to = if to.is_empty() {
+                None
+            } else {
+                Some(resolve_peer_target(&dir, to)?)
+            };
             task_notify_tx
                 .send(TaskNotifyRequest {
-                    to: (!to.is_empty()).then(|| to.to_owned()),
+                    to: resolved_to,
                     source: source.to_owned(),
                     title: title.to_owned(),
                     body: body.to_owned(),
@@ -465,8 +506,13 @@ async fn handle(
                 .parse()
                 .unwrap_or(30);
             let reason = fields.next().unwrap_or_default().trim();
+            let resolved_to = if to.is_empty() {
+                None
+            } else {
+                Some(resolve_peer_target(&dir, to)?)
+            };
             let _ = device_ring_tx.send(DeviceRingRequest {
-                to: (!to.is_empty()).then(|| to.to_owned()),
+                to: resolved_to,
                 stop,
                 duration_secs,
                 reason: reason.to_owned(),
@@ -492,6 +538,7 @@ async fn handle(
                     let slot = crate::plugins::validate_plugin_id(plugin_id)?;
                     plugin_manager.set_plugin_enabled(&dir, slot.id, true)?;
                     let _ = plugin_control_tx.send(PluginControlSignal {
+                        target_peer_id: None,
                         plugin_id: slot.id.to_owned(),
                         action: "enable".to_owned(),
                         iroh_alpn: slot.alpn.to_owned(),
@@ -499,6 +546,7 @@ async fn handle(
                     });
                     if slot.id == "cloud-files" {
                         let _ = plugin_control_tx.send(PluginControlSignal {
+                            target_peer_id: None,
                             plugin_id: slot.id.to_owned(),
                             action: "list".to_owned(),
                             iroh_alpn: slot.alpn.to_owned(),
@@ -506,6 +554,7 @@ async fn handle(
                         });
                     } else if matches!(slot.id, "remote-input" | "telephony-sms") {
                         let _ = plugin_control_tx.send(PluginControlSignal {
+                            target_peer_id: None,
                             plugin_id: slot.id.to_owned(),
                             action: "query_state".to_owned(),
                             iroh_alpn: slot.alpn.to_owned(),
@@ -518,6 +567,7 @@ async fn handle(
                     let slot = crate::plugins::validate_plugin_id(plugin_id)?;
                     plugin_manager.set_plugin_enabled(&dir, slot.id, false)?;
                     let _ = plugin_control_tx.send(PluginControlSignal {
+                        target_peer_id: None,
                         plugin_id: slot.id.to_owned(),
                         action: "stop".to_owned(),
                         iroh_alpn: slot.alpn.to_owned(),
@@ -529,6 +579,7 @@ async fn handle(
                     let slot = crate::plugins::validate_plugin_id(plugin_id)?;
                     plugin_manager.start_plugin(&dir, slot.id)?;
                     let _ = plugin_control_tx.send(PluginControlSignal {
+                        target_peer_id: None,
                         plugin_id: slot.id.to_owned(),
                         action: "start".to_owned(),
                         iroh_alpn: slot.alpn.to_owned(),
@@ -540,6 +591,7 @@ async fn handle(
                     let slot = crate::plugins::validate_plugin_id(plugin_id)?;
                     plugin_manager.stop_plugin(&dir, slot.id)?;
                     let _ = plugin_control_tx.send(PluginControlSignal {
+                        target_peer_id: None,
                         plugin_id: slot.id.to_owned(),
                         action: "stop".to_owned(),
                         iroh_alpn: slot.alpn.to_owned(),
@@ -566,6 +618,7 @@ async fn handle(
                     } else {
                         let bytes: Vec<u8> = raw_payload.bytes().take(14 * 1024).collect();
                         let _ = plugin_control_tx.send(PluginControlSignal {
+                            target_peer_id: None,
                             plugin_id: slot.id.to_owned(),
                             action: subaction.to_owned(),
                             iroh_alpn: slot.alpn.to_owned(),
@@ -588,7 +641,11 @@ async fn handle(
             let url = fields.next().context("shared URL is missing")?;
             let title = fields.next().unwrap_or_default();
             crate::handoff::validate_url(url)?;
-            let target = (!to.is_empty()).then(|| to.to_owned());
+            let target = if to.is_empty() {
+                None
+            } else {
+                Some(resolve_peer_target(&dir, to)?)
+            };
             if share_tx
                 .send(SharedUrlRequest {
                     to: target.clone(),
@@ -650,12 +707,22 @@ async fn handle(
             (None, request, false)
         };
 
+    let resolved_requested_peer = match requested_peer.as_deref() {
+        Some(raw) => match resolve_peer_target(&dir, raw) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                reply(&mut pipe, Err(e)).await;
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     let selected = pairing::selected_peer(&dir);
     let phone = pairing::peer_id(&dir);
     let outcome = send_path_or_queue(
         &mut pipe,
         Path::new(&path),
-        requested_peer.as_deref(),
+        resolved_requested_peer.as_deref(),
         selected.as_deref(),
         phone.as_deref(),
         no_queue,
@@ -1230,8 +1297,572 @@ fn pipe_busy(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(231)
 }
 
+async fn reply_data(pipe: &mut NamedPipeServer, value: &serde_json::Value) {
+    let line = format!("DATA {}\n", value);
+    let _ = tokio::time::timeout(Duration::from_secs(2), pipe.write_all(line.as_bytes())).await;
+    let _ = pipe.shutdown().await;
+}
+
+fn load_live_peers_tsv(dir: &Path) -> Vec<serde_json::Value> {
+    let Ok(raw) = std::fs::read_to_string(dir.join("peers.tsv")) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 8 || cols[0].is_empty() {
+                return None;
+            }
+            let id = cols[0].to_owned();
+            let name = cols[1].to_owned();
+            let kind = cols[2].to_owned();
+            let state = cols[3].to_owned();
+            let route = cols[4].to_owned();
+            let relay = cols[5].to_owned();
+            let enabled = cols[6] == "1";
+            let selected = cols[7] == "1";
+            let phone_route = cols.get(8).copied().unwrap_or_default().to_owned();
+            Some(serde_json::json!({
+                "id": id,
+                "name": name,
+                "kind": kind,
+                "state": state,
+                "connected": state == "connected",
+                "route": route,
+                "relay": relay,
+                "enabled": enabled,
+                "selected": selected,
+                "phone_route": phone_route,
+            }))
+        })
+        .collect()
+}
+
+/// Resolves a peer query by exact device_id, case-insensitive exact name, or unique substring.
+pub fn resolve_peer_info(dir: &Path, query: &str) -> Result<ResolvedPeerInfo> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("peer target cannot be empty");
+    }
+    let mut candidates: Vec<ResolvedPeerInfo> = pairing::peers(dir)
+        .into_iter()
+        .map(|p| ResolvedPeerInfo {
+            id: p.id,
+            name: p.name,
+        })
+        .collect();
+    for live in load_live_peers_tsv(dir) {
+        let Some(id) = live["id"].as_str() else {
+            continue;
+        };
+        let name = live["name"].as_str().unwrap_or_default().to_owned();
+        if let Some(existing) = candidates.iter_mut().find(|c| c.id == id) {
+            if !name.is_empty() {
+                existing.name = name;
+            }
+        } else {
+            candidates.push(ResolvedPeerInfo {
+                id: id.to_owned(),
+                name,
+            });
+        }
+    }
+    if candidates.is_empty() {
+        if let Some(id) = pairing::peer_id(dir) {
+            let name = pairing::peer_name(dir).unwrap_or_else(|| id.clone());
+            candidates.push(ResolvedPeerInfo { id, name });
+        }
+    }
+    if let Some(found) = candidates.iter().find(|c| c.id == q) {
+        return Ok(found.clone());
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let exact_name: Vec<&ResolvedPeerInfo> = candidates
+        .iter()
+        .filter(|c| c.name.to_ascii_lowercase() == q_lower)
+        .collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name[0].clone());
+    }
+    let partial: Vec<&ResolvedPeerInfo> = candidates
+        .iter()
+        .filter(|c| {
+            c.name.to_ascii_lowercase().contains(&q_lower)
+                || c.id.to_ascii_lowercase().contains(&q_lower)
+        })
+        .collect();
+    match partial.len() {
+        1 => Ok(partial[0].clone()),
+        0 => {
+            let known: Vec<String> = candidates
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.id))
+                .collect();
+            if known.is_empty() {
+                bail!("no paired Conduit devices found");
+            }
+            bail!(
+                "unknown peer target {q:?}; paired devices: {}",
+                known.join(", ")
+            );
+        }
+        _ => {
+            let names: Vec<String> = partial
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.id))
+                .collect();
+            bail!("ambiguous peer target {q:?}; matches: {}", names.join(", "));
+        }
+    }
+}
+
+pub fn resolve_peer_target(dir: &Path, query: &str) -> Result<String> {
+    Ok(resolve_peer_info(dir, query)?.id)
+}
+
+pub fn default_peer_info(dir: &Path) -> Option<ResolvedPeerInfo> {
+    let selected = pairing::selected_peer(dir).or_else(|| pairing::peer_id(dir))?;
+    resolve_peer_info(dir, &selected).ok()
+}
+
+fn resolve_connected_phone_for_apk(dir: &Path, to: Option<&str>) -> Result<ResolvedPeerInfo> {
+    let live = load_live_peers_tsv(dir);
+    if let Some(raw) = to.map(str::trim).filter(|s| !s.is_empty()) {
+        let info = resolve_peer_info(dir, raw)?;
+        let connected = live.iter().any(|p| {
+            p["id"].as_str() == Some(info.id.as_str()) && p["connected"].as_bool() == Some(true)
+        });
+        if !connected {
+            bail!(
+                "target device {} ({}) is not currently connected",
+                info.name,
+                info.id
+            );
+        }
+        return Ok(info);
+    }
+    if let Some(sel) = live.iter().find(|p| {
+        p["kind"].as_str() == Some("phone")
+            && p["connected"].as_bool() == Some(true)
+            && p["selected"].as_bool() == Some(true)
+    }) {
+        return Ok(ResolvedPeerInfo {
+            id: sel["id"].as_str().unwrap_or_default().to_owned(),
+            name: sel["name"].as_str().unwrap_or_default().to_owned(),
+        });
+    }
+    if let Some(any) = live
+        .iter()
+        .find(|p| p["kind"].as_str() == Some("phone") && p["connected"].as_bool() == Some(true))
+    {
+        return Ok(ResolvedPeerInfo {
+            id: any["id"].as_str().unwrap_or_default().to_owned(),
+            name: any["name"].as_str().unwrap_or_default().to_owned(),
+        });
+    }
+    bail!("no connected Conduit phone is currently online")
+}
+
+/// Builds a structured JSON status snapshot from the daemon state directory.
+pub fn collect_status_json(dir: &Path, daemon_running: bool) -> serde_json::Value {
+    let mut status_map = std::collections::BTreeMap::<String, String>::new();
+    if let Ok(raw) = std::fs::read_to_string(dir.join("status.txt")) {
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                status_map.insert(k.trim().to_owned(), v.trim().to_owned());
+            }
+        }
+    }
+    let selected_peer_id = pairing::selected_peer(dir);
+    let mut peers = load_live_peers_tsv(dir);
+    if peers.is_empty() {
+        for p in pairing::peers(dir) {
+            let sel = selected_peer_id.as_deref() == Some(p.id.as_str());
+            peers.push(serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "kind": p.kind.as_str(),
+                "state": "offline",
+                "connected": false,
+                "route": "",
+                "relay": "",
+                "enabled": p.enabled,
+                "selected": sel,
+                "phone_route": "",
+            }));
+        }
+    } else if !daemon_running {
+        for p in &mut peers {
+            p["state"] = serde_json::json!("offline");
+            p["connected"] = serde_json::json!(false);
+        }
+    }
+    let recent_transfers: Vec<serde_json::Value> =
+        std::fs::read_to_string(dir.join("transfers.tsv"))
+            .unwrap_or_default()
+            .lines()
+            .take(10)
+            .filter_map(|line| {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() < 6 {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "id": cols[0],
+                    "direction": cols[1],
+                    "transferred": cols[2].parse::<u64>().unwrap_or(0),
+                    "total": cols[3].parse::<u64>().unwrap_or(0),
+                    "state": cols[4],
+                    "name": cols[5],
+                    "error": cols.get(6).copied().unwrap_or_default(),
+                }))
+            })
+            .collect();
+    let offline_queue_count = std::fs::read_to_string(dir.join("offline-queue.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let link_enabled = status_map
+        .get("link_enabled")
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    let state = if daemon_running {
+        status_map
+            .get("state")
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_owned())
+    } else {
+        "daemon_stopped".to_owned()
+    };
+    serde_json::json!({
+        "daemon_running": daemon_running,
+        "version": env!("CARGO_PKG_VERSION"),
+        "state": state,
+        "link_enabled": link_enabled,
+        "selected_peer_id": selected_peer_id,
+        "peers": peers,
+        "recent_transfers": recent_transfers,
+        "offline_queue_count": offline_queue_count,
+    })
+}
+
+async fn handle_install_apk_command(
+    dir: &Path,
+    rest: &str,
+    plugin_control_tx: &broadcast::Sender<PluginControlSignal>,
+    plugin_reply_tx: &broadcast::Sender<PluginControlReply>,
+) -> Result<serde_json::Value> {
+    let mut fields = rest.splitn(3, '\t');
+    let to = fields.next().unwrap_or_default().trim();
+    let sha256_hex = fields
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let filename = fields.next().unwrap_or_default().trim();
+    if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("install-apk requires a 64-character lowercase SHA-256 hex digest");
+    }
+    let peer = resolve_connected_phone_for_apk(dir, (!to.is_empty()).then_some(to))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let req_id = format!(
+        "{:016x}",
+        nanos ^ (std::process::id() as u64).rotate_left(17)
+    );
+
+    let mut replies = plugin_reply_tx.subscribe();
+    let payload = format!("{req_id}\t{sha256_hex}\t{filename}").into_bytes();
+    plugin_control_tx
+        .send(PluginControlSignal {
+            target_peer_id: Some(peer.id.clone()),
+            plugin_id: "apk-installer".to_owned(),
+            action: "install_apk".to_owned(),
+            iroh_alpn: String::new(),
+            payload,
+        })
+        .map_err(|_| anyhow::anyhow!("no live Conduit peer session is listening"))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(95);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            bail!("timed out waiting for APK install confirmation from {} (update Conduit Android to v0.1.57+ or use adb_serial fallback)", peer.name);
+        }
+        let remaining = deadline - now;
+        match tokio::time::timeout(remaining, replies.recv()).await {
+            Ok(Ok(reply)) => {
+                if reply.peer_id != peer.id
+                    || reply.plugin_id != "apk-installer"
+                    || reply.action != "install_result"
+                {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&reply.payload);
+                let mut parts = text.splitn(4, '\t');
+                let rid = parts.next().unwrap_or_default().trim();
+                if rid != req_id {
+                    continue;
+                }
+                let ok = parts.next().unwrap_or("0").trim() == "1";
+                let method = parts.next().unwrap_or("unknown").trim().to_owned();
+                let detail = parts.next().unwrap_or_default().trim().to_owned();
+                return Ok(serde_json::json!({
+                    "ok": ok,
+                    "peer_id": peer.id,
+                    "peer_name": peer.name,
+                    "method": method,
+                    "detail": detail,
+                }));
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                bail!(
+                    "plugin reply channel closed while waiting for {}",
+                    peer.name
+                );
+            }
+            Err(_) => {
+                bail!(
+                    "timed out waiting for APK install confirmation from {}",
+                    peer.name
+                );
+            }
+        }
+    }
+}
+
+/// Queries live daemon status over the named pipe, falling back to persisted files if stopped.
+pub async fn query_status(dir: &Path) -> serde_json::Value {
+    match data_command(STATUS_COMMAND, "daemon status", LOCAL_RESULT_TIMEOUT).await {
+        Ok(val) => val,
+        Err(_) => collect_status_json(dir, false),
+    }
+}
+
+/// Triggers on-demand verified APK installation on a connected phone via PluginControl.
+pub async fn install_apk_remote(
+    to: Option<&str>,
+    sha256_hex: &str,
+    filename: &str,
+) -> Result<serde_json::Value> {
+    let clean = |s: &str| s.replace(['\t', '\r', '\n', '\0'], " ");
+    let cmd = format!(
+        "{INSTALL_APK_COMMAND}{}\t{}\t{}",
+        clean(to.unwrap_or_default()),
+        clean(sha256_hex),
+        clean(filename),
+    );
+    data_command(&cmd, "remote APK install", Duration::from_secs(100)).await
+}
+
+async fn data_command(command: &str, what: &str, timeout: Duration) -> Result<serde_json::Value> {
+    let bytes = command.as_bytes();
+    let mut client = open_client().await?;
+    client.write_u32(bytes.len() as u32).await?;
+    client.write_all(bytes).await?;
+    let mut reply = Vec::new();
+    tokio::time::timeout(
+        timeout + Duration::from_secs(2),
+        client.read_to_end(&mut reply),
+    )
+    .await
+    .with_context(|| format!("timed out waiting for {what}"))??;
+    let reply = String::from_utf8(reply).context("control response is not UTF-8")?;
+    if let Some(json_str) = reply.strip_prefix("DATA ") {
+        serde_json::from_str(json_str.trim()).context("parsing local control JSON response")
+    } else if let Some(error) = reply.strip_prefix("ERR ") {
+        bail!("{}", error.trim_end())
+    } else {
+        bail!("unexpected local control response {reply:?}")
+    }
+}
+
+/// Computes lowercase SHA-256 hex digest and byte length of a local file.
+pub fn sha256_file_hex(path: &Path) -> Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok((hex, total))
+}
+
+/// Full pipeline: transfer APK via Conduit (resumable + SHA-256 verified), then install on-demand
+/// via Zygisk-Sui/Shizuku/su on the phone, with optional 1-line ADB pm install fallback.
+pub async fn send_and_install_apk(
+    dir: &Path,
+    to: Option<&str>,
+    apk_path: &Path,
+    adb_serial: Option<&str>,
+) -> Result<serde_json::Value> {
+    if !apk_path.is_file() {
+        bail!("APK file does not exist: {}", apk_path.display());
+    }
+    let filename = apk_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !filename.to_ascii_lowercase().ends_with(".apk") {
+        bail!("file must end with .apk: {filename}");
+    }
+    let (sha256_hex, size_bytes) = sha256_file_hex(apk_path)?;
+    let resolved_peer = match to {
+        Some(q) => Some(resolve_peer_info(dir, q)?),
+        None => default_peer_info(dir),
+    };
+
+    let t_transfer = std::time::Instant::now();
+    let sent_path = queue_to_progress_opts(to, apk_path, true, |_, _| {}).await?;
+    let transfer_ms = t_transfer.elapsed().as_millis() as u64;
+
+    let t_install = std::time::Instant::now();
+    let remote_res = install_apk_remote(to, &sha256_hex, &filename).await;
+    let install_ms = t_install.elapsed().as_millis() as u64;
+
+    match remote_res {
+        Ok(val) if val["ok"].as_bool() == Some(true) => Ok(serde_json::json!({
+            "ok": true,
+            "transferred": true,
+            "installed": true,
+            "method": val["method"],
+            "detail": val["detail"],
+            "peer_id": val["peer_id"],
+            "peer_name": val["peer_name"],
+            "path": sent_path.display().to_string(),
+            "filename": filename,
+            "size_bytes": size_bytes,
+            "sha256": sha256_hex,
+            "transfer_ms": transfer_ms,
+            "install_ms": install_ms,
+        })),
+        remote_other => {
+            let (remote_method, remote_detail) = match &remote_other {
+                Ok(v) => (
+                    v["method"].as_str().unwrap_or("unknown").to_owned(),
+                    v["detail"].as_str().unwrap_or_default().to_owned(),
+                ),
+                Err(e) => ("unavailable".to_owned(), format!("{e:#}")),
+            };
+            if let Some(serial) = adb_serial.map(str::trim).filter(|s| !s.is_empty()) {
+                if !filename.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ' | '(' | ')')
+                }) {
+                    bail!("APK filename contains unsafe characters for ADB fallback: {filename}");
+                }
+                let remote_apk = format!("/sdcard/Download/{filename}");
+                let t_adb = std::time::Instant::now();
+                let out = std::process::Command::new("adb")
+                    .args(["-s", serial, "shell", "pm", "install", "-r", &remote_apk])
+                    .output()
+                    .context("running adb pm install fallback")?;
+                let combined = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .trim()
+                .to_owned();
+                let adb_ok = out.status.success() && combined.contains("Success");
+                return Ok(serde_json::json!({
+                    "ok": adb_ok,
+                    "transferred": true,
+                    "installed": adb_ok,
+                    "method": "adb_pm_install",
+                    "detail": combined,
+                    "remote_installer_fallback_reason": remote_detail,
+                    "peer_id": resolved_peer.as_ref().map(|p| p.id.as_str()),
+                    "peer_name": resolved_peer.as_ref().map(|p| p.name.as_str()),
+                    "path": sent_path.display().to_string(),
+                    "filename": filename,
+                    "size_bytes": size_bytes,
+                    "sha256": sha256_hex,
+                    "transfer_ms": transfer_ms,
+                    "install_ms": t_adb.elapsed().as_millis() as u64,
+                }));
+            }
+            Ok(serde_json::json!({
+                "ok": false,
+                "transferred": true,
+                "installed": false,
+                "method": remote_method,
+                "detail": remote_detail,
+                "hint": "APK was transferred and SHA-256 verified to /sdcard/Download; grant Zygisk-Sui/Shizuku or pass adb_serial for unattended install.",
+                "peer_id": resolved_peer.as_ref().map(|p| p.id.as_str()),
+                "peer_name": resolved_peer.as_ref().map(|p| p.name.as_str()),
+                "path": sent_path.display().to_string(),
+                "filename": filename,
+                "size_bytes": size_bytes,
+                "sha256": sha256_hex,
+                "transfer_ms": transfer_ms,
+                "install_ms": install_ms,
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolve_peer_info_matches_id_name_and_unique_substring() {
+        let dir = std::env::temp_dir().join(format!("conduit-peer-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("peers.tsv"),
+            concat!(
+                "peer_alpha_00000000000000000000000000000001\tOnePlus 12\tphone\tconnected\trelay\trelay.example:41113\t1\t1\t\n",
+                "peer_beta_000000000000000000000000000000002\tRedmi Note 12 Turbo\tphone\tconnected\tlan\t\t1\t0\tlan\n",
+            ),
+        )
+        .unwrap();
+
+        // Exact ID
+        let by_id = resolve_peer_info(&dir, "peer_alpha_00000000000000000000000000000001").unwrap();
+        assert_eq!(by_id.name, "OnePlus 12");
+
+        // Case-insensitive exact name
+        let by_name = resolve_peer_info(&dir, "oneplus 12").unwrap();
+        assert_eq!(by_name.id, "peer_alpha_00000000000000000000000000000001");
+
+        // Unique substring
+        let by_sub = resolve_peer_info(&dir, "redmi").unwrap();
+        assert_eq!(by_sub.id, "peer_beta_000000000000000000000000000000002");
+
+        // Ambiguous substring ('12' matches both OnePlus 12 and Redmi Note 12 Turbo)
+        let amb = resolve_peer_info(&dir, "12").unwrap_err();
+        assert!(amb.to_string().contains("ambiguous"));
+
+        // Unknown target
+        let unk = resolve_peer_info(&dir, "pixel").unwrap_err();
+        assert!(unk.to_string().contains("unknown peer target"));
+
+        let status = collect_status_json(&dir, true);
+        assert_eq!(status["daemon_running"], true);
+        assert_eq!(status["peers"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

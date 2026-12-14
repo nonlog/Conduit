@@ -23,6 +23,7 @@ mod handoff;
 mod image;
 mod link_intent;
 mod localsend;
+mod mcp;
 mod notification_history;
 mod offline_queue;
 mod pairing;
@@ -220,16 +221,139 @@ async fn run() -> Result<()> {
             &windows::core::HSTRING::from("Conduit.Desktop"),
         );
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "conduit_daemon=info".into()),
-        )
-        .init();
+    let peek_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let is_mcp = peek_args.get(1).is_some_and(|a| a == "mcp");
+    let is_machine_cli = is_mcp || peek_args.iter().skip(1).any(|a| a == "--json");
+    let default_filter = if is_mcp {
+        "conduit_daemon=warn"
+    } else {
+        "conduit_daemon=info"
+    };
+    if is_machine_cli {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| default_filter.into()),
+            )
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| default_filter.into()),
+            )
+            .init();
+    }
 
     let mut args = std::env::args_os();
     let _exe = args.next();
     if let Some(command) = args.next() {
+        if command == "mcp" {
+            let dir = config_dir()?;
+            mcp::run(dir).await?;
+            return Ok(());
+        }
+        if command == "status" {
+            let mut as_json = false;
+            for arg in args {
+                if arg == "--json" {
+                    as_json = true;
+                } else {
+                    bail!("usage: conduit-daemon status [--json]");
+                }
+            }
+            let dir = config_dir()?;
+            let status = control::query_status(&dir).await;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "Conduit {} (daemon={}, state={}, link_enabled={}, offline_queue={})",
+                    status["version"].as_str().unwrap_or("?"),
+                    if status["daemon_running"].as_bool() == Some(true) {
+                        "running"
+                    } else {
+                        "stopped"
+                    },
+                    status["state"].as_str().unwrap_or("?"),
+                    status["link_enabled"].as_bool().unwrap_or(false),
+                    status["offline_queue_count"].as_u64().unwrap_or(0),
+                );
+                if let Some(peers) = status["peers"].as_array() {
+                    for peer in peers {
+                        let star = if peer["selected"].as_bool() == Some(true) {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        let route = peer["route"].as_str().unwrap_or_default();
+                        let relay = peer["relay"].as_str().unwrap_or_default();
+                        let via = if !relay.is_empty() {
+                            format!("{route}:{relay}")
+                        } else if !route.is_empty() {
+                            route.to_owned()
+                        } else {
+                            "-".to_owned()
+                        };
+                        println!(
+                            "  {star} {} [{}] {} ({}) id={}",
+                            peer["name"].as_str().unwrap_or("?"),
+                            peer["kind"].as_str().unwrap_or("?"),
+                            peer["state"].as_str().unwrap_or("?"),
+                            via,
+                            peer["id"].as_str().unwrap_or("?"),
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if command == "install-apk" {
+            let usage = "usage: conduit-daemon install-apk [--to <name-or-id>] [--adb-serial <serial>] [--json] <apk-path>";
+            let mut to = None;
+            let mut adb_serial = None;
+            let mut as_json = false;
+            let mut apk_path: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                let s = arg.to_string_lossy();
+                if s == "--to" {
+                    to = Some(args.next().context(usage)?.to_string_lossy().into_owned());
+                } else if s == "--adb-serial" {
+                    adb_serial = Some(args.next().context(usage)?.to_string_lossy().into_owned());
+                } else if s == "--json" {
+                    as_json = true;
+                } else if apk_path.is_none() {
+                    apk_path = Some(PathBuf::from(arg));
+                } else {
+                    bail!(usage);
+                }
+            }
+            let apk = apk_path.context(usage)?;
+            let dir = config_dir()?;
+            let res =
+                control::send_and_install_apk(&dir, to.as_deref(), &apk, adb_serial.as_deref())
+                    .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "APK {} -> {} (installed={}, method={}): {}",
+                    res["filename"].as_str().unwrap_or("?"),
+                    res["peer_name"].as_str().unwrap_or("peer"),
+                    res["installed"].as_bool().unwrap_or(false),
+                    res["method"].as_str().unwrap_or("?"),
+                    res["detail"].as_str().unwrap_or(""),
+                );
+            }
+            if res["ok"].as_bool() != Some(true) {
+                bail!(
+                    "{}",
+                    res["detail"].as_str().unwrap_or("APK installation failed")
+                );
+            }
+            return Ok(());
+        }
         if command == "cancel-transfer" {
             let id = args
                 .next()
@@ -241,9 +365,10 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         if command == "send" {
-            let usage = "usage: conduit-daemon send [--to <id>] [--no-queue] <file-or-folder>...";
+            let usage = "usage: conduit-daemon send [--to <name-or-id>] [--no-queue] [--json] <file-or-folder>...";
             let mut to = None;
             let mut no_queue = false;
+            let mut as_json = false;
             let mut sources: Vec<PathBuf> = Vec::new();
             while let Some(arg) = args.next() {
                 if arg == "--to" {
@@ -251,6 +376,8 @@ async fn run() -> Result<()> {
                     to = Some(id.to_string_lossy().into_owned());
                 } else if arg == "--no-queue" {
                     no_queue = true;
+                } else if arg == "--json" {
+                    as_json = true;
                 } else {
                     sources.push(PathBuf::from(arg));
                 }
@@ -258,23 +385,62 @@ async fn run() -> Result<()> {
             if sources.is_empty() {
                 bail!("{usage}");
             }
+            let dir = config_dir()?;
+            let resolved_peer = match to.as_deref() {
+                Some(q) => control::resolve_peer_info(&dir, q).ok(),
+                None => control::default_peer_info(&dir),
+            };
             let mut stdout = std::io::stdout();
+            let mut results: Vec<serde_json::Value> = Vec::new();
             for source in sources {
+                let started = Instant::now();
+                let (sha256, size_bytes) = if as_json && source.is_file() {
+                    let (h, sz) = control::sha256_file_hex(&source)?;
+                    (Some(h), Some(sz))
+                } else {
+                    (None, None)
+                };
                 let path = control::queue_to_progress_opts(
                     to.as_deref(),
                     &source,
                     no_queue,
                     |transferred, total| {
-                        let _ = writeln!(stdout, "PROGRESS {transferred} {total}");
+                        if !as_json {
+                            let _ = writeln!(stdout, "PROGRESS {transferred} {total}");
+                        }
                     },
                 )
                 .await?;
-                let _ = writeln!(
-                    stdout,
-                    "Sent to {}: {}",
-                    to.as_deref().unwrap_or("peer"),
-                    path.display()
-                );
+                if as_json {
+                    results.push(serde_json::json!({
+                        "ok": true,
+                        "peer_id": resolved_peer.as_ref().map(|p| p.id.as_str()),
+                        "peer_name": resolved_peer.as_ref().map(|p| p.name.as_str()),
+                        "path": path.display().to_string(),
+                        "filename": path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        "size_bytes": size_bytes,
+                        "sha256": sha256,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "Sent to {}: {}",
+                        resolved_peer
+                            .as_ref()
+                            .map(|p| p.name.as_str())
+                            .or(to.as_deref())
+                            .unwrap_or("peer"),
+                        path.display()
+                    );
+                }
+            }
+            if as_json {
+                if results.len() == 1 {
+                    println!("{}", serde_json::to_string_pretty(&results[0])?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                }
             }
             return Ok(());
         }
@@ -380,6 +546,7 @@ async fn run() -> Result<()> {
                 url: String::new(),
                 urgent: false,
             };
+            let mut as_json = false;
             let mut body_parts: Vec<String> = Vec::new();
             while let Some(arg) = args.next() {
                 let text = arg.to_string_lossy();
@@ -394,6 +561,8 @@ async fn run() -> Result<()> {
                     req.url = args.next().context(usage)?.to_string_lossy().into_owned();
                 } else if text == "--urgent" || text == "-u" {
                     req.urgent = true;
+                } else if text == "--json" {
+                    as_json = true;
                 } else if req.title.is_empty() {
                     req.title = text.into_owned();
                 } else {
@@ -405,7 +574,19 @@ async fn run() -> Result<()> {
                 bail!("{usage}");
             }
             control::task_notify(&req).await?;
-            println!("Notified phone");
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "to": req.to,
+                        "title": req.title,
+                        "source": req.source,
+                    }))?
+                );
+            } else {
+                println!("Notified phone");
+            }
             return Ok(());
         }
         if command == "peer" {
@@ -919,7 +1100,7 @@ async fn run() -> Result<()> {
                     let slot = plugins::validate_plugin_id(&id)?;
                     match control::plugin_action(&action, slot.id).await {
                         Ok(()) => println!("Add-on {}: {}", slot.id, action),
-                        Err(err) if matches!(action.as_str(), "enable" | "disable") => {
+                        Err(_err) if matches!(action.as_str(), "enable" | "disable") => {
                             let cfg = config::Config::load(&dir).unwrap_or_default();
                             let mgr =
                                 plugins::PluginManager::new(&dir, &cfg.resolved_enabled_plugins());
@@ -1071,7 +1252,10 @@ async fn run() -> Result<()> {
         tokio::spawn(async move {
             loop {
                 match offline_clips.recv().await {
-                    Ok(clip::Clip::Text(text)) => {
+                    Ok(clip::ClipEvent {
+                        origin_peer_id: None,
+                        clip: clip::Clip::Text(text),
+                    }) => {
                         let selected = pairing::selected_peer(&oq_dir);
                         let phone = pairing::peer_id(&oq_dir);
                         if transfers
@@ -1082,7 +1266,10 @@ async fn run() -> Result<()> {
                             let _ = oq.enqueue_clipboard_text(peer, text);
                         }
                     }
-                    Ok(clip::Clip::Files(paths)) => {
+                    Ok(clip::ClipEvent {
+                        origin_peer_id: None,
+                        clip: clip::Clip::Files(paths),
+                    }) => {
                         let selected = pairing::selected_peer(&oq_dir);
                         let phone = pairing::peer_id(&oq_dir);
                         if transfers
@@ -1099,7 +1286,7 @@ async fn run() -> Result<()> {
                             }
                         }
                     }
-                    Ok(clip::Clip::Image(_)) => {}
+                    Ok(clip::ClipEvent { .. }) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1128,6 +1315,8 @@ async fn run() -> Result<()> {
     let control_manifest_refresh_tx = manifest_refresh_tx.clone();
     let (plugin_control_tx, _) = broadcast::channel::<control::PluginControlSignal>(8);
     let control_plugin_control_tx = plugin_control_tx.clone();
+    let (plugin_reply_tx, _) = broadcast::channel::<control::PluginControlReply>(32);
+    let control_plugin_reply_tx = plugin_reply_tx.clone();
     let plugin_manager = Arc::new(plugins::PluginManager::new(
         &dir,
         &user_config.resolved_enabled_plugins(),
@@ -1196,6 +1385,7 @@ async fn run() -> Result<()> {
             control_notif_control_tx,
             control_manifest_refresh_tx,
             control_plugin_control_tx,
+            control_plugin_reply_tx,
             control_plugin_manager,
             control_toasts,
             control_transfers,
@@ -1889,6 +2079,7 @@ async fn run() -> Result<()> {
         let notif_control_tx = notif_control_tx.clone();
         let manifest_refresh_tx = manifest_refresh_tx.clone();
         let plugin_control_tx = plugin_control_tx.clone();
+        let plugin_reply_tx = plugin_reply_tx.clone();
         let plugin_manager = plugin_manager.clone();
         let data_dir = dir.clone();
         let history = history.clone();
@@ -1927,6 +2118,7 @@ async fn run() -> Result<()> {
                 &notif_control_tx,
                 &manifest_refresh_tx,
                 &plugin_control_tx,
+                &plugin_reply_tx,
                 &plugin_manager,
                 &end_tx,
                 &data_dir,
@@ -2231,6 +2423,7 @@ async fn serve(
     notif_control_tx: &broadcast::Sender<control::NotifControlRequest>,
     manifest_refresh_tx: &broadcast::Sender<()>,
     plugin_control_tx: &broadcast::Sender<control::PluginControlSignal>,
+    plugin_reply_tx: &broadcast::Sender<control::PluginControlReply>,
     plugin_manager: &Arc<plugins::PluginManager>,
     end_tx: &mpsc::UnboundedSender<DaemonEvent>,
     data_dir: &std::path::Path,
@@ -2607,6 +2800,13 @@ async fn serve(
                     continue;
             },
             local = clips.recv(), if !heartbeat.awaiting_pong() && data_ready => {
+                let local = match local {
+                    Ok(event) if event.origin_peer_id.as_deref() == Some(remote_id.as_str()) => {
+                        continue;
+                    }
+                    Ok(event) => Ok(event.clip),
+                    Err(e) => Err(e),
+                };
                 match local {
                     Ok(clip::Clip::Text(text)) => {
                         let clip = pb::ClipText {
@@ -2946,6 +3146,9 @@ async fn serve(
             }
             plugin_sig = plugin_controls.recv(), if !heartbeat.awaiting_pong() && control_ready => {
                 if let Ok(sig) = plugin_sig {
+                    if sig.target_peer_id.as_deref().is_some_and(|id| id != remote_id) {
+                        continue;
+                    }
                     let msg = pb::PluginControl {
                         plugin_id: sig.plugin_id,
                         action: sig.action,
@@ -3012,10 +3215,12 @@ async fn serve(
                     continue;
                 };
                 info!(bytes = clip.text.len(), mime = %clip.mime, "clip text in");
+                let relayed_text = clip.text.clone();
                 // A clipboard failure is the peer's problem, not the session's.
                 if let Err(e) = image_jobs.try_send(image::IncomingWork::Text(clip.text)) {
                     warn!(error = %e, "could not set the clipboard");
                 }
+                bridge.relay_from_peer(&remote_id, clip::Clip::Text(relayed_text));
             }
             // A bad image is dropped, never fatal — same rule as a bad notification.
             // The peer controls every field here, so a refused header must cost this
@@ -3066,12 +3271,16 @@ async fn serve(
                         let screenshot = assembly.is_screenshot();
                         incoming = None;
                         info!(bytes = png.len(), photo, screenshot, "image complete");
+                        let relayed_png = if !photo { Some(Arc::new(png.clone())) } else { None };
                         if let Err(e) = image_jobs.try_send(image::IncomingWork::Image {
                             bytes: png,
                             photo,
                             screenshot,
                         }) {
                             warn!(error = %e, "image processing queue closed");
+                        }
+                        if let Some(png_bytes) = relayed_png {
+                            bridge.relay_from_peer(&remote_id, clip::Clip::Image(png_bytes));
                         }
                     }
                     Err(e) => {
@@ -3670,6 +3879,15 @@ async fn serve(
                     warn!("malformed plugin control dropped");
                     continue;
                 };
+                let _ = plugin_reply_tx.send(control::PluginControlReply {
+                    peer_id: remote_id.clone(),
+                    plugin_id: ctrl.plugin_id.clone(),
+                    action: ctrl.action.clone(),
+                    payload: ctrl.payload.clone(),
+                });
+                if ctrl.plugin_id == "apk-installer" {
+                    continue;
+                }
                 if let Err(err) = plugin_manager.handle_remote_control(data_dir, &ctrl) {
                     warn!(
                         plugin = %ctrl.plugin_id,

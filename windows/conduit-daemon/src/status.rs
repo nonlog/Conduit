@@ -87,6 +87,7 @@ impl StatusFile {
                     }
                 })
                 .collect();
+            reconcile_primary(snapshot);
         });
     }
 
@@ -95,11 +96,6 @@ impl StatusFile {
             if snapshot.paused {
                 return;
             }
-            snapshot.state = "linked".into();
-            snapshot.peer_id = peer_id.into();
-            snapshot.peer_name.clear();
-            snapshot.path = path.into();
-            snapshot.relay = relay.unwrap_or("").into();
             if let Some(row) = snapshot.peers.iter_mut().find(|row| row.id == peer_id) {
                 row.state = "connected";
                 row.route = if path.starts_with("relay") {
@@ -113,6 +109,13 @@ impl StatusFile {
                 if row.kind == "phone" {
                     row.phone_route = row.route.into();
                 }
+                reconcile_primary(snapshot);
+            } else {
+                snapshot.state = "linked".into();
+                snapshot.peer_id = peer_id.into();
+                snapshot.peer_name.clear();
+                snapshot.path = path.into();
+                snapshot.relay = relay.unwrap_or("").into();
             }
         });
     }
@@ -151,17 +154,21 @@ impl StatusFile {
                     row.phone_route.clear();
                 }
             }
-            if snapshot.peer_id == peer_id {
-                snapshot.state = if snapshot.paused {
-                    "paused"
-                } else {
-                    "disconnected"
+            if snapshot.peers.is_empty() {
+                if snapshot.peer_id == peer_id {
+                    snapshot.state = if snapshot.paused {
+                        "paused"
+                    } else {
+                        "disconnected"
+                    }
+                    .into();
+                    snapshot.peer_name.clear();
+                    snapshot.peer_id.clear();
+                    snapshot.path.clear();
+                    snapshot.relay.clear();
                 }
-                .into();
-                snapshot.peer_name.clear();
-                snapshot.peer_id.clear();
-                snapshot.path.clear();
-                snapshot.relay.clear();
+            } else {
+                reconcile_primary(snapshot);
             }
         });
     }
@@ -197,7 +204,7 @@ impl StatusFile {
 
     pub fn peer_name(&self, name: &str) {
         self.update(|snapshot| {
-            if !snapshot.paused {
+            if !snapshot.paused && snapshot.peer_name.is_empty() {
                 snapshot.peer_name = name.into();
             }
         });
@@ -236,6 +243,44 @@ impl StatusFile {
         let current = self.current.lock().expect("status mutex poisoned");
         write_snapshot(&self.path, &current)?;
         write_peers(&self.dir.join(PEERS_FILE), &current)
+    }
+}
+
+/// Keeps top-level `status.txt` aligned with the selected connected peer (falling back to any
+/// connected phone, then any connected peer) so connecting/disconnecting a second device never
+/// overwrites the active target or falsely marks the daemon disconnected.
+fn reconcile_primary(snapshot: &mut Snapshot) {
+    if snapshot.paused {
+        snapshot.state = "paused".into();
+        snapshot.peer_name.clear();
+        snapshot.peer_id.clear();
+        snapshot.path.clear();
+        snapshot.relay.clear();
+        return;
+    }
+    let chosen = snapshot
+        .peers
+        .iter()
+        .find(|row| row.selected && row.state == "connected")
+        .or_else(|| {
+            snapshot
+                .peers
+                .iter()
+                .find(|row| row.kind == "phone" && row.state == "connected")
+        })
+        .or_else(|| snapshot.peers.iter().find(|row| row.state == "connected"));
+    if let Some(row) = chosen {
+        snapshot.state = "linked".into();
+        snapshot.peer_id = row.id.clone();
+        snapshot.peer_name = row.name.clone();
+        snapshot.path = row.route.to_owned();
+        snapshot.relay = row.relay.clone();
+    } else {
+        snapshot.state = "disconnected".into();
+        snapshot.peer_name.clear();
+        snapshot.peer_id.clear();
+        snapshot.path.clear();
+        snapshot.relay.clear();
     }
 }
 

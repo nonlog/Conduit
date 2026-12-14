@@ -160,9 +160,221 @@ internal object PluginBoundary {
             "device.ring",
             "transport.iroh_quic",
             "transport.usb_adb",
+            "plugin.apk-installer",
         )
 
     private val activeConnections = ConcurrentHashMap<String, ServiceConnection>()
+
+    internal data class VerifiedReceivedApk(
+        val name: String,
+        val uri: android.net.Uri?,
+        val sha256Hex: String,
+        val sizeBytes: Long,
+        val receivedAtMs: Long,
+    )
+
+    private const val APK_INSTALL_TTL_MS = 30L * 60L * 1000L
+    private const val MAX_VERIFIED_APKS = 16
+    private val verifiedApksLock = Any()
+    private val verifiedApks = ArrayDeque<VerifiedReceivedApk>()
+
+    fun recordVerifiedApk(
+        name: String,
+        uri: android.net.Uri?,
+        sha256Digest: ByteArray,
+        sizeBytes: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (sha256Digest.size != 32 || sizeBytes <= 0L) return
+        val hex = sha256Digest.joinToString("") { "%02x".format(it) }
+        synchronized(verifiedApksLock) {
+            pruneVerifiedApksLocked(nowMs)
+            verifiedApks.removeAll { it.sha256Hex == hex }
+            verifiedApks.addLast(VerifiedReceivedApk(name, uri, hex, sizeBytes, nowMs))
+            while (verifiedApks.size > MAX_VERIFIED_APKS) {
+                verifiedApks.removeFirst()
+            }
+        }
+    }
+
+    internal fun lookupVerifiedApk(
+        sha256Hex: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): VerifiedReceivedApk? {
+        val normalized = sha256Hex.trim().lowercase()
+        if (normalized.length != 64 || !normalized.all { it in '0'..'9' || it in 'a'..'f' }) return null
+        synchronized(verifiedApksLock) {
+            pruneVerifiedApksLocked(nowMs)
+            return verifiedApks.lastOrNull { it.sha256Hex == normalized }
+        }
+    }
+
+    internal fun clearVerifiedApksForTest() {
+        synchronized(verifiedApksLock) { verifiedApks.clear() }
+    }
+
+    private fun pruneVerifiedApksLocked(nowMs: Long) {
+        while (verifiedApks.isNotEmpty() && nowMs - verifiedApks.first().receivedAtMs > APK_INSTALL_TTL_MS) {
+            verifiedApks.removeFirst()
+        }
+    }
+
+    internal data class ApkInstallRequest(
+        val requestId: String,
+        val sha256Hex: String,
+        val filename: String,
+    )
+
+    internal fun parseApkInstallPayload(payloadStr: String): ApkInstallRequest? {
+        val parts = payloadStr.split('\t', limit = 3)
+        val requestId = parts.getOrNull(0).orEmpty().trim()
+        val sha256Hex = parts.getOrNull(1).orEmpty().trim().lowercase()
+        val filename = parts.getOrNull(2).orEmpty().trim()
+        if (requestId.isEmpty() || requestId.length > 64) return null
+        if (sha256Hex.length != 64 || !sha256Hex.all { it in '0'..'9' || it in 'a'..'f' }) return null
+        return ApkInstallRequest(requestId, sha256Hex, filename)
+    }
+
+    private fun sanitizeSingleLine(raw: String): String =
+        raw.replace(Regex("[\r\n\t]+"), " ").trim().take(400)
+
+    private fun sendApkInstallResult(
+        replyLink: Link?,
+        requestId: String,
+        ok: Boolean,
+        method: String,
+        detail: String,
+    ) {
+        if (replyLink == null) return
+        val payload = "$requestId\t${if (ok) "1" else "0"}\t$method\t${sanitizeSingleLine(detail)}"
+        val reply =
+            PluginControl
+                .newBuilder()
+                .setPluginId("apk-installer")
+                .setAction("install_result")
+                .setPayload(ByteString.copyFromUtf8(payload))
+                .setTimestampMs(System.currentTimeMillis())
+                .build()
+        replyLink.sendPluginControl(reply)
+    }
+
+    private fun installApkViaSu(
+        context: Context,
+        uri: android.net.Uri,
+        sizeBytes: Long,
+    ): Pair<Boolean, String>? {
+        val suPaths = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/vendor/bin/su")
+        val suBin = suPaths.firstOrNull { File(it).canExecute() } ?: "su"
+        val proc =
+            runCatching {
+                ProcessBuilder(suBin, "-c", "cmd package install -r -S $sizeBytes")
+                    .redirectErrorStream(true)
+                    .start()
+            }.getOrNull() ?: return null
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { src ->
+                proc.outputStream.use { dst ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n <= 0) break
+                        dst.write(buf, 0, n)
+                    }
+                    dst.flush()
+                }
+            } ?: run {
+                proc.destroyForcibly()
+                return false to "Could not open APK input stream"
+            }
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            val finished = proc.waitFor(90L, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return false to "Root APK install timed out after 90s"
+            }
+            val exit = proc.exitValue()
+            val ok = exit == 0 && out.contains("Success", ignoreCase = true)
+            ok to out.ifBlank { if (ok) "Success" else "su exit $exit" }
+        }.getOrElse { err ->
+            runCatching { proc.destroyForcibly() }
+            false to (err.message ?: "Root APK install failed")
+        }
+    }
+
+    private fun handleApkInstaller(
+        context: Context,
+        action: String,
+        payloadStr: String,
+        replyLink: Link?,
+    ): Boolean {
+        if (action != "install_apk") return false
+        val req = parseApkInstallPayload(payloadStr) ?: return false
+        val record = lookupVerifiedApk(req.sha256Hex)
+        val recordUri = record?.uri
+        if (record == null || recordUri == null) {
+            sendApkInstallResult(
+                replyLink,
+                req.requestId,
+                ok = false,
+                method = "rejected",
+                detail = "APK was not recently received and SHA-256 verified by Conduit",
+            )
+            return true
+        }
+        val appCtx = context.applicationContext
+        Thread({
+            val verifyRes =
+                runCatching {
+                    val md = MessageDigest.getInstance("SHA-256")
+                    var actualSize = 0L
+                    appCtx.contentResolver.openInputStream(recordUri)?.use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            md.update(buf, 0, n)
+                            actualSize += n
+                        }
+                    } ?: error("Could not reopen verified APK from Downloads")
+                    val digestHex = md.digest().joinToString("") { "%02x".format(it) }
+                    digestHex to actualSize
+                }
+            val verified = verifyRes.getOrNull()
+            if (verified == null || verified.first != req.sha256Hex || verified.second <= 0L) {
+                sendApkInstallResult(
+                    replyLink,
+                    req.requestId,
+                    ok = false,
+                    method = "rejected",
+                    detail = verifyRes.exceptionOrNull()?.message ?: "APK SHA-256 changed after receipt",
+                )
+                return@Thread
+            }
+            val actualSize = verified.second
+            val suiOutcome = ElevatedMode.installApkViaBinderBlocking(appCtx, recordUri, actualSize)
+            if (suiOutcome != null) {
+                val method = if (ElevatedMode.isSuiAvailable(appCtx)) "sui" else "shizuku"
+                sendApkInstallResult(replyLink, req.requestId, suiOutcome.first, method, suiOutcome.second)
+                return@Thread
+            }
+            val suOutcome = installApkViaSu(appCtx, recordUri, actualSize)
+            if (suOutcome != null) {
+                sendApkInstallResult(replyLink, req.requestId, suOutcome.first, "su", suOutcome.second)
+                return@Thread
+            }
+            sendApkInstallResult(
+                replyLink,
+                req.requestId,
+                ok = false,
+                method = "none",
+                detail = "Neither Zygisk-Sui/Shizuku nor root su is available for unattended APK install",
+            )
+        }, "conduit-apk-install").apply {
+            isDaemon = true
+            start()
+        }
+        return true
+    }
 
     fun isValidPluginId(id: String): Boolean = CATALOG.any { it.id == id.trim() }
 
@@ -536,9 +748,12 @@ internal object PluginBoundary {
         control: PluginControl,
         replyLink: Link? = null,
     ): Boolean {
-        val spec = specFor(control.pluginId) ?: return false
         val action = control.action.trim()
         val payloadStr = runCatching { control.payload.toStringUtf8() }.getOrDefault("")
+        if (control.pluginId.trim() == "apk-installer") {
+            return handleApkInstaller(context, action, payloadStr, replyLink)
+        }
+        val spec = specFor(control.pluginId) ?: return false
 
         when (spec.id) {
             "audio-output" -> {
