@@ -500,6 +500,17 @@ internal object ElevatedMode {
                     } finally {
                         reply.recycle()
                         data.recycle()
+                        runCatching {
+                            val d = Parcel.obtain()
+                            val r = Parcel.obtain()
+                            try {
+                                d.writeInterfaceToken(ElevatedGrantUserService.DESCRIPTOR)
+                                service.transact(ElevatedGrantUserService.TX_DESTROY, d, r, IBinder.FLAG_ONEWAY)
+                            } finally {
+                                r.recycle()
+                                d.recycle()
+                            }
+                        }
                         runCatching { Shizuku.unbindUserService(args, this, true) }
                     }
                     resultRef.compareAndSet(null, outcome)

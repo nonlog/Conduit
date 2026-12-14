@@ -505,6 +505,10 @@ impl Ui {
 
     fn set_transparency(&mut self, percent: u8, persist: bool) {
         self.transparency = percent.min(100);
+        if self.material == window_material::Material::Acrylic {
+            self.backdrop_active =
+                window_material::apply(self.material, &self.appearance, self.transparency);
+        }
         if persist && let Err(error) = bridge::save_transparency_preference(self.transparency) {
             self.show_notice(error, NoticeKind::Error);
         }
@@ -614,7 +618,8 @@ impl Ui {
         match bridge::save_material_preference(material) {
             Ok(()) => {
                 self.material = material;
-                self.backdrop_active = window_material::apply(material, &self.appearance);
+                self.backdrop_active =
+                    window_material::apply(material, &self.appearance, self.transparency);
             }
             Err(error) => {
                 self.show_notice(error, NoticeKind::Error);
@@ -3662,7 +3667,7 @@ fn settings(ui: &Ui, paint: Paint) -> El {
             move |ui| match bridge::save_theme_preference(mode) {
                 Ok(()) => {
                     ui.appearance = mode.into();
-                    ui.backdrop_active = window_material::apply(ui.material, mode);
+                    ui.backdrop_active = window_material::apply(ui.material, mode, ui.transparency);
                     #[cfg(windows)]
                     if let Err(error) = window_icon::update_appearance(mode) {
                         ui.show_notice(
@@ -7358,7 +7363,7 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
 fn refresh_native_preferences(ui: &mut Ui, focused: bool, tx: &mut Tx) {
     if focused {
         ui.motion_allowed = window_material::animations_enabled();
-        ui.backdrop_active = window_material::apply(ui.material, &ui.appearance);
+        ui.backdrop_active = window_material::apply(ui.material, &ui.appearance, ui.transparency);
         #[cfg(windows)]
         let _ = window_icon::update_appearance(&ui.appearance);
         tx.instant();
@@ -7412,6 +7417,7 @@ fn setup_native_window(window: &rune::WindowHandle) {
         window,
         bridge::material_preference(),
         &bridge::theme_preference(),
+        bridge::transparency_preference(),
     );
     if let Some(handle) = HANDLE.get() {
         handle.update(move |ui, tx| {

@@ -36,6 +36,25 @@ impl Material {
     }
 }
 
+/// Compute the ABGR tint color passed to `ACCENT_ENABLE_ACRYLICBLURBEHIND`.
+///
+/// Windows 11's `DWMSBT_TRANSIENTWINDOW` hardcodes ~96% luminosity opacity, which
+/// washes out everything behind the window into flat grey even when the app paints
+/// near-zero alpha. `SetWindowCompositionAttribute` lets the user's transparency
+/// slider directly control the real frosted-glass blur tint.
+///
+/// Alpha is clamped to `>= 0x10` because Windows disables Acrylic blur when alpha == 0.
+pub(crate) fn acrylic_gradient_color(dark: bool, transparency: u8) -> u32 {
+    let t = f32::from(transparency.min(100)) / 100.0;
+    let (r, g, b, max_a, min_a): (u32, u32, u32, f32, f32) = if dark {
+        (0x14, 0x18, 0x22, 140.0, 16.0)
+    } else {
+        (0xF4, 0xF7, 0xFC, 148.0, 22.0)
+    };
+    let a = (max_a - (max_a - min_a) * t).round().clamp(16.0, 232.0) as u32;
+    (a << 24) | (b << 16) | (g << 8) | r
+}
+
 #[cfg(windows)]
 mod native {
     use super::Material;
@@ -59,6 +78,7 @@ mod native {
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Controls::MARGINS;
     use windows_sys::Win32::UI::HiDpi::{
@@ -321,14 +341,76 @@ mod native {
         }
     }
 
-    pub fn apply(material: Material, appearance: &str) -> bool {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut core::ffi::c_void,
+        cb_data: usize,
+    }
+
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+    unsafe fn set_accent_policy(hwnd: HWND, state: u32, gradient_color: u32) -> bool {
+        unsafe {
+            let module_name: [u16; 11] = [
+                b'u' as u16,
+                b's' as u16,
+                b'e' as u16,
+                b'r' as u16,
+                b'3' as u16,
+                b'2' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            let user32 = GetModuleHandleW(module_name.as_ptr());
+            if user32.is_null() {
+                return false;
+            }
+            let proc = GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast());
+            let Some(proc) = proc else {
+                return false;
+            };
+            let func: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+            let mut policy = AccentPolicy {
+                accent_state: state,
+                accent_flags: 0,
+                gradient_color,
+                animation_id: 0,
+            };
+            let mut data = WindowCompositionAttribData {
+                attrib: WCA_ACCENT_POLICY,
+                pv_data: (&mut policy as *mut AccentPolicy).cast(),
+                cb_data: std::mem::size_of::<AccentPolicy>(),
+            };
+            func(hwnd, &mut data) != 0
+        }
+    }
+
+    pub fn apply(material: Material, appearance: &str, transparency: u8) -> bool {
         let hwnd = WINDOW.load(Ordering::Acquire) as *mut core::ffi::c_void;
         if hwnd.is_null() {
             return false;
         }
         let permitted = transparency_permitted() && unsafe { prepare_composition(hwnd) };
         let requested = material.backdrop(permitted);
-        let dark = i32::from(effective_dark(appearance));
+        let is_dark = effective_dark(appearance);
+        let dark = i32::from(is_dark);
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -346,16 +428,39 @@ mod native {
             };
             let frame_ok = DwmExtendFrameIntoClientArea(hwnd, &margins) >= 0;
             let alpha_ok = per_pixel_composition(hwnd, active);
-            let hr = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                &requested as *const _ as _,
-                std::mem::size_of_val(&requested) as u32,
-            );
+            let backdrop_ok = if active && material == Material::Acrylic {
+                let none = 1i32;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                    &none as *const _ as _,
+                    std::mem::size_of_val(&none) as u32,
+                );
+                let gradient = super::acrylic_gradient_color(is_dark, transparency);
+                if set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, gradient) {
+                    true
+                } else {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                        &requested as *const _ as _,
+                        std::mem::size_of_val(&requested) as u32,
+                    ) >= 0
+                }
+            } else {
+                let _ = set_accent_policy(hwnd, ACCENT_DISABLED, 0);
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                    &requested as *const _ as _,
+                    std::mem::size_of_val(&requested) as u32,
+                ) >= 0
+            };
             // Changing a native backdrop/frame can invalidate the backing even
             // without a resize. Clear once after that change as well; callers
             // already request the matching Rune frame on activation/settings.
-            if !frame_ok || !alpha_ok || hr < 0 || !clear_backing(hwnd) {
+            if !frame_ok || !alpha_ok || !backdrop_ok || !clear_backing(hwnd) {
+                let _ = set_accent_policy(hwnd, ACCENT_DISABLED, 0);
                 per_pixel_composition(hwnd, false);
                 let none = 1i32;
                 let _ = DwmSetWindowAttribute(
@@ -371,7 +476,12 @@ mod native {
         }
     }
 
-    pub fn install(window: &rune::WindowHandle, material: Material, appearance: &str) -> bool {
+    pub fn install(
+        window: &rune::WindowHandle,
+        material: Material,
+        appearance: &str,
+        transparency: u8,
+    ) -> bool {
         window
             .with_raw_handle(|handle| {
                 let RawWindowHandle::Win32(handle) = handle.as_raw() else {
@@ -379,7 +489,7 @@ mod native {
                 };
                 let hwnd = handle.hwnd.get() as HWND;
                 WINDOW.store(handle.hwnd.get(), Ordering::Release);
-                let active = apply(material, appearance);
+                let active = apply(material, appearance, transparency);
                 unsafe {
                     enable_elevated_file_drop(hwnd);
                 }
@@ -512,11 +622,11 @@ pub fn effective_dark(mode: &str) -> bool {
     mode == "dark"
 }
 #[cfg(not(windows))]
-pub fn apply(_: Material, _: &str) -> bool {
+pub fn apply(_: Material, _: &str, _: u8) -> bool {
     false
 }
 #[cfg(not(windows))]
-pub fn install(_: &rune::WindowHandle, _: Material, _: &str) -> bool {
+pub fn install(_: &rune::WindowHandle, _: Material, _: &str, _: u8) -> bool {
     false
 }
 #[cfg(not(windows))]
@@ -535,5 +645,21 @@ mod tests {
         assert_eq!(Material::Mica.backdrop(true), 2);
         assert_eq!(Material::Acrylic.backdrop(true), 3);
         assert_eq!(Material::Solid.backdrop(true), 1);
+    }
+
+    #[test]
+    fn acrylic_gradient_scales_alpha_with_transparency_and_never_zeroes_blur() {
+        for dark in [false, true] {
+            let a0 = acrylic_gradient_color(dark, 0) >> 24;
+            let a50 = acrylic_gradient_color(dark, 50) >> 24;
+            let a92 = acrylic_gradient_color(dark, 92) >> 24;
+            let a100 = acrylic_gradient_color(dark, 100) >> 24;
+            assert!(a0 > a50 && a50 > a92 && a92 >= a100);
+            assert!(a100 >= 0x10, "zero alpha disables Windows Acrylic blur");
+            assert!(
+                a92 <= 0x34,
+                "92% transparency should stay visibly translucent"
+            );
+        }
     }
 }
