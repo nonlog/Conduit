@@ -12,8 +12,8 @@ android {
         applicationId = "com.conduit.sync"
         minSdk = 29
         targetSdk = 36
-        versionCode = 59
-        versionName = "0.1.57"
+        versionCode = 60
+        versionName = "0.1.58"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

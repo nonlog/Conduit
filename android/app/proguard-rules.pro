@@ -12,6 +12,8 @@
 
 # Shizuku / Zygisk-Sui UserService instantiated reflectively in the privileged server process.
 -keep class com.conduit.sync.ElevatedGrantUserService { *; }
+-keep class com.conduit.sync.SuiShellClipboardMain { *; }
+-keep class com.conduit.sync.ClipWireCodec { *; }
 -keep class rikka.shizuku.** { *; }
 -keep class rikka.sui.** { *; }
 -dontwarn rikka.shizuku.**

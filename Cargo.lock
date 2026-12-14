@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-daemon"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-iroh"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "anyhow",
  "iroh",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-relay"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "anyhow",
  "socket2",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-share-target"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "windows",
  "winres",

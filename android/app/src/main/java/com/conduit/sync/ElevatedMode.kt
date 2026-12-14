@@ -443,6 +443,90 @@ internal object ElevatedMode {
         }
     }
 
+    fun startShellClipboardLauncherBlocking(
+        context: Context,
+        socketName: String,
+        authToken: String,
+        userId: Int,
+    ): Pair<Boolean, String> {
+        val appCtx = context.applicationContext
+        if (!hasSuiOrShizukuPermission(appCtx)) {
+            return false to "Sui/Shizuku permission not granted"
+        }
+        val apkPath = appCtx.applicationInfo?.sourceDir.orEmpty()
+        if (apkPath.isBlank()) return false to "Missing application APK path"
+
+        val args =
+            Shizuku.UserServiceArgs(
+                ComponentName(appCtx.packageName, ElevatedGrantUserService::class.java.name),
+            )
+                .daemon(false)
+                .processNameSuffix("shell_clip_launch")
+                .debuggable(false)
+                .version(
+                    runCatching {
+                        appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).longVersionCode.toInt()
+                    }.getOrDefault(1),
+                )
+
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<Pair<Boolean, String>?>(null)
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                if (service == null || !service.pingBinder()) {
+                    resultRef.compareAndSet(null, false to "Privileged launcher binder unavailable")
+                    latch.countDown()
+                    return
+                }
+                Thread({
+                    var outcome: Pair<Boolean, String> = false to "Shell clipboard launch failed"
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        data.writeInterfaceToken(ElevatedGrantUserService.DESCRIPTOR)
+                        data.writeString(apkPath)
+                        data.writeString(socketName)
+                        data.writeString(authToken)
+                        data.writeInt(userId)
+                        if (service.transact(ElevatedGrantUserService.TX_START_SHELL_CLIPBOARD, data, reply, 0)) {
+                            reply.readException()
+                            val ok = reply.readInt() == 1
+                            val msg = reply.readString().orEmpty()
+                            outcome = ok to msg.ifBlank { if (ok) "Launched" else "Launch failed" }
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(ELEVATED_TAG, "Shell clipboard launch transaction failed", e)
+                        outcome = false to (e.message ?: "Shell clipboard launch failed")
+                    } finally {
+                        reply.recycle()
+                        data.recycle()
+                        runCatching { Shizuku.unbindUserService(args, this, true) }
+                    }
+                    resultRef.compareAndSet(null, outcome)
+                    latch.countDown()
+                }, "conduit-sui-clip-launch").apply { isDaemon = true; start() }
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                resultRef.compareAndSet(null, false to "Privileged launcher disconnected")
+                latch.countDown()
+            }
+        }
+        val bound = runCatching {
+            Shizuku.bindUserService(args, conn)
+            true
+        }.getOrElse { err ->
+            resultRef.compareAndSet(null, false to "Could not bind launcher: ${err.message}")
+            latch.countDown()
+            false
+        }
+        if (bound && !latch.await(15L, TimeUnit.SECONDS)) {
+            runCatching { Shizuku.unbindUserService(args, conn, true) }
+            resultRef.compareAndSet(null, false to "Timed out launching shell clipboard worker")
+        }
+        return resultRef.get() ?: (false to "Shell clipboard launch failed")
+    }
+
     fun openDeveloperOptions(context: Context) {
         val devIntent =
             Intent(AndroidSettings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)

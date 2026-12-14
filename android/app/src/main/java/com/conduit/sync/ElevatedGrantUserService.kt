@@ -4,6 +4,8 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
+import android.system.Os
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
@@ -17,7 +19,9 @@ class ElevatedGrantUserService : Binder() {
         const val TX_GRANT = IBinder.FIRST_CALL_TRANSACTION
         const val TX_DESTROY = IBinder.FIRST_CALL_TRANSACTION + 1
         const val TX_INSTALL_APK = IBinder.FIRST_CALL_TRANSACTION + 2
+        const val TX_START_SHELL_CLIPBOARD = IBinder.FIRST_CALL_TRANSACTION + 3
         private const val MAX_APK_BYTES = 512L * 1024L * 1024L
+        private const val SHELL_UID = 2000
     }
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -45,6 +49,18 @@ class ElevatedGrantUserService : Binder() {
                 val sizeBytes = data.readLong()
                 val pfd = data.readFileDescriptor()
                 val (ok, detail) = runInstallApk(sizeBytes, pfd)
+                reply?.writeNoException()
+                reply?.writeInt(if (ok) 1 else 0)
+                reply?.writeString(detail)
+                return true
+            }
+            TX_START_SHELL_CLIPBOARD -> {
+                data.enforceInterface(DESCRIPTOR)
+                val apkPath = data.readString().orEmpty().trim()
+                val socketName = data.readString().orEmpty().trim()
+                val authToken = data.readString().orEmpty().trim()
+                val userId = data.readInt()
+                val (ok, detail) = runStartShellClipboard(apkPath, socketName, authToken, userId)
                 reply?.writeNoException()
                 reply?.writeInt(if (ok) 1 else 0)
                 reply?.writeString(detail)
@@ -88,6 +104,49 @@ class ElevatedGrantUserService : Binder() {
         }.getOrElse { err ->
             runCatching { pfd.close() }
             false to (err.message ?: "APK install failed")
+        }
+    }
+
+    private fun runStartShellClipboard(
+        apkPath: String,
+        socketName: String,
+        authToken: String,
+        userId: Int,
+    ): Pair<Boolean, String> {
+        if (apkPath.isEmpty() || !apkPath.endsWith(".apk") || !File(apkPath).isFile) {
+            return false to "Invalid Conduit APK path"
+        }
+        if (socketName.isEmpty() || !socketName.all { it.isLetterOrDigit() || it == '_' }) {
+            return false to "Invalid socket name"
+        }
+        if (authToken.length < 16 || !authToken.all { it.isLetterOrDigit() }) {
+            return false to "Invalid auth token"
+        }
+        if (userId < 0) return false to "Invalid userId"
+        return runCatching {
+            if (Os.getuid() == 0) {
+                Os.setgid(SHELL_UID)
+                Os.setuid(SHELL_UID)
+            }
+            val devNull = File("/dev/null")
+            val pb =
+                ProcessBuilder(
+                    "/system/bin/app_process",
+                    "/system/bin",
+                    "--nice-name=conduit_clip_shell",
+                    "com.conduit.sync.SuiShellClipboardMain",
+                    socketName,
+                    authToken,
+                    userId.toString(),
+                )
+            pb.environment()["CLASSPATH"] = apkPath
+            pb.redirectInput(devNull)
+            pb.redirectOutput(devNull)
+            pb.redirectError(devNull)
+            pb.start()
+            true to "Launched uid 2000 clipboard worker"
+        }.getOrElse { err ->
+            false to (err.message ?: "Failed to launch shell clipboard worker")
         }
     }
 
