@@ -249,7 +249,7 @@ const val EXTRA_PEER_ID = "peer_id"
 internal fun serviceStartMayRedial(
     action: String?,
     connected: Boolean,
-) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_PUSH_CLIP_TEXT && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL
+) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_PUSH_CLIP_TEXT && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL && action != ACTION_RELOAD_RELAYS
 
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
@@ -259,6 +259,7 @@ const val ACTION_CONNECT_USB = "com.conduit.sync.CONNECT_USB"
 const val ACTION_BROADCAST_UPDATE_HINT = "com.conduit.sync.BROADCAST_UPDATE_HINT"
 const val ACTION_STOP_RING = "com.conduit.sync.STOP_RING"
 const val ACTION_REFRESH_CAPABILITIES = "com.conduit.sync.REFRESH_CAPABILITIES"
+const val ACTION_RELOAD_RELAYS = "com.conduit.sync.RELOAD_RELAYS"
 const val ACTION_PLUGIN_CONTROL = "com.conduit.sync.PLUGIN_CONTROL"
 const val EXTRA_PLUGIN_ID = "plugin_id"
 const val EXTRA_PLUGIN_ACTION = "plugin_action"
@@ -325,7 +326,7 @@ class SyncService : Service() {
     private lateinit var relayQuality: RelayQualityStore
     private lateinit var localDeviceId: String
     private lateinit var localDeviceName: String
-    private var relayEndpoints: List<RelayEndpoint> = emptyList()
+    @Volatile private var relayEndpoints: List<RelayEndpoint> = emptyList()
     private val main = Handler(Looper.getMainLooper())
     private var foregroundVisible = false
 
@@ -1323,6 +1324,39 @@ class SyncService : Service() {
                         PairedDesktops.rememberIrohId(filesDir, peerId, irohId)
                     }
 
+                    override fun onPeerRelayEndpoints(endpoints: List<String>) {
+                        val synced = endpoints.toList()
+                        main.post {
+                            if (destroyed) return@post
+                            val previous = relayEndpoints
+                            val parsed = RelayCatalog.parseEndpoints(synced, existing = previous)
+                            if (parsed.isEmpty()) return@post
+                            val changed = parsed.map { it.host.lowercase() to it.port } !=
+                                previous.map { it.host.lowercase() to it.port }
+                            if (!changed) return@post
+                            RelayCatalog.save(filesDir, parsed)
+                            relayEndpoints = parsed
+                            Log.i(
+                                TAG,
+                                "synced ${parsed.size} relay(s) from desktop: ${parsed.joinToString { "${it.id}(${it.host}:${it.port})" }}",
+                            )
+                            if (irohAttempted && LinkStatus.state == LinkState.Connected && Settings.linkWanted && networkUp && !pairingActive()) {
+                                main.postDelayed(
+                                    {
+                                        if (!destroyed && irohAttempted && relayEndpoints.isNotEmpty() &&
+                                            LinkStatus.state == LinkState.Connected && Settings.linkWanted && networkUp && !pairingActive()
+                                        ) {
+                                            Log.i(TAG, "upgrading active iroh WAN session to synced self-hosted relays")
+                                            immediateRedialOnIdle = true
+                                            link.disconnect()
+                                        }
+                                    },
+                                    1_500L,
+                                )
+                            }
+                        }
+                    }
+
                     override fun onSessionLost() {
                         // Recovery policy lives in the preceding Idle state transition. Keeping this
                         // callback observational prevents a second dial from racing that one.
@@ -1713,6 +1747,27 @@ class SyncService : Service() {
 
             intent?.action == ACTION_STOP_RING -> {
                 DeviceRinger.stop(this)
+            }
+
+            intent?.action == ACTION_RELOAD_RELAYS -> {
+                val reloaded = RelayCatalog.load(filesDir)
+                relayEndpoints = reloaded
+                Log.i(TAG, "reloaded relay inventory: ${reloaded.joinToString { "${it.id}(${it.host}:${it.port})" }}")
+                if (Settings.linkWanted && networkUp && !pairingActive()) {
+                    val currentRelay = relayAttempt
+                    val onIrohUpgrade = irohAttempted && reloaded.isNotEmpty() && LinkStatus.state == LinkState.Connected
+                    val onRemovedRelay = currentRelay != null &&
+                        LinkStatus.state == LinkState.Connected &&
+                        reloaded.none { it.host.equals(currentRelay.host, ignoreCase = true) && it.port == currentRelay.port }
+                    if (onIrohUpgrade || onRemovedRelay) {
+                        Log.i(TAG, "reconnecting to apply updated relay servers")
+                        immediateRedialOnIdle = true
+                        link.disconnect()
+                    } else if (LinkStatus.state != LinkState.Connected) {
+                        clearRelayPlan()
+                        redial()
+                    }
+                }
             }
 
             intent?.action == ACTION_REFRESH_CAPABILITIES -> {

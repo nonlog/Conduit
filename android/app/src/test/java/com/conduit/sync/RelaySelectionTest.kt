@@ -103,4 +103,39 @@ class RelaySelectionTest {
         val reloaded = RelayQualityStore(dir)
         assertEquals(300.0, reloaded.snapshot("cellular", wa).sessionUpMs, 0.01)
     }
+
+    @Test
+    fun hostPortParsingDeduplicationAndPersistenceRoundTrip() {
+        assertEquals(RelayEndpoint("us", "conduit-us.example.com", 41113, null), RelayCatalog.parseHostPort("conduit-us.example.com:41113"))
+        assertEquals(RelayEndpoint("tokyo", "relay-tokyo.example.com", 41113, null), RelayCatalog.parseHostPort("tcp://relay-tokyo.example.com:41113"))
+        assertEquals(RelayEndpoint("2001-db8-1", "2001:db8::1", 41113, null), RelayCatalog.parseHostPort("[2001:db8::1]:41113"))
+        assertEquals(null, RelayCatalog.parseHostPort("no-port.example.com"))
+        assertEquals(null, RelayCatalog.parseHostPort("bad.example.com:70000"))
+
+        val existing = listOf(RelayEndpoint("wa", "conduit-wa.example.com", 41113, "192.0.2.2"))
+        val parsed = RelayCatalog.parseTextList(
+            """
+            # synced relays
+            conduit-us.example.com:41113; conduit-wa.example.com:41113
+            conduit-us.example.com:41113
+            conduit-us.backup.example:41113
+            """.trimIndent(),
+            existing = existing,
+        )
+        assertEquals(3, parsed.size)
+        assertEquals(RelayEndpoint("us", "conduit-us.example.com", 41113, null), parsed[0])
+        assertEquals(RelayEndpoint("wa", "conduit-wa.example.com", 41113, "192.0.2.2"), parsed[1])
+        assertEquals("us-2", parsed[2].id)
+        assertEquals("conduit-us.backup.example", parsed[2].host)
+
+        val dir = Files.createTempDirectory("conduit-relay-catalog").toFile()
+        RelayCatalog.save(dir, parsed)
+        assertEquals(parsed, RelayCatalog.load(dir))
+        assertEquals(
+            "conduit-us.example.com:41113\nconduit-wa.example.com:41113\nconduit-us.backup.example:41113",
+            RelayCatalog.formatForEdit(parsed),
+        )
+        RelayCatalog.save(dir, emptyList())
+        assertTrue(RelayCatalog.load(dir).isEmpty())
+    }
 }

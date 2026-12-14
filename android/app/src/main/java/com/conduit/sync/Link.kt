@@ -233,6 +233,9 @@ class Link(
         /** The desktop's 64-char hex Ed25519 iroh EndpointId for WAN QUIC connections. */
         fun onPeerIrohId(irohId: String) {}
 
+        /** Self-hosted "host:port" relay endpoints synced from the paired desktop. */
+        fun onPeerRelayEndpoints(endpoints: List<String>) {}
+
         /** Optional peer update hint pointing to a newer Conduit GitHub release. */
         fun onUpdateHint(hint: UpdateHint) {}
 
@@ -1097,6 +1100,9 @@ class Link(
                     events.onPeerLanHint(desktopHello.lanHint)
                     if (desktopHello.irohEndpointId.isNotBlank()) {
                         events.onPeerIrohId(desktopHello.irohEndpointId)
+                    }
+                    if (desktopHello.relayEndpointsList.isNotEmpty()) {
+                        events.onPeerRelayEndpoints(desktopHello.relayEndpointsList)
                     }
                 }
                 while (usable(owner)) {

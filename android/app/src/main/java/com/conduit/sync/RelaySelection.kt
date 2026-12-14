@@ -38,9 +38,125 @@ object RelayCatalog {
 
     internal fun isLegacyDefault(endpoints: List<RelayEndpoint>): Boolean = false
 
+    fun save(dir: File, endpoints: List<RelayEndpoint>) {
+        runCatching {
+            val file = File(dir, RELAYS_FILE)
+            if (endpoints.isEmpty()) {
+                file.delete()
+                return
+            }
+            val body = endpoints.joinToString("\n") { ep ->
+                if (ep.fallbackIpv4.isNullOrBlank()) {
+                    "${ep.id}|${ep.host}|${ep.port}"
+                } else {
+                    "${ep.id}|${ep.host}|${ep.port}|${ep.fallbackIpv4}"
+                }
+            } + "\n"
+            val tmp = File(dir, "$RELAYS_FILE.tmp")
+            tmp.writeText(body)
+            if (!tmp.renameTo(file)) {
+                file.writeText(body)
+                tmp.delete()
+            }
+        }.onFailure { Log.w(RELAY_TAG, "could not persist relay inventory", it) }
+    }
+
+    fun formatForEdit(endpoints: List<RelayEndpoint>): String =
+        endpoints.joinToString("\n") { ep ->
+            if (':' in ep.host) "[${ep.host}]:${ep.port}" else "${ep.host}:${ep.port}"
+        }
+
+    fun parseEndpoints(
+        rawList: List<String>,
+        existing: List<RelayEndpoint> = emptyList(),
+    ): List<RelayEndpoint> {
+        val fallbackByKey = existing.associateBy(
+            { it.host.lowercase() to it.port },
+            { it.fallbackIpv4 },
+        )
+        val seenHostPort = LinkedHashSet<Pair<String, Int>>()
+        val usedIds = HashSet<String>()
+        val result = ArrayList<RelayEndpoint>()
+        for (raw in rawList) {
+            val parsed = parse(raw) ?: continue
+            val key = parsed.host.lowercase() to parsed.port
+            if (!seenHostPort.add(key)) continue
+            var candidateId = parsed.id
+            if (!usedIds.add(candidateId)) {
+                var n = 2
+                while (!usedIds.add("$candidateId-$n")) n++
+                candidateId = "$candidateId-$n"
+            }
+            val fallback = parsed.fallbackIpv4 ?: fallbackByKey[key]
+            result.add(parsed.copy(id = candidateId, fallbackIpv4 = fallback))
+            if (result.size >= 16) break
+        }
+        return result
+    }
+
+    fun parseTextList(
+        text: String,
+        existing: List<RelayEndpoint> = emptyList(),
+    ): List<RelayEndpoint> {
+        val tokens = text.lineSequence()
+            .map { it.substringBefore('#') }
+            .flatMap { line -> line.split(';', ',').asSequence() }
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .toList()
+        return parseEndpoints(tokens, existing)
+    }
+
+    fun parseHostPort(raw: String): RelayEndpoint? {
+        var clean = raw.substringBefore('#').trim()
+        if (clean.isEmpty()) return null
+        if (clean.startsWith("tcp://", ignoreCase = true)) clean = clean.substring(6)
+        else if (clean.startsWith("relay://", ignoreCase = true)) clean = clean.substring(8)
+        val host: String
+        val portStr: String
+        if (clean.startsWith('[')) {
+            val close = clean.indexOf(']')
+            if (close <= 1 || close + 2 >= clean.length || clean[close + 1] != ':') return null
+            host = clean.substring(1, close).trim()
+            portStr = clean.substring(close + 2).trim()
+        } else {
+            val colon = clean.lastIndexOf(':')
+            if (colon <= 0 || colon != clean.indexOf(':')) return null
+            host = clean.substring(0, colon).trim()
+            portStr = clean.substring(colon + 1).trim()
+        }
+        val port = portStr.toIntOrNull() ?: return null
+        if (host.isEmpty() || host.length > 253 || port !in 1..65535) return null
+        if (host.any { it.isWhitespace() || it == '|' || it == '#' || it == '/' || it.code < 32 }) return null
+        return RelayEndpoint(deriveId(host), host, port, null)
+    }
+
+    private fun deriveId(host: String): String {
+        val lower = host.lowercase()
+        val isLiteralIp = ':' in lower || lower.all { it.isDigit() || it == '.' }
+        val raw = if (isLiteralIp) {
+            lower
+        } else {
+            val firstLabel = lower.substringBefore('.')
+            when {
+                firstLabel.startsWith("conduit-") && firstLabel.length > 8 -> firstLabel.removePrefix("conduit-")
+                firstLabel.startsWith("relay-") && firstLabel.length > 6 -> firstLabel.removePrefix("relay-")
+                else -> firstLabel
+            }
+        }
+        val sanitized = buildString {
+            for (ch in raw) {
+                if (ch.isLetterOrDigit() || ch == '-') append(ch)
+                else if (isNotEmpty() && last() != '-') append('-')
+            }
+        }.trim('-').take(24)
+        return sanitized.ifEmpty { "relay" }
+    }
+
     internal fun parse(line: String): RelayEndpoint? {
         val clean = line.substringBefore('#').trim()
         if (clean.isEmpty()) return null
+        if ('|' !in clean) return parseHostPort(clean)
         val fields = clean.split('|').map(String::trim)
         if (fields.size !in 3..4) return null
         val id = fields[0]

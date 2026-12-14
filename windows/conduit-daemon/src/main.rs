@@ -4051,13 +4051,25 @@ fn inbound_hello(
     let state = pairing::state(dir);
     // Only a phone is told: a desktop reaches this computer through the roster, and during pairing
     // the peer is not in the registry yet.
+    let peers = pairing::peers(dir);
     let lan_hint = lan_hint
         .filter(|_| {
-            pairing::peers(dir)
+            peers
                 .iter()
                 .any(|peer| peer.id == remote_id && peer.kind == pairing::PeerKind::Phone)
         })
         .unwrap_or_default();
+    let authorized_peer = state.pairing || peers.iter().any(|peer| peer.id == remote_id);
+    let relay_endpoints = if authorized_peer {
+        config::Config::load(dir)
+            .unwrap_or_default()
+            .resolved_relays(DEFAULT_RELAYS)
+            .into_iter()
+            .take(16)
+            .collect()
+    } else {
+        Vec::new()
+    };
     pb::PairRequest {
         device_id: device_id.to_owned(),
         device_name: advert::hostname(),
@@ -4076,6 +4088,7 @@ fn inbound_hello(
         iroh_endpoint_id: iroh_endpoint_id.to_owned(),
         capabilities: plugins::local_capability_ids(dir),
         elevated_mode: elevated::read_cached(dir).mode,
+        relay_endpoints,
     }
 }
 

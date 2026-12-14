@@ -82,6 +82,7 @@ message PairRequest {
   string          iroh_endpoint_id  = 11; // 64-char hex Ed25519 iroh EndpointId for WAN QUIC hole-punching / relay
   repeated string capabilities      = 12; // negotiated core + active out-of-process add-on capability ids
   string          elevated_mode     = 13; // "none", "adb", "wireless_adb", "shizuku", "lsposed"
+  repeated string relay_endpoints   = 14; // desktop only: configured self-hosted "host:port" relays synced to paired phones
 }
 
 message PairResponse {

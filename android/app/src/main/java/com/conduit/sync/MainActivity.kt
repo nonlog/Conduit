@@ -1001,6 +1001,12 @@ private fun SettingsTab(
     var showTheme by rememberSaveable { mutableStateOf(false) }
     var showClipboardModeSheet by rememberSaveable { mutableStateOf(false) }
     var clipboardModeTick by androidx.compose.runtime.remember { mutableStateOf(0) }
+    var showRelayServersSheet by rememberSaveable { mutableStateOf(false) }
+    var relayListTick by androidx.compose.runtime.remember { mutableStateOf(0) }
+    val configuredRelays =
+        androidx.compose.runtime.remember(relayListTick, showRelayServersSheet) {
+            RelayCatalog.load(settingsCtx.filesDir)
+        }
     val effectiveClipboardMode =
         androidx.compose.runtime.remember(clipboardMode, clipboardAccessibilityEnabled, Settings.clipboardModePreference, clipboardModeTick) {
             ClipboardAccess.mode(settingsCtx)
@@ -1015,6 +1021,16 @@ private fun SettingsTab(
             onChanged = {
                 clipboardModeTick++
                 ClipboardAccessibilityService.setLinkActive(SyncService.connectedLinks().isNotEmpty())
+            },
+        )
+    }
+    if (showRelayServersSheet) {
+        RelayServersSheet(
+            initialEndpoints = configuredRelays,
+            onDismiss = { showRelayServersSheet = false },
+            onSaved = {
+                showRelayServersSheet = false
+                relayListTick++
             },
         )
     }
@@ -1154,6 +1170,18 @@ private fun SettingsTab(
                                     ClipboardSyncMode.Unavailable -> "$prefLabel · Not active yet — tap to configure"
                                 },
                             onClick = { showClipboardModeSheet = true },
+                        )
+                        SettingsDivider()
+                        PreferenceRow(
+                            icon = R.drawable.ic_connection_status,
+                            title = "Relay servers",
+                            subtitle =
+                                if (configuredRelays.isEmpty()) {
+                                    "Synced automatically from PC · Tap to configure"
+                                } else {
+                                    "${configuredRelays.size} server(s) · ${configuredRelays.joinToString(", ") { it.id.uppercase() }}"
+                                },
+                            onClick = { showRelayServersSheet = true },
                         )
                         SettingsDivider()
                         SwitchPreferenceRow(
@@ -2933,5 +2961,104 @@ private fun openDownloadsFolder(context: android.content.Context) {
         android.widget.Toast
             .makeText(context, "Files are saved in Downloads", android.widget.Toast.LENGTH_SHORT)
             .show()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RelayServersSheet(
+    initialEndpoints: List<RelayEndpoint>,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var rawText by rememberSaveable { mutableStateOf(RelayCatalog.formatForEdit(initialEndpoints)) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, end = 24.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Relay servers", style = MaterialTheme.typography.headlineSmall)
+                StatusPill(
+                    text = if (initialEndpoints.isEmpty()) "Auto / Iroh" else "${initialEndpoints.size} configured",
+                    active = initialEndpoints.isNotEmpty(),
+                    showDot = initialEndpoints.isNotEmpty(),
+                )
+            }
+            Text(
+                "Self-hosted relays sync automatically from your paired Windows PC. Enter one host:port per line to override or pre-configure.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                value = rawText,
+                onValueChange = {
+                    rawText = it
+                    errorText = null
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Relays (host:port)") },
+                placeholder = { Text("relay.example.com:41113") },
+                minLines = 3,
+                maxLines = 6,
+                isError = errorText != null,
+                supportingText = errorText?.let { msg -> { Text(msg) } },
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        RelayCatalog.save(ctx.filesDir, emptyList())
+                        ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_RELOAD_RELAYS))
+                        Toast.makeText(ctx, "Relay list cleared", Toast.LENGTH_SHORT).show()
+                        onSaved()
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Clear")
+                }
+                Button(
+                    onClick = {
+                        val trimmed = rawText.trim()
+                        if (trimmed.isEmpty()) {
+                            RelayCatalog.save(ctx.filesDir, emptyList())
+                            ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_RELOAD_RELAYS))
+                            Toast.makeText(ctx, "Relay list cleared", Toast.LENGTH_SHORT).show()
+                            onSaved()
+                            return@Button
+                        }
+                        val parsed = RelayCatalog.parseTextList(trimmed, existing = initialEndpoints)
+                        if (parsed.isEmpty()) {
+                            errorText = "Enter valid host:port entries (e.g. relay.example.com:41113)"
+                            return@Button
+                        }
+                        RelayCatalog.save(ctx.filesDir, parsed)
+                        ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_RELOAD_RELAYS))
+                        Toast.makeText(ctx, "Saved ${parsed.size} relay server(s)", Toast.LENGTH_SHORT).show()
+                        onSaved()
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Save")
+                }
+            }
+        }
     }
 }
