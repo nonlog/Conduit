@@ -35,6 +35,9 @@ const PEER_CONNECT_COMMAND: &str = "\0peer-connect\0";
 const PEER_DISCONNECT_COMMAND: &str = "\0peer-disconnect\0";
 const PEER_SELECT_COMMAND: &str = "\0peer-select\0";
 const PEER_FORGET_COMMAND: &str = "\0peer-forget\0";
+const PEER_RENAME_COMMAND: &str = "\0peer-rename\0";
+const CLIPBOARD_CLEAR_COMMAND: &str = "\0clipboard-clear\0";
+const CLIPBOARD_REMOVE_COMMAND: &str = "\0clipboard-remove\0";
 const SEND_TO_COMMAND: &str = "\0send-to\0";
 const SHARE_URL_COMMAND: &str = "\0share-url\0";
 const SEND_NO_QUEUE_COMMAND: &str = "\0send-no-queue\0";
@@ -103,6 +106,7 @@ pub enum PairAction {
     PeerDisconnect(String),
     PeerSelect(String),
     PeerForget(String),
+    PeerRename(String, String),
 }
 
 pub struct PairRequest {
@@ -198,6 +202,7 @@ pub async fn serve(
     transfers: std::sync::Arc<crate::transfer::Transfers>,
     offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
     history: std::sync::Arc<crate::notification_history::History>,
+    clipboard_history: crate::clipboard_history::ClipboardHistory,
     fingerprint: String,
     dir: PathBuf,
 ) -> Result<()> {
@@ -228,6 +233,7 @@ pub async fn serve(
         let transfers = transfers.clone();
         let offline_queue = offline_queue.clone();
         let history = history.clone();
+        let clipboard_history = clipboard_history.clone();
         let fingerprint = fingerprint.clone();
         let dir = dir.clone();
         tokio::spawn(async move {
@@ -250,6 +256,7 @@ pub async fn serve(
                 transfers,
                 offline_queue,
                 history,
+                clipboard_history,
                 fingerprint,
                 dir,
             )
@@ -280,6 +287,7 @@ async fn handle(
     transfers: std::sync::Arc<crate::transfer::Transfers>,
     offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
     history: std::sync::Arc<crate::notification_history::History>,
+    clipboard_history: crate::clipboard_history::ClipboardHistory,
     fingerprint: String,
     dir: PathBuf,
 ) -> Result<()> {
@@ -303,6 +311,15 @@ async fn handle(
         };
         tokio::time::timeout(LOCAL_RESULT_TIMEOUT, pipe.write_all(response.as_bytes())).await??;
         let _ = pipe.shutdown().await;
+        return Ok(());
+    }
+    if request == CLIPBOARD_CLEAR_COMMAND {
+        reply(&mut pipe, clipboard_history.clear()).await;
+        return Ok(());
+    }
+    if let Some(id) = request.strip_prefix(CLIPBOARD_REMOVE_COMMAND) {
+        let outcome = clipboard_history.remove(id.trim()).map(|_| ());
+        reply(&mut pipe, outcome).await;
         return Ok(());
     }
     if let Some(key) = request.strip_prefix(NOTIF_DISMISS_COMMAND) {
@@ -384,8 +401,10 @@ async fn handle(
                     bail!("notification URL must be a bounded http or https URL");
                 }
             }
-            let resolved_to = if to.is_empty() {
+            let resolved_to = if to == "*" {
                 None
+            } else if to.is_empty() {
+                pairing::selected_peer(&dir).or_else(|| pairing::peer_id(&dir))
             } else {
                 Some(resolve_peer_target(&dir, to)?)
             };
@@ -775,6 +794,13 @@ fn trust_action(request: &str) -> Option<PairAction> {
             if let Some(rest) = request.strip_prefix(PEER_FORGET_COMMAND) {
                 return Some(PairAction::PeerForget(id(rest)));
             }
+            if let Some(rest) = request.strip_prefix(PEER_RENAME_COMMAND) {
+                let (peer_id, name) = rest.split_once(char::from(9))?;
+                let peer_id = peer_id.trim().to_owned();
+                let name = name.trim().to_owned();
+                return (!peer_id.is_empty() && !name.is_empty())
+                    .then_some(PairAction::PeerRename(peer_id, name));
+            }
             None
         }
     }
@@ -1057,6 +1083,21 @@ pub async fn notifications(clear: bool) -> Result<()> {
     .await
 }
 
+pub async fn clipboard_clear() -> Result<()> {
+    simple_command(CLIPBOARD_CLEAR_COMMAND, "clipboard history clear").await
+}
+
+pub async fn clipboard_remove(id: &str) -> Result<()> {
+    let cleaned = id.trim();
+    if cleaned.is_empty() {
+        bail!("clipboard item id is missing");
+    }
+    simple_command(
+        &format!("{CLIPBOARD_REMOVE_COMMAND}{cleaned}"),
+        "clipboard item removal",
+    )
+    .await
+}
 pub async fn clear_transfers() -> Result<()> {
     simple_command(TRANSFERS_CLEAR_COMMAND, "transfer history clear").await
 }
@@ -1142,6 +1183,11 @@ pub async fn pair(action: PairAction) -> Result<()> {
         }
         PairAction::PeerForget(id) => {
             simple_command(&format!("{PEER_FORGET_COMMAND}{id}"), what).await
+        }
+        PairAction::PeerRename(id, name) => {
+            let clean = name.replace([char::from(9), char::from(10), char::from(13)], " ");
+            let sep = char::from(9);
+            simple_command(&format!("{PEER_RENAME_COMMAND}{id}{sep}{clean}"), what).await
         }
     }
 }

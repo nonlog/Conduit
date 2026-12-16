@@ -66,6 +66,18 @@ pub struct Notification {
     pub body: String,
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct ClipboardItem {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub direction: String,
+    pub peer_name: String,
+    pub kind: String,
+    pub bytes: usize,
+    pub preview: String,
+    pub text: String,
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct SharedLink {
     pub id: String,
@@ -266,6 +278,7 @@ pub struct Snapshot {
     pub settings: Settings,
     pub notifications: Vec<Notification>,
     pub links: Vec<SharedLink>,
+    pub clipboard: Vec<ClipboardItem>,
     pub transfers: Vec<Transfer>,
     pub offline_queue: Vec<OfflineQueueItem>,
     pub localsend_peers: Vec<LocalSendPeer>,
@@ -294,6 +307,7 @@ pub const OBSERVED_FILES: &[&str] = &[
     "selected-peer.txt",
     "notifications.tsv",
     "shared-links.tsv",
+    "clipboard-history.tsv",
     "transfers.tsv",
     "offline-queue.tsv",
     "localsend-peers.tsv",
@@ -631,6 +645,28 @@ pub fn save_material_preference(material: crate::window_material::Material) -> R
     fs::write(dir.join("rune-material.txt"), material.name()).map_err(|e| e.to_string())
 }
 
+fn normalized_language(stored: &str) -> &'static str {
+    match stored.trim() {
+        "en" => "en",
+        "zh" => "zh",
+        _ => "system",
+    }
+}
+
+pub fn language_preference() -> String {
+    let stored = bounded(&data_dir().join("rune-language.txt"), 32);
+    normalized_language(&stored).into()
+}
+
+pub fn save_language_preference(lang: &str) -> Result<(), String> {
+    if !["system", "en", "zh"].contains(&lang) {
+        return Err("Unknown language preference".into());
+    }
+    let dir = data_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::write(dir.join("rune-language.txt"), lang).map_err(|e| e.to_string())
+}
+
 pub fn daemon_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("CONDUIT_DAEMON_PATH").map(PathBuf::from)
         && path.is_file()
@@ -965,6 +1001,51 @@ fn parse_localsend_peer(line: &str) -> Option<LocalSendPeer> {
 }
 
 /// `id\tname\tkind\tstate\troute\trelay\tenabled\tselected\tphone_route`
+fn decode_b64_url(input: &str) -> String {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn parse_clipboard_history(raw: &str) -> Vec<ClipboardItem> {
+    raw.lines()
+        .take(200)
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split(char::from(9)).collect();
+            if cols.len() < 8 || cols[0].is_empty() {
+                return None;
+            }
+            Some(ClipboardItem {
+                id: cols[0].to_owned(),
+                timestamp_ms: cols[1].parse().ok()?,
+                direction: cols[2].to_owned(),
+                peer_name: cols[3].to_owned(),
+                kind: cols[4].to_owned(),
+                bytes: cols[5].parse().unwrap_or(0),
+                preview: cols[6].to_owned(),
+                text: decode_b64_url(cols[7]),
+            })
+        })
+        .collect()
+}
+
 fn parse_peer(line: &str) -> Option<PeerDevice> {
     let cols: Vec<_> = line.split('\t').collect();
     if cols.len() != 9 || cols[0].is_empty() || cols[0].len() > 128 {
@@ -1161,6 +1242,10 @@ pub fn snapshot() -> Snapshot {
         },
         notifications: parse_notifications(&bounded(
             &dir.join("notifications.tsv"),
+            2 * 1024 * 1024,
+        )),
+        clipboard: parse_clipboard_history(&bounded(
+            &dir.join("clipboard-history.tsv"),
             2 * 1024 * 1024,
         )),
         links: bounded(&dir.join("shared-links.tsv"), 2 * 1024 * 1024)
@@ -1410,13 +1495,36 @@ pub fn check_updates() -> Result<(), String> {
     daemon_command(&["update", "check"]).map(|_| ())
 }
 
-pub fn ring_phone(stop: bool, duration_secs: u32) -> Result<(), String> {
-    if stop {
-        daemon_command(&["ring", "--stop"]).map(|_| ())
-    } else {
-        let secs = duration_secs.clamp(5, 60).to_string();
-        daemon_command(&["ring", "--duration", &secs]).map(|_| ())
+pub fn ring_phone(to: Option<&str>, stop: bool, duration_secs: u32) -> Result<(), String> {
+    let secs = duration_secs.clamp(5, 60).to_string();
+    let mut args: Vec<&str> = vec!["ring"];
+    if let Some(peer) = to.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--to");
+        args.push(peer);
     }
+    if stop {
+        args.push("--stop");
+    } else {
+        args.push("--duration");
+        args.push(&secs);
+    }
+    daemon_command(&args).map(|_| ())
+}
+
+pub fn rename_peer(id: &str, name: &str) -> Result<(), String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("Device name cannot be empty".into());
+    }
+    daemon_command(&["peer", "rename", id, clean]).map(|_| ())
+}
+
+pub fn clear_clipboard_history() -> Result<(), String> {
+    daemon_command(&["clipboard", "clear"]).map(|_| ())
+}
+
+pub fn remove_clipboard_item(id: &str) -> Result<(), String> {
+    daemon_command(&["clipboard", "remove", id]).map(|_| ())
 }
 
 pub fn elevated_status() -> Result<(), String> {

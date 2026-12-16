@@ -48,3 +48,5 @@ desktop.ini
 .reference/
 .tools/
 .work/
+.local/
+AGENTS.md

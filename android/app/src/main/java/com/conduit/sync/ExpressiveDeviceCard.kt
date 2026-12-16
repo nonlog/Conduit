@@ -55,7 +55,11 @@ internal fun cleanRouteLabel(raw: String?): String {
                 } else {
                     part
                 }
-            withoutPort.trim()
+            when {
+                withoutPort.equals("Direct", ignoreCase = true) -> "LAN"
+                withoutPort.startsWith("Direct ", ignoreCase = true) -> withoutPort.substring(7)
+                else -> withoutPort
+            }.trim()
         }.filter { it.isNotEmpty() }
         .joinToString(" · ")
 }

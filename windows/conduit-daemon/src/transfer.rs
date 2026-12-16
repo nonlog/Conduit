@@ -801,6 +801,7 @@ impl Drop for Sending {
 pub struct Received {
     pub result: pb::FileResult,
     pub path: Option<PathBuf>,
+    pub target_peer_id: Option<String>,
 }
 pub struct Receiving {
     pub id: Vec<u8>,
@@ -828,17 +829,23 @@ impl Receiving {
         let worker_wake = wake.clone();
         let id = offer.transfer_id.clone();
         let worker_id = id.clone();
+        let target_peer_id = (!offer.target_peer_id.trim().is_empty())
+            .then(|| offer.target_peer_id.trim().to_owned());
+        let target_for_begin = target_peer_id.clone();
         tokio::spawn(async move {
             let partials_dir = dir.join("partials");
             let partials_for_begin = partials_dir.clone();
             let begin = tokio::task::spawn_blocking(move || {
-                let configured = crate::config::Config::load(&dir)?.receive_dir;
-                file::Incoming::begin_with_partials(
-                    &offer,
-                    &file::downloads(configured.as_deref())?,
-                    Some(&partials_for_begin),
-                )
-                .map(|file| (file, offer))
+                let dest_dir = if target_for_begin.is_some() {
+                    let stage = dir.join("relay-stage");
+                    std::fs::create_dir_all(&stage)?;
+                    stage
+                } else {
+                    let configured = crate::config::Config::load(&dir)?.receive_dir;
+                    file::downloads(configured.as_deref())?
+                };
+                file::Incoming::begin_with_partials(&offer, &dest_dir, Some(&partials_for_begin))
+                    .map(|file| (file, offer))
             })
             .await;
             let mut path = None;
@@ -956,6 +963,7 @@ impl Receiving {
                         resume_offset,
                     },
                     path,
+                    target_peer_id,
                 })
                 .await;
         });
@@ -1014,6 +1022,7 @@ mod tests {
             relative_path: String::new(),
             resume_token: Vec::new(),
             start_offset: 0,
+            target_peer_id: String::new(),
         }
     }
 

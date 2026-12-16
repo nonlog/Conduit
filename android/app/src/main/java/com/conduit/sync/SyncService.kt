@@ -195,7 +195,7 @@ internal fun shouldFallbackToRelayAfterLanFailure(
     linkWanted: Boolean,
     hasPairedPeer: Boolean,
 ): Boolean =
-    !wasLinked && route == "LAN" && !relayAttemptActive &&
+    !wasLinked && (route == "LAN" || route == "Tailscale") && !relayAttemptActive &&
         networkUp && linkWanted && hasPairedPeer
 
 internal const val SHORT_SESSION_MS = 15_000L
@@ -239,17 +239,20 @@ const val ACTION_REMOVE_OFFLINE_ITEM = "com.conduit.sync.REMOVE_OFFLINE_ITEM"
 const val EXTRA_OFFLINE_ITEM_ID = "offline_item_id"
 const val ACTION_SELECT_DEVICE = "com.conduit.sync.SELECT_DEVICE"
 const val ACTION_FORGET_DEVICE = "com.conduit.sync.FORGET_DEVICE"
+const val ACTION_RENAME_DEVICE = "com.conduit.sync.RENAME_DEVICE"
 
 /** Per-computer pause/resume; [EXTRA_ENABLED] carries the new switch position. */
 const val ACTION_SET_DEVICE_ENABLED = "com.conduit.sync.SET_DEVICE_ENABLED"
 const val EXTRA_ENABLED = "enabled"
 const val EXTRA_TRANSFER_ID = "transfer_id"
 const val EXTRA_PEER_ID = "peer_id"
+const val EXTRA_PEER_NAME = "peer_name"
+const val EXTRA_TARGET_PEER_ID = "target_peer_id"
 
 internal fun serviceStartMayRedial(
     action: String?,
     connected: Boolean,
-) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_PUSH_CLIP_TEXT && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL && action != ACTION_RELOAD_RELAYS
+) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_PUSH_CLIP_TEXT && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL && action != ACTION_RELOAD_RELAYS && action != ACTION_RENAME_DEVICE
 
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
@@ -451,6 +454,7 @@ class SyncService : Service() {
         if (::companions.isInitialized) connected.addAll(companions.liveLinks())
         connectedSnapshot = connected.toList()
         publishRoster()
+        publishRelayPhones()
         // The primary link may have gone offline while a companion remains live.
         // Keep the legacy tile/notification reference useful without changing the
         // independent multi-link snapshot used by clipboard and shares.
@@ -480,6 +484,31 @@ class SyncService : Service() {
      * reconnect receive the roster: a new [Link] or a new session generation is never mistaken
      * for one that was already told.
      */
+    private val desktopRosters = LinkedHashMap<String, List<RelayPhone>>()
+    private var failedCrossSubnetHint: String? = null
+
+    private fun updateDesktopRoster(desktopId: String, roster: PeerRoster) {
+        val viaName = desktopNameFor(desktopId)?.ifBlank { "PC" } ?: "PC"
+        val phones = roster.peersList
+            .filter { it.online && it.deviceId.isNotBlank() && it.deviceId != localDeviceId }
+            .map { peer ->
+                RelayPhone(
+                    id = peer.deviceId,
+                    name = peer.deviceName.ifBlank { "Phone" },
+                    viaDesktopId = desktopId,
+                    viaDesktopName = viaName,
+                )
+            }
+        if (phones.isEmpty()) desktopRosters.remove(desktopId) else desktopRosters[desktopId] = phones
+        publishRelayPhones()
+    }
+
+    private fun publishRelayPhones() {
+        val liveIds = connectedSnapshot.map { it.first }.toSet()
+        desktopRosters.keys.retainAll(liveIds)
+        LinkStatus.relayPhones = desktopRosters.values.flatten().distinctBy { it.id }
+    }
+
     private val rosterSent = mutableMapOf<String, Pair<Pair<Link, Long>, PeerRoster>>()
 
     /**
@@ -1056,10 +1085,21 @@ class SyncService : Service() {
                                             hasPairedPeer = knownPeer != null,
                                         )
                                     ) {
-                                        // NSD can find an authentic on-link address whose socket is
-                                        // forbidden by VPN policy. A second mDNS burst would find the
-                                        // same unreachable desktop and starve a working Relay forever.
-                                        Log.i(TAG, "direct LAN candidate failed; trying the paired Relay instead")
+                                        val failedPath = LinkStatus.path
+                                        val hint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
+                                        if (failedPath == "LAN") {
+                                            failedCrossSubnetHint = hint
+                                            val ts = LanDiscoveryPolicy.tailscaleTarget(hint)
+                                            if (ts != null) {
+                                                Log.i(TAG, "LAN candidate failed; trying Tailscale at $ts")
+                                                LinkStatus.state = LinkState.Discovering
+                                                LinkStatus.path = "Tailscale"
+                                                publishPeerConnections()
+                                                link.connect(ts, null)
+                                                return@post
+                                            }
+                                        }
+                                        Log.i(TAG, "direct candidate failed; trying the paired Relay instead")
                                         clearRelayPlan()
                                         main.removeCallbacks(retry)
                                         dialRelay()
@@ -1255,6 +1295,11 @@ class SyncService : Service() {
                         }
                     }
 
+                    override fun onPeerRoster(roster: PeerRoster) {
+                        val id = knownPeer ?: return
+                        main.post { if (!destroyed) updateDesktopRoster(id, roster) }
+                    }
+
                     override fun onTaskNotify(task: TaskNotify) {
                         main.post {
                             if (!destroyed) {
@@ -1400,7 +1445,17 @@ class SyncService : Service() {
                             main.postDelayed(pairingRetry, PAIRING_RETRY_MS)
                         }
                     } else {
-                        dialRelay()
+                        val hint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
+                        val ts = LanDiscoveryPolicy.tailscaleTarget(hint)
+                        if (ts != null) {
+                            Log.i(TAG, "LAN discovery empty; trying Tailscale at $ts")
+                            LinkStatus.state = LinkState.Discovering
+                            LinkStatus.path = "Tailscale"
+                            publishPeerConnections()
+                            link.connect(ts, null)
+                        } else {
+                            dialRelay()
+                        }
                     }
                 },
                 expectedPeerId = { if (pairingActive()) null else knownPeer },
@@ -1481,6 +1536,7 @@ class SyncService : Service() {
                         }
                     }
                 },
+                onPeerRoster = { peerId, roster -> main.post { if (!destroyed) updateDesktopRoster(peerId, roster) } },
                 resolveHintTarget = { hint, net -> resolveDirectHintTarget(hint, net) },
             )
         companions.reconcile(knownPeer)
@@ -1668,6 +1724,29 @@ class SyncService : Service() {
                 return START_STICKY
             }
 
+            ACTION_RENAME_DEVICE -> {
+                val id = intent.getStringExtra(EXTRA_PEER_ID)
+                val rawName = intent.getStringExtra(EXTRA_PEER_NAME).orEmpty()
+                if (id != null && PairedDesktops.list(filesDir).any { it.id == id }) {
+                    PairedDesktops.setAlias(filesDir, id, rawName)
+                    val resolved = PairedDesktops.list(filesDir).firstOrNull { it.id == id }?.name
+                    if (id == knownPeer && !resolved.isNullOrBlank()) {
+                        knownPeerName = resolved
+                        LinkStatus.peerName = resolved
+                    }
+                    ShareTarget.publishAll(this, Identity.peers(filesDir))
+                    publishPeerConnections()
+                    refreshLinkedNotification()
+                    LinkTileService.refresh(this)
+                }
+                if (!Settings.linkWanted) {
+                    hideLinkNotification()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                return START_STICKY
+            }
+
             ACTION_SET_DEVICE_ENABLED -> {
                 intent.getStringExtra(EXTRA_PEER_ID)?.let { id ->
                     setDeviceEnabled(id, intent.getBooleanExtra(EXTRA_ENABLED, true))
@@ -1842,7 +1921,7 @@ class SyncService : Service() {
             host != null -> {
                 Settings.linkWanted = true
                 cancelRetry()
-                LinkStatus.path = if (host == "127.0.0.1" || host == "localhost") "USB" else "Direct"
+                LinkStatus.path = if (host == "127.0.0.1" || host == "localhost") "USB" else LanDiscoveryPolicy.routeLabel(InetSocketAddress(host, intent.getIntExtra("port", PORT)))
                 link.connect(InetSocketAddress(host, intent.getIntExtra("port", PORT)))
             }
 
@@ -2201,9 +2280,14 @@ class SyncService : Service() {
         if (hint.isNullOrBlank()) return null
         val lan = physicalLanNetwork(preferredLan)
         if (lan != null) {
-            LanDiscoveryPolicy.hintTarget(hint, lanSubnets(lan))?.let { return it to lan }
+            val subnets = lanSubnets(lan)
+            LanDiscoveryPolicy.hintTarget(hint, subnets)?.let { return it to lan }
+            resolveLocalTetherTarget(hint)?.let { return it to null }
+            LanDiscoveryPolicy.crossSubnetLanTarget(hint, subnets)?.let { return it to lan }
+        } else {
+            resolveLocalTetherTarget(hint)?.let { return it to null }
         }
-        return resolveLocalTetherTarget(hint)?.let { it to null }
+        return LanDiscoveryPolicy.tailscaleTarget(hint)?.let { it to null }
     }
 
     /**
@@ -2233,15 +2317,24 @@ class SyncService : Service() {
             if (tethered != null) {
                 Log.i(TAG, "relay linked with USB/hotspot tether route alongside Wi-Fi; dialling $tethered")
                 beginLanHandoff(LanTarget(tethered, null))
+                return
+            }
+            val cross = if (hint != failedCrossSubnetHint) LanDiscoveryPolicy.crossSubnetLanTarget(hint, lanSubnets(lan)) else null
+            if (cross != null) {
+                Log.i(TAG, "relay linked with routed cross-subnet LAN hint; dialling $cross")
+                beginLanHandoff(LanTarget(cross, lan))
+                return
+            }
+            val ts = LanDiscoveryPolicy.tailscaleTarget(hint)
+            if (ts != null) {
+                Log.i(TAG, "relay linked with Tailscale route; dialling $ts")
+                beginLanHandoff(LanTarget(ts, null))
             }
             return
         }
-        // Mobile Hotspot (SoftAP) and USB tethering interfaces do not appear as TRANSPORT_WIFI in
-        // ConnectivityManager. If the desktop's authenticated LAN hint routes over a local
-        // hotspot/tether interface, hand off directly so traffic stays 100% local.
-        val hinted = resolveLocalTetherTarget(hint) ?: return
+        val hinted = resolveLocalTetherTarget(hint) ?: LanDiscoveryPolicy.tailscaleTarget(hint) ?: return
         relayLanRecheckDone = true
-        Log.i(TAG, "relay linked with local hotspot/tether route; dialling desktop directly at $hinted")
+        Log.i(TAG, "relay linked with direct route; dialling desktop at $hinted")
         beginLanHandoff(LanTarget(hinted, null))
     }
 
@@ -2264,7 +2357,7 @@ class SyncService : Service() {
         }
         Log.i(TAG, "LAN desktop appeared at ${target.address}; replacing idle Relay session")
         discovery.stop()
-        LinkStatus.path = "LAN"
+        LinkStatus.path = LanDiscoveryPolicy.routeLabel(target.address)
         clearRelayPlan()
         irohAttempted = false
         // The new dial owns a distinct generation; any delayed old Idle callback
@@ -2322,10 +2415,22 @@ class SyncService : Service() {
                 link.connect(hinted, lan)
             } else {
                 val tetherTarget = resolveLocalTetherTarget(rememberedHint)
+                val crossTarget = if (tetherTarget == null && rememberedHint != failedCrossSubnetHint) LanDiscoveryPolicy.crossSubnetLanTarget(rememberedHint, lanSubnets(lan)) else null
+                val tsTarget = if (tetherTarget == null && crossTarget == null) LanDiscoveryPolicy.tailscaleTarget(rememberedHint) else null
                 if (tetherTarget != null) {
                     Log.i(TAG, "local hotspot/tether route available alongside Wi-Fi; dialling $tetherTarget")
                     lanHintAttemptNetwork = lan
                     link.connect(tetherTarget, null)
+                } else if (crossTarget != null) {
+                    Log.i(TAG, "routed cross-subnet LAN hint available on Wi-Fi; dialling $crossTarget")
+                    lanHintAttemptNetwork = lan
+                    link.connect(crossTarget, lan)
+                } else if (tsTarget != null) {
+                    Log.i(TAG, "Tailscale route available; dialling $tsTarget")
+                    LinkStatus.path = "Tailscale"
+                    publishPeerConnections()
+                    lanHintAttemptNetwork = null
+                    link.connect(tsTarget, null)
                 } else {
                     Log.i(TAG, "network up on a LAN, running fast mDNS burst on $lan")
                     lanHintAttemptNetwork = null
@@ -2334,14 +2439,15 @@ class SyncService : Service() {
             }
         } else {
             lanHintAttemptNetwork = null
-            val tetherTarget = resolveLocalTetherTarget(rememberedHint)
-            if (tetherTarget != null) {
-                Log.i(TAG, "local hotspot/tether route available, dialling desktop directly at $tetherTarget")
+            val directTarget = resolveLocalTetherTarget(rememberedHint) ?: LanDiscoveryPolicy.tailscaleTarget(rememberedHint)
+            if (directTarget != null) {
+                val label = LanDiscoveryPolicy.routeLabel(directTarget)
+                Log.i(TAG, "direct route available ($label), dialling desktop at $directTarget")
                 clearRelayPlan()
                 irohAttempted = false
-                LinkStatus.path = "LAN"
+                LinkStatus.path = label
                 publishPeerConnections()
-                link.connect(tetherTarget, null)
+                link.connect(directTarget, null)
             } else {
                 Log.i(TAG, "network up off-LAN, going straight to the relay")
                 publishPeerConnections()
@@ -2698,11 +2804,14 @@ class SyncService : Service() {
      * cheap; doing this on every session would be a launcher IPC per reconnect.
      */
     private fun rememberPeerName(name: String) {
-        LinkStatus.peerName = name
-        if (name != knownPeerName) {
-            knownPeerName = name
-            Log.i(TAG, "the desktop calls itself '$name'")
-            Identity.rememberPeerName(filesDir, name)
+        val peerId = knownPeer
+        if (peerId != null) PairedDesktops.rename(filesDir, peerId, name)
+        val resolved = peerId?.let { id -> PairedDesktops.list(filesDir).firstOrNull { it.id == id }?.name?.ifBlank { name } } ?: name
+        LinkStatus.peerName = resolved
+        if (resolved != knownPeerName) {
+            knownPeerName = resolved
+            Log.i(TAG, "the desktop calls itself '$resolved'")
+            Identity.rememberPeerName(filesDir, resolved)
             ShareTarget.publishAll(this, Identity.peers(filesDir))
             main.post { publishPeerConnections() }
         }
@@ -2769,9 +2878,10 @@ class SyncService : Service() {
                     android.widget.Toast.LENGTH_SHORT,
                 ).show()
         }
+        val relayTargetId = intent.getStringExtra(EXTRA_TARGET_PEER_ID)?.trim().orEmpty()
         for (uri in uris) {
             Log.i(TAG, "sharing $uri")
-            destination.sendFile(uri.lastPathSegment?.take(200) ?: "Shared file") { Files.open(this, uri) }
+            destination.sendFile(uri.lastPathSegment?.take(200) ?: "Shared file", targetPeerId = relayTargetId) { Files.open(this, uri) }
         }
     }
 

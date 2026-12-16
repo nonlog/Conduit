@@ -23,6 +23,7 @@ pub const MAX_PEERS: usize = 8;
 const PEER_FILE: &str = "peer.txt";
 const PEER_NAME_FILE: &str = "peer-name.txt";
 const PEERS_FILE: &str = "paired-peers.tsv";
+const PEER_ALIASES_FILE: &str = "peer-aliases.tsv";
 const IROH_PEERS_FILE: &str = "iroh-peers.tsv";
 const SELECTED_FILE: &str = "selected-peer.txt";
 const PAIRING_FILE: &str = "pairing.txt";
@@ -207,6 +208,7 @@ pub fn forget(dir: &Path) -> Result<bool> {
         PEER_FILE,
         PEER_NAME_FILE,
         PEERS_FILE,
+        PEER_ALIASES_FILE,
         SELECTED_FILE,
         STATUS_PEERS_FILE,
         PAIRING_FILE,
@@ -219,12 +221,77 @@ pub fn forget(dir: &Path) -> Result<bool> {
     Ok(changed)
 }
 
+fn read_aliases_locked(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let Ok(raw) = std::fs::read_to_string(dir.join(PEER_ALIASES_FILE)) else {
+        return map;
+    };
+    for line in raw.lines() {
+        let Some((id, encoded)) = line.split_once(char::from(9)) else {
+            continue;
+        };
+        if !valid_id(id) {
+            continue;
+        }
+        let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded.trim().as_bytes()) else {
+            continue;
+        };
+        let Ok(name) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let clean = clean_name(&name);
+        if !clean.is_empty() {
+            map.insert(id.to_owned(), clean);
+        }
+    }
+    map
+}
+
+fn write_aliases_locked(
+    dir: &Path,
+    aliases: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    if aliases.is_empty() {
+        let _ = remove_if_exists(&dir.join(PEER_ALIASES_FILE))?;
+        return Ok(());
+    }
+    let mut body = String::new();
+    for (id, alias) in aliases {
+        body.push_str(id);
+        body.push(char::from(9));
+        body.push_str(&URL_SAFE_NO_PAD.encode(alias.as_bytes()));
+        body.push(char::from(10));
+    }
+    atomic_write(&dir.join(PEER_ALIASES_FILE), &body)
+}
+
+pub fn rename_peer(dir: &Path, id: &str, raw_name: &str) -> Result<String> {
+    let name = clean_name(raw_name);
+    if name.is_empty() {
+        bail!("device name must not be empty");
+    }
+    let _guard = lock_registry();
+    let mut peers = peers_locked(dir);
+    let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) else {
+        bail!("no such paired device");
+    };
+    let mut aliases = read_aliases_locked(dir);
+    aliases.insert(id.to_owned(), name.clone());
+    write_aliases_locked(dir, &aliases)?;
+    peer.name = name.clone();
+    write_peers_locked(dir, &peers)?;
+    Ok(name)
+}
+
 pub fn remember_name(dir: &Path, id: &str, name: &str) -> Result<()> {
     let name = clean_name(name);
     if name.is_empty() {
         return Ok(());
     }
     let _guard = lock_registry();
+    if read_aliases_locked(dir).contains_key(id) {
+        return Ok(());
+    }
     let mut peers = peers_locked(dir);
     let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) else {
         return Ok(());
@@ -625,6 +692,10 @@ pub fn forget_peer(dir: &Path, id: &str) -> Result<bool> {
     }
     let remaining: Vec<PairedPeer> = peers.into_iter().filter(|peer| peer.id != id).collect();
     write_peers_locked(dir, &remaining)?;
+    let mut aliases = read_aliases_locked(dir);
+    if aliases.remove(id).is_some() {
+        let _ = write_aliases_locked(dir, &aliases);
+    }
     if selected_peer(dir).as_deref() == Some(id) {
         match remaining.first() {
             Some(next) => choose_peer_locked(dir, &next.id)?,

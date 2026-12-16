@@ -32,10 +32,12 @@ object Settings {
     private const val LINK_WANTED = "link_wanted"
     private const val LIQUID_GLASS = "liquid_glass"
     private const val THEME_MODE = "theme_mode"
+    private const val LANGUAGE = "language"
     private const val WALLPAPER_ACCENT = "wallpaper_accent"
     private const val MUTED_NOTIF_APPS = "muted_notif_apps"
     private const val ENABLED_ADDONS = "enabled_addons"
     private const val CLIPBOARD_MODE_PREF = "clipboard_mode_pref"
+    internal val VALID_LANGUAGES = setOf("system", "en", "zh")
     internal val VALID_CLIPBOARD_MODES = setOf("auto", "lsposed", "elevated", "accessibility")
     internal const val MAX_MUTED_NOTIF_APPS = 256
     internal const val MAX_ENABLED_ADDONS = 16
@@ -78,6 +80,14 @@ object Settings {
             save()
         }
 
+    var language: String
+        get() = languageMode
+        set(value) {
+            val normalized = value.trim().lowercase().takeIf { it in VALID_LANGUAGES } ?: "system"
+            languageMode = normalized
+            save()
+        }
+
     var wallpaperAccent: Boolean
         get() = wallpaperColors
         set(value) { wallpaperColors = value; save() }
@@ -95,6 +105,7 @@ object Settings {
     fun clipboardModePreferenceFast(): String = clipboardPrefFast
 
     private var appearanceMode by mutableStateOf("system")
+    private var languageMode by mutableStateOf("system")
     private var wallpaperColors by mutableStateOf(false)
     private var clipboardPrefState by mutableStateOf("auto")
     @Volatile private var clipboardPrefFast: String = "auto"
@@ -223,6 +234,7 @@ object Settings {
         wanted = stored[LINK_WANTED]?.toBooleanStrictOrNull() ?: true
         glass = stored[LIQUID_GLASS]?.toBooleanStrictOrNull() ?: true
         appearanceMode = stored[THEME_MODE]?.takeIf { it in setOf("system", "light", "dark") } ?: "system"
+        languageMode = stored[LANGUAGE]?.trim()?.lowercase()?.takeIf { it in VALID_LANGUAGES } ?: "system"
         wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
         mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
         enabledAddons = parseEnabledAddons(stored[ENABLED_ADDONS])
@@ -247,6 +259,7 @@ object Settings {
         wanted = stored[LINK_WANTED]?.toBooleanStrictOrNull() ?: true
         glass = stored[LIQUID_GLASS]?.toBooleanStrictOrNull() ?: true
         appearanceMode = stored[THEME_MODE]?.takeIf { it in setOf("system", "light", "dark") } ?: "system"
+        languageMode = stored[LANGUAGE]?.trim()?.lowercase()?.takeIf { it in VALID_LANGUAGES } ?: "system"
         wallpaperColors = stored[WALLPAPER_ACCENT]?.toBooleanStrictOrNull() ?: false
         mutedNotificationApps = parseMutedApps(stored[MUTED_NOTIF_APPS])
         enabledAddons = parseEnabledAddons(stored[ENABLED_ADDONS])
@@ -270,7 +283,7 @@ object Settings {
             val muted = mutedAppsFast.sorted().joinToString(",")
             val addons = enabledAddonsFast.sorted().joinToString(",")
             File(files, FILE).writeText(
-                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$WALLPAPER_ACCENT=$wallpaperColors\n$MUTED_NOTIF_APPS=$muted\n$ENABLED_ADDONS=$addons\n$CLIPBOARD_MODE_PREF=$clipboardPrefFast\n",
+                "$HIDE_NOTIFICATION_CONTENT=$hidden\n$LINK_WANTED=$wanted\n$LIQUID_GLASS=$glass\n$THEME_MODE=$appearanceMode\n$LANGUAGE=$languageMode\n$WALLPAPER_ACCENT=$wallpaperColors\n$MUTED_NOTIF_APPS=$muted\n$ENABLED_ADDONS=$addons\n$CLIPBOARD_MODE_PREF=$clipboardPrefFast\n",
             )
         }.onFailure { Log.w(TAG, "could not save settings", it) }
     }

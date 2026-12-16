@@ -306,6 +306,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = add_icon(hwnd, icon);
             set_modern_version(hwnd, icon);
         }
+        refresh_tray_icon(hwnd);
         return 0;
     }
 

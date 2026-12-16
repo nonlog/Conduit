@@ -227,6 +227,48 @@ impl StatusFile {
         });
     }
 
+    pub fn phone_roster_for(&self, exclude_id: &str) -> crate::wire::pb::PeerRoster {
+        let peers = self
+            .current
+            .lock()
+            .map(|snap| {
+                snap.peers
+                    .iter()
+                    .filter(|row| row.id != exclude_id && row.kind == "phone")
+                    .map(|row| crate::wire::pb::PeerInfo {
+                        device_id: row.id.clone(),
+                        device_name: row.name.clone(),
+                        device_kind: crate::wire::pb::DeviceKind::Phone as i32,
+                        online: row.state == "connected",
+                        route: match row.route {
+                            "lan" => "LAN".to_owned(),
+                            "tailscale" => "Tailscale".to_owned(),
+                            "usb" => "USB".to_owned(),
+                            "relay" => "Relay".to_owned(),
+                            _ => String::new(),
+                        },
+                        paused: !row.enabled,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::wire::pb::PeerRoster { peers }
+    }
+
+    pub fn peer_name_for(&self, id: &str) -> String {
+        self.current
+            .lock()
+            .ok()
+            .and_then(|snap| {
+                snap.peers
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.name.clone())
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Device".to_owned())
+    }
+
     fn update(&self, change: impl FnOnce(&mut Snapshot)) {
         if let Ok(mut current) = self.current.lock() {
             change(&mut current);

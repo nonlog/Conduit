@@ -19,8 +19,33 @@ fn main() -> ExitCode {
     }
 }
 
+fn parse_args<I>(args: I) -> Result<(Option<String>, Vec<PathBuf>), String>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut iter = args.into_iter();
+    let mut to: Option<String> = None;
+    let mut files = Vec::new();
+    while let Some(arg) = iter.next() {
+        if arg == "--to" {
+            let target = iter
+                .next()
+                .ok_or_else(|| "Missing target device after --to.".to_string())?
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            if !target.is_empty() {
+                to = Some(target);
+            }
+        } else {
+            files.push(PathBuf::from(arg));
+        }
+    }
+    Ok((to, files))
+}
+
 fn run() -> Result<(), String> {
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let (to, files) = parse_args(std::env::args_os().skip(1))?;
     let first = files
         .first()
         .cloned()
@@ -29,7 +54,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("Could not locate Conduit: {e}"))?
         .with_file_name("conduit-daemon.exe");
     let mut progress = |_: u64, _: u64| {};
-    let mut error = invoke_send_many(&daemon, &files, &mut progress).err();
+    let mut error = invoke_send_many(&daemon, to.as_deref(), &files, &mut progress).err();
 
     // Explorer can invoke this helper before the sign-in daemon has finished creating its
     // control pipe. Only that pre-request failure is safe to retry: once the resident daemon has
@@ -43,7 +68,7 @@ fn run() -> Result<(), String> {
             .spawn();
         for _ in 0..4 {
             thread::sleep(Duration::from_millis(250));
-            match invoke_send_many(&daemon, &files, &mut progress) {
+            match invoke_send_many(&daemon, to.as_deref(), &files, &mut progress) {
                 Ok(()) => {
                     error = None;
                     break;
@@ -67,11 +92,15 @@ fn run() -> Result<(), String> {
 
 fn invoke_send_many(
     daemon: &Path,
+    to: Option<&str>,
     files: &[PathBuf],
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), String> {
     let mut cmd = Command::new(daemon);
     cmd.arg("send");
+    if let Some(target) = to {
+        cmd.arg("--to").arg(target);
+    }
     for path in files {
         cmd.arg(path);
     }

@@ -82,7 +82,7 @@ internal fun MotionSettingsSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                title,
+                tr(title),
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.primary,

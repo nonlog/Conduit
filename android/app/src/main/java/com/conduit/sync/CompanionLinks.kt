@@ -9,6 +9,7 @@ import com.conduit.sync.proto.CapabilityManifest
 import com.conduit.sync.proto.NotifAction
 import com.conduit.sync.proto.NotifMuteApp
 import com.conduit.sync.proto.NotifRemove
+import com.conduit.sync.proto.PeerRoster
 import com.conduit.sync.proto.PluginControl
 import com.conduit.sync.proto.TaskNotify
 import java.net.InetSocketAddress
@@ -45,6 +46,7 @@ internal class CompanionLinks(
     private val onPeerConnected: (String, Link) -> Unit = { _, _ -> },
     private val onCapabilityManifest: (String, CapabilityManifest) -> Unit = { _, _ -> },
     private val onPluginControl: (String, Link, PluginControl) -> Unit = { _, _, _ -> },
+    private val onPeerRoster: (String, PeerRoster) -> Unit = { _, _ -> },
     private val resolveHintTarget: (String?, Network?) -> Pair<InetSocketAddress, Network?>? = { _, _ -> null },
 ) {
     private val main = Handler(Looper.getMainLooper())
@@ -233,7 +235,7 @@ internal class CompanionLinks(
                         ) {
                             // A lost LAN path falls through to Relay immediately; a failed
                             // relay candidate tries the next endpoint without a discovery loop.
-                            if (path == "LAN") tryRelay()
+                            if (path == "LAN" || path == "Tailscale") tryRelay()
                             else if (candidates.isNotEmpty()) dialNextRelay()
                             else scheduleRetry()
                         }
@@ -261,6 +263,7 @@ internal class CompanionLinks(
                 override fun onWallpaperHash(hash: ByteArray) = onWallpaper(link, hash)
                 override fun onCapabilityManifest(manifest: CapabilityManifest) = onCapabilityManifest(id, manifest)
                 override fun onPluginControl(control: PluginControl) = onPluginControl(id, link, control)
+                override fun onPeerRoster(roster: PeerRoster) = onPeerRoster(id, roster)
                 override fun onPeerLanHint(hint: String) {
                     val normalized = hint.trim().takeIf { it.isNotEmpty() }
                     if (normalized != null) PairedDesktops.rememberLanHint(context.filesDir, id, normalized)
@@ -327,7 +330,7 @@ internal class CompanionLinks(
             }
             val tether = resolveHintTarget(relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id), null)
             if (tether != null) {
-                path = "LAN"
+                path = LanDiscoveryPolicy.routeLabel(tether.first)
                 candidates.clear()
                 link.connect(tether.first, tether.second)
                 return
@@ -366,7 +369,7 @@ internal class CompanionLinks(
                 pendingHandoff = address to network
                 return
             }
-            path = "LAN"
+            path = LanDiscoveryPolicy.routeLabel(address)
             candidates.clear()
             link.connect(address, network)
         }

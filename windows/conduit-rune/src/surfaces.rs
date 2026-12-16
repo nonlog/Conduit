@@ -1,54 +1,31 @@
 use crate::bridge;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub enum TimelineFilter {
+pub enum ClipboardFilter {
     #[default]
     All,
-    Notifications,
-    Transfers,
-    Links,
+    Text,
+    Images,
 }
 
-impl TimelineFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Notifications, Self::Transfers, Self::Links];
+impl ClipboardFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Text, Self::Images];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Notifications => "Notifications",
-            Self::Transfers => "Transfers",
-            Self::Links => "Links",
+            Self::Text => "Text",
+            Self::Images => "Images",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            Self::All => "timeline-filter-all",
-            Self::Notifications => "timeline-filter-notifications",
-            Self::Transfers => "timeline-filter-transfers",
-            Self::Links => "timeline-filter-links",
+            Self::All => "clipboard-filter-all",
+            Self::Text => "clipboard-filter-text",
+            Self::Images => "clipboard-filter-images",
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TimelineKind {
-    Notification,
-    Transfer,
-    Link,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct TimelineEntry {
-    pub id: String,
-    pub kind: TimelineKind,
-    pub timestamp_ms: u64,
-    pub title: String,
-    pub subtitle: String,
-    pub badge: String,
-    pub url: Option<String>,
-    pub transfer_name: Option<String>,
-    pub transfer_done: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -101,114 +78,27 @@ pub fn battery_is_low(battery: &bridge::BatteryStatus) -> bool {
     battery.known && battery.level <= 20 && !battery.charging
 }
 
-pub fn timeline_entries(
+pub fn clipboard_entries(
     snap: &bridge::Snapshot,
-    filter: TimelineFilter,
+    filter: ClipboardFilter,
     query: &str,
-) -> Vec<TimelineEntry> {
+) -> Vec<bridge::ClipboardItem> {
     let needle = query.trim().to_lowercase();
-    let matches_query = |fields: &[&str]| -> bool {
-        needle.is_empty()
-            || fields
-                .iter()
-                .any(|field| field.to_lowercase().contains(&needle))
-    };
-
-    let mut out = Vec::new();
-
-    if matches!(filter, TimelineFilter::All | TimelineFilter::Notifications) {
-        for n in &snap.notifications {
-            let title = if !n.title.is_empty() {
-                n.title.clone()
-            } else {
-                n.app.clone()
-            };
-            let subtitle = if !n.body.is_empty() {
-                format!("{} · {}", n.app, n.body)
-            } else {
-                n.app.clone()
-            };
-            if matches_query(&[&n.app, &n.title, &n.body, &n.package]) {
-                out.push(TimelineEntry {
-                    id: format!("n-{}", n.id),
-                    kind: TimelineKind::Notification,
-                    timestamp_ms: n.timestamp_ms,
-                    title,
-                    subtitle,
-                    badge: "Notification".into(),
-                    url: None,
-                    transfer_name: None,
-                    transfer_done: false,
-                });
-            }
-        }
-    }
-
-    if matches!(filter, TimelineFilter::All | TimelineFilter::Links) {
-        for l in &snap.links {
-            if matches_query(&[&l.title, &l.url, &l.source]) {
-                out.push(TimelineEntry {
-                    id: format!("l-{}", l.id),
-                    kind: TimelineKind::Link,
-                    timestamp_ms: l.timestamp_ms,
-                    title: l.title.clone(),
-                    subtitle: format!("{} · {}", l.source, l.url),
-                    badge: if l.url.to_ascii_lowercase().starts_with("geo:") {
-                        "Map".into()
-                    } else {
-                        "Link".into()
-                    },
-                    url: Some(l.url.clone()),
-                    transfer_name: None,
-                    transfer_done: false,
-                });
-            }
-        }
-    }
-
-    if matches!(filter, TimelineFilter::All | TimelineFilter::Transfers) {
-        let newest_ts = out.iter().map(|e| e.timestamp_ms).max().unwrap_or(0);
-        for (idx, t) in snap.transfers.iter().enumerate() {
-            let dir_label = if t.direction == "inbound" {
-                "Received"
-            } else {
-                "Sent"
-            };
-            let subtitle = if !t.detail.is_empty() {
-                format!("{dir_label} · {} · {}", t.state, t.detail)
-            } else {
-                format!("{dir_label} · {}", t.state)
-            };
-            if matches_query(&[&t.name, &t.direction, &t.state, &t.detail]) {
-                // Active transfers float to the top; completed transfers sit in order.
-                let synthetic_ts = if !t.terminal {
-                    newest_ts
-                        .saturating_add(1_000_000)
-                        .saturating_sub(idx as u64)
-                } else {
-                    newest_ts.saturating_sub(1 + idx as u64)
-                };
-                out.push(TimelineEntry {
-                    id: format!("t-{}", t.id),
-                    kind: TimelineKind::Transfer,
-                    timestamp_ms: synthetic_ts,
-                    title: t.name.clone(),
-                    subtitle,
-                    badge: dir_label.into(),
-                    url: None,
-                    transfer_name: Some(t.name.clone()),
-                    transfer_done: t.direction == "inbound" && t.state == "completed",
-                });
-            }
-        }
-    }
-
-    out.sort_by(|a, b| {
-        b.timestamp_ms
-            .cmp(&a.timestamp_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    out
+    snap.clipboard
+        .iter()
+        .filter(|item| match filter {
+            ClipboardFilter::All => true,
+            ClipboardFilter::Text => item.kind == "text",
+            ClipboardFilter::Images => item.kind == "image",
+        })
+        .filter(|item| {
+            needle.is_empty()
+                || item.preview.to_lowercase().contains(&needle)
+                || item.text.to_lowercase().contains(&needle)
+                || item.peer_name.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
@@ -365,12 +255,12 @@ pub fn palette_items(query: &str, snap: &bridge::Snapshot) -> Vec<PaletteItem> {
             action: PaletteAction::GrantElevated,
         },
         PaletteItem {
-            id: "cmd-nav-timeline".into(),
-            title: "Go to Timeline".into(),
-            subtitle: "Unified searchable feed of notifications, transfers, and links".into(),
-            keywords: "timeline history activity feed search".into(),
+            id: "cmd-nav-clipboard".into(),
+            title: "Go to Clipboard".into(),
+            subtitle: "Synced clipboard text and image history".into(),
+            keywords: "clipboard history copy paste text image sync".into(),
             shortcut: "Ctrl+8",
-            action: PaletteAction::Navigate("timeline"),
+            action: PaletteAction::Navigate("clipboard"),
         },
         PaletteItem {
             id: "cmd-nav-overview".into(),
@@ -574,40 +464,37 @@ mod tests {
     }
 
     #[test]
-    fn timeline_aggregates_and_filters_entries() {
+    fn clipboard_entries_filter_by_kind_and_query() {
         let mut snap = bridge::Snapshot::default();
-        snap.notifications.push(bridge::Notification {
-            id: "n1".into(),
-            timestamp_ms: 1000,
-            app: "Messages".into(),
-            title: "Alex".into(),
-            body: "Meet at station".into(),
-            ..Default::default()
-        });
-        snap.links.push(bridge::SharedLink {
-            id: "l1".into(),
+        snap.clipboard.push(bridge::ClipboardItem {
+            id: "c1".into(),
             timestamp_ms: 2000,
-            title: "Tokyo Station".into(),
-            url: "geo:35.6812,139.7671".into(),
-            source: "Phone".into(),
+            direction: "in".into(),
+            peer_name: "waffle".into(),
+            kind: "text".into(),
+            bytes: 11,
+            preview: "hello world".into(),
+            text: "hello world".into(),
         });
-        snap.transfers.push(bridge::Transfer {
-            id: "t1".into(),
-            name: "slides.pdf".into(),
-            direction: "inbound".into(),
-            state: "completed".into(),
-            terminal: true,
-            ..Default::default()
+        snap.clipboard.push(bridge::ClipboardItem {
+            id: "c2".into(),
+            timestamp_ms: 1000,
+            direction: "out".into(),
+            peer_name: "marble".into(),
+            kind: "image".into(),
+            bytes: 4096,
+            preview: "Screenshot".into(),
+            text: String::new(),
         });
-        let all = timeline_entries(&snap, TimelineFilter::All, "");
-        assert_eq!(all.len(), 3);
-        assert_eq!(all[0].kind, TimelineKind::Link);
-        let only_links = timeline_entries(&snap, TimelineFilter::Links, "tokyo");
-        assert_eq!(only_links.len(), 1);
-        assert_eq!(only_links[0].badge, "Map");
-        let only_transfers = timeline_entries(&snap, TimelineFilter::Transfers, "slides");
-        assert_eq!(only_transfers.len(), 1);
-        assert!(only_transfers[0].transfer_done);
+        assert_eq!(clipboard_entries(&snap, ClipboardFilter::All, "").len(), 2);
+        assert_eq!(
+            clipboard_entries(&snap, ClipboardFilter::Text, "hello").len(),
+            1
+        );
+        assert_eq!(
+            clipboard_entries(&snap, ClipboardFilter::Images, "marble").len(),
+            1
+        );
     }
 
     #[test]

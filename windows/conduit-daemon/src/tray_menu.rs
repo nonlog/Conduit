@@ -310,7 +310,8 @@ pub fn read_peer_status(config_dir: Option<&Path>, paused: bool) -> (String, Sta
             let route = match path {
                 "lan" => "LAN",
                 "usb" => "USB",
-                "iroh" => "Direct",
+                "tailscale" => "Tailscale",
+                "iroh" => "LAN",
                 "relay" => "Relay",
                 _ => "",
             };

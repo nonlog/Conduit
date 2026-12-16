@@ -123,6 +123,7 @@ mod native {
     unsafe fn reveal_window(hwnd: HWND) {
         unsafe {
             START_HIDDEN.store(false, Ordering::Release);
+            let _ = crate::window_icon::refresh_hwnd(hwnd as *mut core::ffi::c_void);
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             } else {

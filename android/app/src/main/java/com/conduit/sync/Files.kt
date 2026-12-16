@@ -127,6 +127,7 @@ object Files {
         val relativePath: String = "",
         val resumeToken: ByteArray = ByteArray(0),
         val startOffset: Long = 0L,
+        val targetPeerId: String = "",
     ) : AutoCloseable {
         private val buffer = ByteArray(CHUNK)
         var sent = 0L
@@ -165,6 +166,7 @@ object Files {
                     if (this@Outgoing.relativePath.isNotBlank()) setRelativePath(this@Outgoing.relativePath.take(240))
                     if (this@Outgoing.resumeToken.size in 8..32) setResumeToken(ByteString.copyFrom(this@Outgoing.resumeToken))
                     if (this@Outgoing.startOffset > 0L) setStartOffset(this@Outgoing.startOffset)
+                    if (this@Outgoing.targetPeerId.isNotBlank()) setTargetPeerId(this@Outgoing.targetPeerId.take(64))
                 }.build()
         }
 

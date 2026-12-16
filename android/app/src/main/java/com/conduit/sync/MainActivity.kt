@@ -139,6 +139,7 @@ object LinkStatus {
     /** Durable identities with per-device live state; each connection is independent. */
     var devices by mutableStateOf<List<ConnectedDevice>>(emptyList())
     var selectedDeviceId by mutableStateOf<String?>(null)
+    var relayPhones by mutableStateOf<List<RelayPhone>>(emptyList())
 
     /** True only during the explicit two-minute same-LAN pairing window. */
     var pairing by mutableStateOf(false)
@@ -157,6 +158,13 @@ data class ConnectedDevice(
     val notificationsEnabled: Boolean = true,
     val clipboardEnabled: Boolean = true,
     val capturesEnabled: Boolean = true,
+)
+
+data class RelayPhone(
+    val id: String,
+    val name: String,
+    val viaDesktopId: String,
+    val viaDesktopName: String,
 )
 
 class MainActivity : ComponentActivity() {
@@ -329,6 +337,7 @@ class MainActivity : ComponentActivity() {
                     onForget = { send(ACTION_FORGET) },
                     devices = LinkStatus.devices,
                     selectedDeviceId = LinkStatus.selectedDeviceId,
+                    relayPhones = LinkStatus.relayPhones,
                     onSelectDevice = { id ->
                         startService(
                             Intent(this, SyncService::class.java)
@@ -345,11 +354,45 @@ class MainActivity : ComponentActivity() {
                     },
                     onSetDeviceEnabled = ::setDeviceEnabled,
                     onSetDeviceFeature = ::setDeviceFeature,
+                    onRenameDevice = ::renameDevice,
                     onSendFiles = ::sendFiles,
+                    onSendFilesToPhone = ::sendFilesToPhone,
                     onClearHistory = History::clear,
                 )
             }
         }
+    }
+
+    private fun renameDevice(id: String, name: String) {
+        startService(
+            Intent(this, SyncService::class.java)
+                .setAction(ACTION_RENAME_DEVICE)
+                .putExtra(EXTRA_PEER_ID, id)
+                .putExtra(EXTRA_PEER_NAME, name),
+        )
+    }
+
+    private fun sendFilesToPhone(phone: RelayPhone, uris: List<android.net.Uri>) {
+        val unique = uris.distinct()
+        if (unique.isEmpty()) return
+        val clip = android.content.ClipData.newRawUri("conduit", unique.first())
+        unique.drop(1).forEach { clip.addItem(android.content.ClipData.Item(it)) }
+        val ok = runCatching {
+            startForegroundService(
+                Intent(this, SyncService::class.java).apply {
+                    action = ACTION_SHARE
+                    putExtra(EXTRA_PEER_ID, phone.viaDesktopId)
+                    putExtra(EXTRA_TARGET_PEER_ID, phone.id)
+                    clipData = clip
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                },
+            )
+        }.isSuccess
+        android.widget.Toast.makeText(
+            this,
+            if (ok) "Sending to ${phone.name} via ${phone.viaDesktopName}" else "Cannot read selected file",
+            android.widget.Toast.LENGTH_SHORT,
+        ).show()
     }
 
     private fun sendFiles(uris: List<android.net.Uri>) {
@@ -676,8 +719,11 @@ internal fun ConduitApp(
     selectedDeviceId: String? = null,
     onSelectDevice: (String) -> Unit = {},
     onForgetDevice: (String) -> Unit = {},
+    onRenameDevice: (String, String) -> Unit = { _, _ -> },
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    relayPhones: List<RelayPhone> = emptyList(),
+    onSendFilesToPhone: (RelayPhone, List<android.net.Uri>) -> Unit = { _, _ -> },
     onPauseTransfer: (String) -> Unit = {},
     onResumeTransfer: (String) -> Unit = {},
     offlineQueue: List<OfflineItem> = emptyList(),
@@ -810,8 +856,10 @@ internal fun ConduitApp(
                         onSendFiles = onSendFiles,
                         onOpenHistory = { tabName = MainTab.Clipboard.name },
                         devices = devices,
+                        relayPhones = relayPhones,
                         onSelectDevice = onSelectDevice,
                         onSetDeviceEnabled = onSetDeviceEnabled,
+                        onSendFilesToPhone = onSendFilesToPhone,
                     )
                 }
 
@@ -861,6 +909,7 @@ internal fun ConduitApp(
                         selectedDeviceId = selectedDeviceId,
                         onSelectDevice = onSelectDevice,
                         onForgetDevice = onForgetDevice,
+                        onRenameDevice = onRenameDevice,
                         onSetDeviceEnabled = onSetDeviceEnabled,
                         onSetDeviceFeature = onSetDeviceFeature,
                         onOpenHistory = { tabName = MainTab.Clipboard.name },
@@ -889,10 +938,18 @@ private fun HomeTab(
     onSendFiles: (List<android.net.Uri>) -> Unit,
     onOpenHistory: () -> Unit,
     devices: List<ConnectedDevice> = emptyList(),
+    relayPhones: List<RelayPhone> = emptyList(),
     onSelectDevice: (String) -> Unit = {},
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onSendFilesToPhone: (RelayPhone, List<android.net.Uri>) -> Unit = { _, _ -> },
 ) {
     val ctx = LocalContext.current
+    var pendingPhoneTarget by androidx.compose.runtime.remember { mutableStateOf<RelayPhone?>(null) }
+    val pickPhoneFiles = rememberLauncherForActivityResult(GetMultipleContents()) { uris ->
+        val target = pendingPhoneTarget
+        pendingPhoneTarget = null
+        if (target != null && uris.isNotEmpty()) onSendFilesToPhone(target, uris)
+    }
     val pickFiles =
         rememberLauncherForActivityResult(GetMultipleContents()) { uris ->
             if (uris.isNotEmpty()) onSendFiles(uris)
@@ -954,6 +1011,36 @@ private fun HomeTab(
                 )
             }
         }
+        if (relayPhones.isNotEmpty()) {
+            item {
+                ExpressiveCard(Modifier.fillMaxWidth()) {
+                    Column {
+                        relayPhones.forEachIndexed { idx, phone ->
+                            PreferenceRow(
+                                icon = R.drawable.ic_smartphone,
+                                title = phone.name,
+                                subtitle = "Online · via ${phone.viaDesktopName}",
+                                onClick = {
+                                    pendingPhoneTarget = phone
+                                    pickPhoneFiles.launch("*/*")
+                                },
+                                trailing = {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            pendingPhoneTarget = phone
+                                            pickPhoneFiles.launch("*/*")
+                                        },
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                    ) { Text("Send file") }
+                                },
+                            )
+                            if (idx < relayPhones.lastIndex) SettingsDivider()
+                        }
+                    }
+                }
+            }
+        }
         item {
             HomeTransfersSummary(
                 transfers = transfers,
@@ -994,11 +1081,13 @@ private fun SettingsTab(
     selectedDeviceId: String? = null,
     onSelectDevice: (String) -> Unit = {},
     onForgetDevice: (String) -> Unit = {},
+    onRenameDevice: (String, String) -> Unit = { _, _ -> },
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
     val settingsCtx = LocalContext.current
     var showTheme by rememberSaveable { mutableStateOf(false) }
+    var showLanguage by rememberSaveable { mutableStateOf(false) }
     var showClipboardModeSheet by rememberSaveable { mutableStateOf(false) }
     var clipboardModeTick by androidx.compose.runtime.remember { mutableStateOf(0) }
     var showRelayServersSheet by rememberSaveable { mutableStateOf(false) }
@@ -1037,7 +1126,7 @@ private fun SettingsTab(
     MotionAlertDialog(
         visible = showTheme,
         onDismissRequest = { showTheme = false },
-        title = { Text("Theme") },
+        title = { Text(tr("Theme")) },
         text = {
             Column {
                 listOf("system" to "Follow system", "light" to "Light", "dark" to "Dark").forEach { (value, label) ->
@@ -1053,12 +1142,68 @@ private fun SettingsTab(
                     ) {
                         RadioButton(selected = Settings.themeMode == value, onClick = null)
                         Spacer(Modifier.width(12.dp))
-                        Text(label)
+                        Text(tr(label))
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { showTheme = false }) { Text("Close") } },
+        confirmButton = { TextButton(onClick = { showTheme = false }) { Text(tr("Close")) } },
+    )
+    MotionAlertDialog(
+        visible = showLanguage,
+        onDismissRequest = { showLanguage = false },
+        title = { Text(tr("Language")) },
+        text = {
+            Column {
+                listOf("system" to "Follow system", "en" to "English", "zh" to "简体中文").forEach { (value, label) ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .selectable(Settings.language == value, role = Role.RadioButton) {
+                                Settings.language = value
+                                showLanguage = false
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = Settings.language == value, onClick = null)
+                        Spacer(Modifier.width(12.dp))
+                        Text(tr(label))
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { showLanguage = false }) { Text(tr("Close")) } },
+    )
+    var renameDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameDraft by rememberSaveable { mutableStateOf("") }
+    MotionAlertDialog(
+        visible = renameDeviceId != null,
+        onDismissRequest = { renameDeviceId = null },
+        title = { Text("Rename device") },
+        text = {
+            OutlinedTextField(
+                value = renameDraft,
+                onValueChange = { renameDraft = it.take(64) },
+                singleLine = true,
+                label = { Text("Display name") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                enabled = renameDraft.trim().isNotEmpty(),
+                onClick = {
+                    val id = renameDeviceId
+                    val next = renameDraft.trim()
+                    renameDeviceId = null
+                    if (id != null && next.isNotEmpty()) onRenameDevice(id, next)
+                },
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = { renameDeviceId = null }) { Text("Cancel") }
+        },
     )
     var confirmForgetId by rememberSaveable { mutableStateOf<String?>(null) }
     MotionAlertDialog(
@@ -1110,6 +1255,18 @@ private fun SettingsTab(
                         onClick = { showTheme = true },
                     )
                     SettingsDivider()
+                    PreferenceRow(
+                        icon = R.drawable.ic_settings_outline,
+                        title = "Language",
+                        subtitle =
+                            when (Settings.language) {
+                                "en" -> "English"
+                                "zh" -> "简体中文"
+                                else -> "Follow system"
+                            },
+                        onClick = { showLanguage = true },
+                    )
+                    SettingsDivider()
                     SwitchPreferenceRow(
                         icon = R.drawable.ic_palette,
                         title = "Wallpaper accent",
@@ -1137,6 +1294,7 @@ private fun SettingsTab(
                 selectedDeviceId = selectedDeviceId,
                 onSelectDevice = onSelectDevice,
                 onForgetDevice = { confirmForgetId = it },
+                onRenameDevice = { id, current -> renameDeviceId = id; renameDraft = current },
                 onSetDeviceEnabled = onSetDeviceEnabled,
                 onSetDeviceFeature = onSetDeviceFeature,
             )
@@ -2264,6 +2422,7 @@ private fun DeviceManagementCard(
     selectedDeviceId: String? = null,
     onSelectDevice: (String) -> Unit = {},
     onForgetDevice: (String) -> Unit = {},
+    onRenameDevice: (String, String) -> Unit = { _, _ -> },
     onSetDeviceEnabled: (String, Boolean) -> Unit = { _, _ -> },
     onSetDeviceFeature: (String, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
@@ -2390,6 +2549,9 @@ private fun DeviceManagementCard(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    TextButton(onClick = { onRenameDevice(device.id, device.name) }) {
+                                        Text("Rename", color = c.onSurfaceVariant)
+                                    }
                                     TextButton(onClick = { onForgetDevice(device.id) }) {
                                         Text("Forget $name", color = c.onSurfaceVariant)
                                     }
@@ -2571,10 +2733,10 @@ internal fun PreferenceRow(
             Icon(painterResource(icon), null, Modifier.size(20.dp), tint = c.primary)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(tr(title), style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             subtitle?.takeIf(String::isNotBlank)?.let {
                 Text(
-                    it,
+                    tr(it),
                     style = MaterialTheme.typography.bodySmall,
                     color = c.onSurfaceVariant,
                     maxLines = 2,
@@ -2600,6 +2762,7 @@ internal fun SwitchPreferenceRow(
 ) {
     val c = MaterialTheme.colorScheme
     val view = LocalView.current
+    val localizedTitle = tr(title)
     Row(
         Modifier
             .fillMaxWidth()
@@ -2612,17 +2775,17 @@ internal fun SwitchPreferenceRow(
                     onCheckedChange(it)
                 },
             )
-            .semantics(mergeDescendants = true) { contentDescription = title }
+            .semantics(mergeDescendants = true) { contentDescription = localizedTitle }
             .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         FlClashShapeBadge(icon = icon, active = checked)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(localizedTitle, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             subtitle?.takeIf(String::isNotBlank)?.let {
                 Text(
-                    it,
+                    tr(it),
                     style = MaterialTheme.typography.bodySmall,
                     color = c.onSurfaceVariant,
                     maxLines = 2,

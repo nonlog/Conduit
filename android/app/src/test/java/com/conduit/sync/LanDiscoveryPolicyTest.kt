@@ -166,4 +166,16 @@ class LanDiscoveryPolicyTest {
             },
         )
     }
+
+    @Test
+    fun crossSubnetLanAndTailscaleFallbackAndRouteLabels() {
+        val wifi = listOf(LanDiscoveryPolicy.Subnet(ip("10.131.251.145"), 24))
+        val hint = "10.194.208.179:41112,100.74.12.90:41112"
+        val cross = LanDiscoveryPolicy.crossSubnetLanTarget(hint, wifi)
+        assertEquals(ip("10.194.208.179"), cross?.address)
+        assertEquals("LAN", LanDiscoveryPolicy.routeLabel(cross!!))
+        val ts = LanDiscoveryPolicy.tailscaleTarget(hint) { _, _ -> ip("100.92.245.69") as java.net.Inet4Address }
+        assertEquals(ip("100.74.12.90"), ts?.address)
+        assertEquals("Tailscale", LanDiscoveryPolicy.routeLabel(ts!!))
+    }
 }

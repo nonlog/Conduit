@@ -235,9 +235,11 @@ internal fun ConduitTheme(
             else -> fixedLightColorScheme()
         }
     val motionEnabled = motionOverride ?: rememberSystemMotionEnabled()
+    val lang = resolveConduitLang(Settings.language)
     CompositionLocalProvider(
         LocalConduitMotion provides motionEnabled,
         LocalConduitDarkTheme provides dark,
+        LocalConduitLang provides lang,
     ) {
         MaterialExpressiveTheme(
             colorScheme = colors,

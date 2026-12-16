@@ -30,6 +30,7 @@ object PairedDesktops {
     private const val REGISTRY = "paired-desktops.tsv"
     private const val IROH_REGISTRY = "iroh-peers.tsv"
     private const val LAN_HINT_REGISTRY = "lan-hints.tsv"
+    private const val ALIAS_REGISTRY = "peer-aliases.tsv"
     private const val LEGACY_ID = "peer.txt"
     private const val LEGACY_NAME = "peer-name.txt"
     private const val SELECTED = "selected-peer.txt"
@@ -120,10 +121,47 @@ object PairedDesktops {
         choose(dir, id)
     }
 
+    private fun aliases(dir: File): MutableMap<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val f = File(dir, ALIAS_REGISTRY)
+        if (!f.isFile) return out
+        runCatching {
+            f.readLines(Charsets.UTF_8).forEach { line ->
+                val tab = line.indexOf(9.toChar())
+                if (tab > 0) {
+                    val k = line.substring(0, tab).trim()
+                    val v = safeName(line.substring(tab + 1))
+                    if (validId(k) && v.isNotEmpty()) out[k] = v
+                }
+            }
+        }
+        return out
+    }
+
+    private fun saveAliases(dir: File, map: Map<String, String>) {
+        val body = map.entries.joinToString("\n") { (k, v) -> k + 9.toChar() + v }
+        writeAtomic(File(dir, ALIAS_REGISTRY), if (body.isEmpty()) "" else body + "\n")
+    }
+
+    @Synchronized
+    fun setAlias(dir: File, id: String, rawName: String) {
+        val name = safeName(rawName)
+        if (name.isEmpty()) return
+        val map = aliases(dir)
+        map[id] = name
+        saveAliases(dir, map)
+        applyName(dir, id, name)
+    }
+
     @Synchronized
     fun rename(dir: File, id: String, rawName: String) {
         val name = safeName(rawName)
         if (name.isEmpty()) return
+        if (aliases(dir).containsKey(id)) return
+        applyName(dir, id, name)
+    }
+
+    private fun applyName(dir: File, id: String, name: String) {
         val peers = list(dir).toMutableList()
         val i = peers.indexOfFirst { it.id == id }
         if (i < 0) return
@@ -184,6 +222,8 @@ object PairedDesktops {
     @Synchronized
     fun remove(dir: File, id: String) {
         val remaining = list(dir).filterNot { it.id == id }
+        val aliasMap = aliases(dir)
+        if (aliasMap.remove(id) != null) saveAliases(dir, aliasMap)
         save(dir, remaining)
         val wasPrimary = readOne(File(dir, LEGACY_ID)) == id
         if (wasPrimary) {

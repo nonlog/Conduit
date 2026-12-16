@@ -15,6 +15,22 @@ const DIR_COMMAND_KEY: &str = r"Software\Classes\Directory\shell\Conduit.SendToP
 const VERB_LABEL: &str = "Send with Conduit";
 
 pub fn install() -> Result<String> {
+    let peers = crate::config_dir()
+        .ok()
+        .map(|d| crate::pairing::peers(&d))
+        .unwrap_or_default();
+    install_for_peers(&peers)
+}
+
+pub fn sync_for_peers(peers: &[crate::pairing::PairedPeer]) -> Result<bool> {
+    if windows_registry::CURRENT_USER.open(VERB_KEY).is_err() {
+        return Ok(false);
+    }
+    install_for_peers(peers)?;
+    Ok(true)
+}
+
+pub fn install_for_peers(peers: &[crate::pairing::PairedPeer]) -> Result<String> {
     let exe = std::env::current_exe().context("finding the Conduit executable")?;
     let helper = exe.with_file_name("conduit-send.exe");
     if !helper.is_file() {
@@ -23,20 +39,44 @@ pub fn install() -> Result<String> {
             helper.display()
         );
     }
-    let command = command_for(&helper.to_string_lossy());
+    let helper_str = helper.to_string_lossy().into_owned();
+    let command = command_for(&helper_str);
     let icon_spec = icon_spec_for(&exe);
 
     for (verb_key, cmd_key) in [(VERB_KEY, COMMAND_KEY), (DIR_VERB_KEY, DIR_COMMAND_KEY)] {
+        if windows_registry::CURRENT_USER.open(verb_key).is_ok() {
+            let _ = windows_registry::CURRENT_USER.remove_tree(verb_key);
+        }
         let verb = windows_registry::CURRENT_USER
             .create(verb_key)
             .context("creating the Conduit Explorer verb")?;
-        verb.set_string("", VERB_LABEL)?;
         verb.set_string("Icon", &icon_spec)?;
         verb.set_string("MultiSelectModel", "Player")?;
-
-        windows_registry::CURRENT_USER
-            .create(cmd_key)?
-            .set_string("", &command)?;
+        if peers.len() >= 2 {
+            verb.set_string("MUIVerb", VERB_LABEL)?;
+            verb.set_string("SubCommands", "")?;
+            for (idx, peer) in peers.iter().take(8).enumerate() {
+                let label = if peer.name.trim().is_empty() {
+                    peer.id.chars().take(12).collect::<String>()
+                } else {
+                    peer.name.trim().to_owned()
+                };
+                let sub_key = format!("{verb_key}\\shell\\{idx:02}_peer");
+                let sub_cmd_key = format!("{sub_key}\\command");
+                let sub = windows_registry::CURRENT_USER.create(&sub_key)?;
+                sub.set_string("MUIVerb", &label)?;
+                sub.set_string("Icon", &icon_spec)?;
+                let sub_cmd = format!("\"{helper_str}\" --to \"{}\" \"%1\"", peer.id);
+                windows_registry::CURRENT_USER
+                    .create(&sub_cmd_key)?
+                    .set_string("", &sub_cmd)?;
+            }
+        } else {
+            verb.set_string("", VERB_LABEL)?;
+            windows_registry::CURRENT_USER
+                .create(cmd_key)?
+                .set_string("", &command)?;
+        }
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(command)

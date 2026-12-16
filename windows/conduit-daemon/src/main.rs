@@ -12,6 +12,7 @@ mod audio_out;
 mod autostart;
 mod battery;
 mod clip;
+mod clipboard_history;
 mod config;
 mod control;
 mod data_dir;
@@ -590,26 +591,26 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         if command == "peer" {
-            let action = args
-                .next()
-                .context("usage: conduit-daemon peer <connect|disconnect|select|forget> <id>")?;
+            let action_arg = args.next().context(
+                "usage: conduit-daemon peer <connect|disconnect|select|forget|rename> <id> [name]",
+            )?;
+            let action_str = action_arg.to_string_lossy().into_owned();
             let id = args
                 .next()
                 .map(|value| value.to_string_lossy().into_owned())
-                .context("usage: conduit-daemon peer <connect|disconnect|select|forget> <id>")?;
-            if args.next().is_some() {
-                bail!("usage: conduit-daemon peer <connect|disconnect|select|forget> <id>");
-            }
+                .context("usage: conduit-daemon peer <connect|disconnect|select|forget|rename> <id> [name]")?;
+            let extra: Vec<String> = args.map(|v| v.to_string_lossy().into_owned()).collect();
             pairing::peers(&config_dir()?)
                 .iter()
                 .find(|peer| peer.id == id)
                 .with_context(|| format!("no paired device with id {id}"))?;
-            let action = match action.to_string_lossy().as_ref() {
-                "connect" => control::PairAction::PeerConnect(id.clone()),
-                "disconnect" => control::PairAction::PeerDisconnect(id.clone()),
-                "select" => control::PairAction::PeerSelect(id.clone()),
-                "forget" => control::PairAction::PeerForget(id.clone()),
-                _ => bail!("usage: conduit-daemon peer <connect|disconnect|select|forget> <id>"),
+            let action = match action_str.as_str() {
+                "connect" if extra.is_empty() => control::PairAction::PeerConnect(id.clone()),
+                "disconnect" if extra.is_empty() => control::PairAction::PeerDisconnect(id.clone()),
+                "select" if extra.is_empty() => control::PairAction::PeerSelect(id.clone()),
+                "forget" if extra.is_empty() => control::PairAction::PeerForget(id.clone()),
+                "rename" if !extra.is_empty() => control::PairAction::PeerRename(id.clone(), extra.join(" ")),
+                _ => bail!("usage: conduit-daemon peer <connect|disconnect|select|forget|rename> <id> [name]"),
             };
             let offline = action.clone();
             match control::pair(action).await {
@@ -621,13 +622,51 @@ async fn run() -> Result<()> {
                         control::PairAction::PeerSelect(_) => pairing::choose_peer(&dir, &id)?,
                         control::PairAction::PeerForget(_) => {
                             if pairing::forget_peer(&dir, &id)? {
+                                let _ = explorer::sync_for_peers(&pairing::peers(&dir));
                                 println!("Forgot {id}; no daemon is currently running.");
                                 return Ok(());
                             }
                         }
+                        control::PairAction::PeerRename(_, ref name) => {
+                            pairing::rename_peer(&dir, &id, name)?;
+                            let _ = explorer::sync_for_peers(&pairing::peers(&dir));
+                            println!("Renamed {id}; no daemon is currently running.");
+                            return Ok(());
+                        }
                         _ => bail!("{error:#}"),
                     }
                 }
+            }
+            return Ok(());
+        }
+        if command == "clipboard" {
+            let action = args
+                .next()
+                .context("usage: conduit-daemon clipboard <clear|remove <id>>")?;
+            match action.to_string_lossy().as_ref() {
+                "clear" => {
+                    if args.next().is_some() {
+                        bail!("usage: conduit-daemon clipboard clear");
+                    }
+                    if control::clipboard_clear().await.is_err() {
+                        clipboard_history::ClipboardHistory::open(&config_dir()?).clear()?;
+                    }
+                    println!("Clipboard history cleared");
+                }
+                "remove" => {
+                    let id = args
+                        .next()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .context("usage: conduit-daemon clipboard remove <id>")?;
+                    if args.next().is_some() {
+                        bail!("usage: conduit-daemon clipboard remove <id>");
+                    }
+                    if control::clipboard_remove(&id).await.is_err() {
+                        clipboard_history::ClipboardHistory::open(&config_dir()?).remove(&id)?;
+                    }
+                    println!("Clipboard item removed");
+                }
+                _ => bail!("usage: conduit-daemon clipboard <clear|remove <id>>"),
             }
             return Ok(());
         }
@@ -664,7 +703,10 @@ async fn run() -> Result<()> {
                 bail!("usage: conduit-daemon explorer <install|remove|status>");
             }
             match action.to_string_lossy().as_ref() {
-                "install" => println!("Explorer integration installed: {}", explorer::install()?),
+                "install" => println!(
+                    "Explorer integration installed: {}",
+                    explorer::install_for_peers(&pairing::peers(&config_dir()?))?
+                ),
                 "remove" => println!(
                     "Explorer integration {}",
                     if explorer::remove()? {
@@ -1216,6 +1258,7 @@ async fn run() -> Result<()> {
     info!(id = %device_id, %fingerprint, "identity");
 
     let history = notification_history::History::new(&dir, user_config.retention_days())?;
+    let clipboard_history = clipboard_history::ClipboardHistory::open(&dir);
     user_config.publish_effective(&dir, DEFAULT_RELAYS)?;
     let history_task = tokio::spawn(history.clone().maintain());
 
@@ -1305,6 +1348,7 @@ async fn run() -> Result<()> {
     let control_update_hint_tx = update_hint_tx.clone();
     let (device_ring_tx, _) = broadcast::channel::<control::DeviceRingRequest>(8);
     let control_device_ring_tx = device_ring_tx.clone();
+    let (roster_tx, _) = broadcast::channel::<()>(8);
     let battery_tracker = Arc::new(std::sync::Mutex::new(battery::AlertTracker::default()));
     let desktop_ringer = ring::DesktopRinger::default();
     let (task_notify_tx, _) = broadcast::channel::<control::TaskNotifyRequest>(32);
@@ -1370,6 +1414,7 @@ async fn run() -> Result<()> {
     let control_transfers = desktop_status.transfers.clone();
     let control_offline_queue = offline_queue.clone();
     let control_history = history.clone();
+    let control_clipboard_history = clipboard_history.clone();
     let control_fingerprint = fingerprint.clone();
     let control_dir = dir.clone();
     let control_toasts = toasts.clone();
@@ -1391,6 +1436,7 @@ async fn run() -> Result<()> {
             control_transfers,
             control_offline_queue,
             control_history,
+            control_clipboard_history,
             control_fingerprint,
             control_dir,
         )
@@ -1470,6 +1516,8 @@ async fn run() -> Result<()> {
         () => {{
             let peers_now = pairing::peers(&dir);
             desktop_status.set_peers(&peers_now, pairing::selected_peer(&dir).as_deref());
+            let _ = explorer::sync_for_peers(&peers_now);
+            let _ = roster_tx.send(());
             refresh_dialers(
                 &mut dialers,
                 &peers_now,
@@ -1833,6 +1881,8 @@ async fn run() -> Result<()> {
                     }
                     control::PairAction::PeerSelect(id) => pairing::choose_peer(&dir, &id)
                         .map_err(|e| format!("{e:#}")),
+                    control::PairAction::PeerRename(id, name) => pairing::rename_peer(&dir, &id, &name).map(|_| ())
+                        .map_err(|e| format!("{e:#}")),
                     control::PairAction::PeerForget(id) => {
                         if desktop_status.transfers.has_active_for(&id) {
                             Err(format!("A transfer with {id} is active. Cancel it or wait for completion."))
@@ -1855,7 +1905,7 @@ async fn run() -> Result<()> {
             }
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
-                let via = if peer.ip().is_loopback() { "usb" } else { "lan" };
+                let via = if peer.ip().is_loopback() { "usb" } else if is_tailscale_ip(peer.ip()) { "tailscale" } else { "lan" };
                 ConnectionArrival::Socket(stream, peer, via, None)
             }
             Some(arrival) = relay_rx.recv() => {
@@ -2083,6 +2133,8 @@ async fn run() -> Result<()> {
         let plugin_manager = plugin_manager.clone();
         let data_dir = dir.clone();
         let history = history.clone();
+        let clipboard_history = clipboard_history.clone();
+        let roster_tx = roster_tx.clone();
         let offline_queue = offline_queue.clone();
         let end_tx = event_tx.clone();
         let local_id = device_id.clone();
@@ -2123,6 +2175,8 @@ async fn run() -> Result<()> {
                 &end_tx,
                 &data_dir,
                 &history,
+                &clipboard_history,
+                &roster_tx,
                 &offline_queue,
             )
             .await
@@ -2428,6 +2482,8 @@ async fn serve(
     end_tx: &mpsc::UnboundedSender<DaemonEvent>,
     data_dir: &std::path::Path,
     history: &notification_history::History,
+    clipboard_history: &clipboard_history::ClipboardHistory,
+    roster_tx: &broadcast::Sender<()>,
     offline_queue: &Arc<offline_queue::OfflineQueue>,
 ) -> Result<()> {
     let phone = peer_kind == pairing::PeerKind::Phone;
@@ -2497,6 +2553,8 @@ async fn serve(
     let mut next_image: Option<image::Outgoing> = None;
     let image_jobs = image::processor(bridge.clone(), toasts.cloned());
     let mut file_turn = true;
+    let mut roster_rx = roster_tx.subscribe();
+    let mut initial_roster_pending = phone;
     let mut heartbeat = Heartbeat::new(idle_ping, PONG_DEADLINE);
     let (mut reader, socket_writer) = stream.into_split();
     let mut stream = transfer::Writer::start(socket_writer);
@@ -2809,6 +2867,8 @@ async fn serve(
                 };
                 match local {
                     Ok(clip::Clip::Text(text)) => {
+                        let peer_label = desktop_status.peer_name_for(&remote_id);
+                        let _ = clipboard_history.record_text("out", &peer_label, &text);
                         let clip = pb::ClipText {
                             timestamp_ms: now_ms(),
                             mime: "text/plain".into(),
@@ -2826,6 +2886,8 @@ async fn serve(
                     }
                     Ok(clip::Clip::Image(png)) => {
                         info!(bytes = png.len(), "clip image out");
+                        let peer_label = desktop_status.peer_name_for(&remote_id);
+                        let _ = clipboard_history.record_image("out", &peer_label, png.len(), None);
                         // Keep the latest clipboard value behind an image already being sent.
                         match image::Outgoing::new(png) {
                             Ok(image) if outgoing_image.is_none() => outgoing_image = Some(image),
@@ -2902,7 +2964,17 @@ async fn serve(
                 session.send(&mut stream, pb::Kind::FileResult, &received.result.encode_to_vec()).await?;
                 metrics.frames_out.fetch_add(1, Ordering::Relaxed);
                 if let Some(path) = received.path {
-                    if let Some(toasts) = toasts { toasts.post(toast::Cmd::File { path }); }
+                    if let Some(target_id) = received.target_peer_id {
+                        info!(target = %target_id, file = %path.display(), "forwarding phone-to-phone file");
+                        tokio::spawn(async move {
+                            if let Err(e) = control::queue_to_progress(Some(&target_id), &path, |_, _| {}).await {
+                                warn!(target = %target_id, error = %e, "phone-to-phone file forward failed");
+                            }
+                            let _ = tokio::fs::remove_file(&path).await;
+                        });
+                    } else if let Some(toasts) = toasts {
+                        toasts.post(toast::Cmd::File { path });
+                    }
                 }
                 continue;
             }
@@ -3085,6 +3157,24 @@ async fn serve(
                 }
                 continue;
             }
+            _ = std::future::ready(()), if initial_roster_pending && !heartbeat.awaiting_pong() && control_ready => {
+                initial_roster_pending = false;
+                let roster = desktop_status.phone_roster_for(&remote_id);
+                session.send(&mut stream, pb::Kind::PeerRoster, &roster.encode_to_vec()).await?;
+                metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            roster_evt = roster_rx.recv(), if phone && !heartbeat.awaiting_pong() && control_ready => {
+                match roster_evt {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let roster = desktop_status.phone_roster_for(&remote_id);
+                        session.send(&mut stream, pb::Kind::PeerRoster, &roster.encode_to_vec()).await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+                continue;
+            }
             ring_req = device_rings.recv(), if !heartbeat.awaiting_pong() && control_ready => {
                 match ring_req {
                     Ok(req) if req.to.as_deref().is_none_or(|id| id == remote_id) => {
@@ -3216,6 +3306,8 @@ async fn serve(
                 };
                 info!(bytes = clip.text.len(), mime = %clip.mime, "clip text in");
                 let relayed_text = clip.text.clone();
+                let peer_label = desktop_status.peer_name_for(&remote_id);
+                let _ = clipboard_history.record_text("in", &peer_label, &relayed_text);
                 // A clipboard failure is the peer's problem, not the session's.
                 if let Err(e) = image_jobs.try_send(image::IncomingWork::Text(clip.text)) {
                     warn!(error = %e, "could not set the clipboard");
@@ -3271,6 +3363,11 @@ async fn serve(
                         let screenshot = assembly.is_screenshot();
                         incoming = None;
                         info!(bytes = png.len(), photo, screenshot, "image complete");
+                        if !photo {
+                            let peer_label = desktop_status.peer_name_for(&remote_id);
+                            let label = if screenshot { Some("Screenshot") } else { None };
+                            let _ = clipboard_history.record_image("in", &peer_label, png.len(), label);
+                        }
                         let relayed_png = if !photo { Some(Arc::new(png.clone())) } else { None };
                         if let Err(e) = image_jobs.try_send(image::IncomingWork::Image {
                             bytes: png,
@@ -4157,8 +4254,9 @@ fn replaces_session(
     // when a paired phone initiates a newer inbound reconnect (Android keeps only one socket per
     // desktop, so a post-establishment Relay dial proves its old LAN socket already dropped).
     let rank = |p: &str| match p {
-        "usb" => 3u8,
-        "lan" => 2u8,
+        "usb" => 4u8,
+        "lan" => 3u8,
+        "tailscale" => 2u8,
         _ => 1u8,
     };
     if rank(candidate_path) > rank(existing_path) {
@@ -4182,9 +4280,18 @@ fn replaces_session(
 ///
 /// Only a private IPv4 is offered. Tailscale's 100.64/10, link-local, loopback and IPv6 all name a
 /// path the phone cannot take, so they get no hint at all rather than a wrong one.
+fn is_tailscale_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0b1100_0000) == 64
+}
+fn is_tailscale_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if is_tailscale_v4(v4))
+}
 fn lan_hint_for(local: SocketAddr, listen_port: u16) -> Option<String> {
     match local.ip() {
-        IpAddr::V4(ip) if ip.is_private() => Some(format!("{ip}:{listen_port}")),
+        IpAddr::V4(ip) if ip.is_private() || is_tailscale_v4(ip) => {
+            Some(format!("{ip}:{listen_port}"))
+        }
         _ => None,
     }
 }
@@ -4210,7 +4317,7 @@ fn local_private_ipv4s() -> Vec<std::net::Ipv4Addr> {
     if let Ok(addrs) = (host.as_str(), 0u16).to_socket_addrs() {
         for addr in addrs {
             if let IpAddr::V4(ip) = addr.ip() {
-                if ip.is_private() && !out.contains(&ip) {
+                if (ip.is_private() || is_tailscale_v4(ip)) && !out.contains(&ip) {
                     out.push(ip);
                     if out.len() >= 8 {
                         break;
@@ -4234,11 +4341,16 @@ fn format_lan_hints(
     for &ip in adapters {
         if ip.is_private() {
             let candidate = format!("{ip}:{listen_port}");
-            if !hints.contains(&candidate) {
+            if !hints.contains(&candidate) && hints.len() < 8 {
                 hints.push(candidate);
-                if hints.len() >= 8 {
-                    break;
-                }
+            }
+        }
+    }
+    for &ip in adapters {
+        if is_tailscale_v4(ip) {
+            let candidate = format!("{ip}:{listen_port}");
+            if !hints.contains(&candidate) && hints.len() < 8 {
+                hints.push(candidate);
             }
         }
     }
@@ -4716,7 +4828,6 @@ mod peer_tests {
         for rejected in [
             "172.32.0.1",
             "172.15.255.255",
-            "100.64.0.10",
             "169.254.10.1",
             "127.0.0.1",
             "fd7a:115c:a1e0::1",
@@ -4737,12 +4848,12 @@ mod peer_tests {
         ];
         assert_eq!(
             format_lan_hints(Some(loopback), &adapters, PORT),
-            Some("192.168.56.1:41112,10.86.68.97:41112".to_string()),
+            Some("192.168.56.1:41112,10.86.68.97:41112,100.74.12.90:41112".to_string()),
         );
         let direct: SocketAddr = "10.86.68.97:41112".parse().unwrap();
         assert_eq!(
             format_lan_hints(Some(direct), &adapters, PORT),
-            Some("10.86.68.97:41112,192.168.56.1:41112".to_string()),
+            Some("10.86.68.97:41112,192.168.56.1:41112,100.74.12.90:41112".to_string()),
         );
         assert_eq!(format_lan_hints(Some(loopback), &[], PORT), None);
     }

@@ -18,8 +18,8 @@ $program = [IO.Path]::GetFullPath($program)
 if (-not (Test-Path -LiteralPath $program -PathType Leaf)) { throw "Installed daemon not found: $program" }
 
 $specs = @(
-    @{ Name = 'Conduit.Managed.LAN.TCP'; Title = 'Conduit LAN (local subnet)'; Protocol = 'TCP'; Number = 6; Port = 41112 },
-    @{ Name = 'Conduit.Managed.mDNS.UDP'; Title = 'Conduit discovery (local subnet)'; Protocol = 'UDP'; Number = 17; Port = 5353 }
+    @{ Name = 'Conduit.Managed.LAN.TCP'; Title = 'Conduit LAN (local subnet)'; Protocol = 'TCP'; Number = 6; Port = 41112; Remote = @('LocalSubnet', '10.0.0.0/255.0.0.0', '172.16.0.0/255.240.0.0', '192.168.0.0/255.255.0.0', '100.64.0.0/255.192.0.0') },
+    @{ Name = 'Conduit.Managed.mDNS.UDP'; Title = 'Conduit discovery (local subnet)'; Protocol = 'UDP'; Number = 17; Port = 5353; Remote = @('LocalSubnet') }
 )
 $configured = $true
 foreach ($spec in $specs) {
@@ -37,7 +37,7 @@ foreach ($spec in $specs) {
             [string]::Equals($app.Program, $program, [StringComparison]::OrdinalIgnoreCase) -and
             ($port.Protocol -eq $spec.Protocol -or $port.Protocol -eq [string]$spec.Number) -and
             ($port.LocalPort -join ',') -eq [string]$spec.Port -and
-            ($address.RemoteAddress -join ',') -eq 'LocalSubnet'
+            (($address.RemoteAddress | Sort-Object) -join ',') -eq (($spec.Remote | Sort-Object) -join ',')
     }
     if ($matches) { continue }
     $configured = $false
@@ -46,7 +46,7 @@ foreach ($spec in $specs) {
         $parameters = @{
             Name = $spec.Name; PolicyStore = 'PersistentStore'; Direction = 'Inbound'
             Action = 'Allow'; Enabled = 'True'; Profile = 'Any'; Program = $program
-            Protocol = $spec.Protocol; LocalPort = $spec.Port; RemoteAddress = 'LocalSubnet'
+            Protocol = $spec.Protocol; LocalPort = $spec.Port; RemoteAddress = $spec.Remote
         }
         if ($existing) {
             Set-NetFirewallRule @parameters | Out-Null

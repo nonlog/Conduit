@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod bridge;
+mod i18n;
 mod icons;
 mod notices;
 mod notification_time;
@@ -17,15 +18,24 @@ use notify::{RecursiveMode, Watcher};
 use rune::tok::{self, Theme, type_};
 use rune::{
     App, AppHandle, AppSpec, Color, Cx, Edge, El, Icon, Image, ImageCache, Key, KeyEvent,
-    ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, Waker, col, el, icon, row, text,
+    ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, Waker, col, el, icon, row,
     text_input,
 };
+
+fn text(label: impl Into<String>) -> El {
+    let raw = label.into();
+    if i18n::active_lang() == i18n::Lang::En {
+        rune::text(raw)
+    } else {
+        rune::text(i18n::translate_active(&raw).into_owned())
+    }
+}
 #[cfg(test)]
 use rune::{Env, Runtime};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use surfaces::{PaletteAction, TimelineFilter, TimelineKind};
+use surfaces::{ClipboardFilter, PaletteAction};
 
 const PREVIEW_TITLE: &str = "Conduit";
 const STABLE_TITLE: &str = "Conduit";
@@ -137,7 +147,7 @@ enum Page {
     Transfers,
     Notifications,
     Links,
-    Timeline,
+    Clipboard,
     Extensions,
     Pairing,
     Settings,
@@ -151,7 +161,7 @@ impl Page {
         Page::Transfers,
         Page::Notifications,
         Page::Links,
-        Page::Timeline,
+        Page::Clipboard,
         Page::Extensions,
         Page::Pairing,
         Page::Settings,
@@ -164,7 +174,7 @@ impl Page {
             Page::Transfers => "Transfers",
             Page::Notifications => "Notifications",
             Page::Links => "Shared links",
-            Page::Timeline => "Timeline",
+            Page::Clipboard => "Clipboard",
             Page::Extensions => "Extensions",
             Page::Pairing => "Pairing",
             Page::Settings => "Settings",
@@ -178,7 +188,7 @@ impl Page {
             Page::Transfers => &icons::TRANSFER,
             Page::Notifications => &icons::BELL,
             Page::Links => &icons::LINK,
-            Page::Timeline => &icons::FILE_TEXT,
+            Page::Clipboard => &icons::COPY,
             Page::Extensions => &icons::BLOCKS,
             Page::Pairing => &icons::QR_CODE,
             Page::Settings => &icons::SETTINGS,
@@ -233,6 +243,8 @@ struct Ui {
     search: TextEdit,
     transfer_filter: TransferFilter,
     appearance: String,
+    language: String,
+    lang: i18n::Lang,
     material: window_material::Material,
     backdrop_active: bool,
     transparency: u8,
@@ -258,7 +270,11 @@ struct Ui {
     drop_over: bool,
     palette_open: bool,
     palette_query: TextEdit,
-    timeline_filter: TimelineFilter,
+    clipboard_filter: ClipboardFilter,
+    renaming_peer: Option<String>,
+    rename_input: TextEdit,
+    last_peer_name_click: Option<(String, std::time::Instant)>,
+    ringing_peers: BTreeMap<String, std::time::Instant>,
     doctor_open: bool,
     wireless_open: bool,
     wireless_endpoint: TextEdit,
@@ -276,6 +292,14 @@ impl Ui {
         let snap = bridge::snapshot();
         window_chrome::set_tray_resident(snap.settings.tray_icon);
         let notice = launch_error().or_else(|| take_launch_notices().pop());
+        #[cfg(test)]
+        let (language, lang) = ("en".to_owned(), i18n::Lang::En);
+        #[cfg(not(test))]
+        let (language, lang) = {
+            let pref = bridge::language_preference();
+            let resolved = i18n::resolve_lang(&pref);
+            (pref, resolved)
+        };
         Ui {
             page: if notice.is_some() {
                 Page::Transfers
@@ -286,6 +310,8 @@ impl Ui {
             search: TextEdit::new(""),
             transfer_filter: TransferFilter::All,
             appearance: bridge::theme_preference(),
+            language,
+            lang,
             material: bridge::material_preference(),
             backdrop_active: false,
             transparency: bridge::transparency_preference(),
@@ -323,7 +349,11 @@ impl Ui {
             drop_over: false,
             palette_open: false,
             palette_query: TextEdit::new(""),
-            timeline_filter: TimelineFilter::All,
+            clipboard_filter: ClipboardFilter::All,
+            renaming_peer: None,
+            rename_input: TextEdit::new(""),
+            last_peer_name_click: None,
+            ringing_peers: BTreeMap::new(),
             doctor_open: false,
             wireless_open: false,
             wireless_endpoint: TextEdit::new(""),
@@ -627,6 +657,18 @@ impl Ui {
         }
     }
 
+    fn set_language(&mut self, pref: &str) {
+        match bridge::save_language_preference(pref) {
+            Ok(()) => {
+                self.language = pref.to_owned();
+                self.lang = i18n::resolve_lang(pref);
+            }
+            Err(error) => {
+                self.show_notice(error, NoticeKind::Error);
+            }
+        }
+    }
+
     fn save_settings(&mut self) {
         if self.busy {
             return;
@@ -761,7 +803,7 @@ impl Ui {
 
     fn peer_command(&mut self, action: &'static str, id: String) {
         let success = match action {
-            "select" => "Send target updated",
+            "select" => "Active device switched",
             "connect" => "Computer connection enabled",
             _ => "Computer disconnected",
         };
@@ -1004,18 +1046,87 @@ impl Ui {
         }
     }
 
-    fn ring_phone(&mut self, stop: bool) {
+    fn selected_phone_id(&self) -> Option<String> {
+        self.snap
+            .peers
+            .iter()
+            .find(|p| p.kind == "phone" && p.selected)
+            .or_else(|| self.snap.peers.iter().find(|p| p.kind == "phone"))
+            .map(|p| p.id.clone())
+    }
+
+    fn is_peer_ringing(&self, id: &str) -> bool {
+        self.ringing_peers
+            .get(id)
+            .is_some_and(|started| started.elapsed() < std::time::Duration::from_secs(16))
+    }
+
+    fn select_peer_from_card(&mut self, id: String, already_selected: bool) {
+        self.last_peer_name_click = None;
+        if self.renaming_peer.is_some() {
+            self.renaming_peer = None;
+        }
+        if !already_selected {
+            self.peer_command("select", id);
+        }
+    }
+
+    fn handle_peer_name_click(&mut self, id: String, current_name: String) {
+        let now = std::time::Instant::now();
+        let is_double = self
+            .last_peer_name_click
+            .as_ref()
+            .is_some_and(|(prev_id, at)| {
+                prev_id == &id && now.duration_since(*at) <= std::time::Duration::from_millis(420)
+            });
+        if is_double {
+            self.last_peer_name_click = None;
+            self.renaming_peer = Some(id);
+            self.rename_input.replace_text(current_name);
+        } else {
+            self.last_peer_name_click = Some((id, now));
+        }
+    }
+
+    fn ring_phone(&mut self, to: Option<String>, stop: bool) {
+        let now = std::time::Instant::now();
+        self.ringing_peers
+            .retain(|_, started| now.duration_since(*started) < std::time::Duration::from_secs(16));
+        if let Some(ref target) = to {
+            if stop {
+                self.ringing_peers.remove(target);
+            } else {
+                self.ringing_peers.insert(target.clone(), now);
+            }
+        } else if stop {
+            self.ringing_peers.clear();
+        }
         let title = if stop {
             "Stopping phone ring"
         } else {
-            "Ringing paired phone"
+            "Ringing phone"
         };
         let done = if stop {
             "Stop ring signal sent"
         } else {
-            "Ring signal sent to phone"
+            "Ring signal sent"
         };
-        self.operation_as(title, done, move || bridge::ring_phone(stop, 15));
+        self.operation_as(title, done, move || {
+            bridge::ring_phone(to.as_deref(), stop, 15)
+        });
+    }
+
+    fn rename_peer(&mut self, id: String, name: String) {
+        let clean = name.trim().to_owned();
+        if clean.is_empty() {
+            self.show_notice("Device name cannot be empty", NoticeKind::Error);
+            return;
+        }
+        self.renaming_peer = None;
+        self.last_peer_name_click = None;
+        self.operation_as("Renaming device", "Device renamed", move || {
+            bridge::rename_peer(&id, &clean)
+        });
     }
 
     fn refresh_elevated(&mut self) {
@@ -1083,7 +1194,7 @@ impl Ui {
             PaletteAction::Navigate("transfers") => self.navigate(Page::Transfers),
             PaletteAction::Navigate("notifications") => self.navigate(Page::Notifications),
             PaletteAction::Navigate("links") => self.navigate(Page::Links),
-            PaletteAction::Navigate("timeline") => self.navigate(Page::Timeline),
+            PaletteAction::Navigate("clipboard") => self.navigate(Page::Clipboard),
             PaletteAction::Navigate("extensions") => self.navigate(Page::Extensions),
             PaletteAction::Navigate("pairing") => self.navigate(Page::Pairing),
             PaletteAction::Navigate("settings") => self.navigate(Page::Settings),
@@ -1118,8 +1229,14 @@ impl Ui {
             }
             PaletteAction::SendFile => self.open_picker(),
             PaletteAction::SendFolder => self.open_folder_picker(),
-            PaletteAction::RingPhone => self.ring_phone(false),
-            PaletteAction::StopRingPhone => self.ring_phone(true),
+            PaletteAction::RingPhone => {
+                let t = self.selected_phone_id();
+                self.ring_phone(t, false);
+            }
+            PaletteAction::StopRingPhone => {
+                let t = self.selected_phone_id();
+                self.ring_phone(t, true);
+            }
             PaletteAction::GrantElevated => self.grant_elevated(),
             PaletteAction::OpenReceivedFolder => {
                 self.operation("Opening downloads", || bridge::open_folder("received"))
@@ -1407,7 +1524,7 @@ fn compact_button(
         .key(key.into())
         .role("button")
         .label(title.clone())
-        .h(30.0)
+        .h(32.0)
         .px(10.0)
         .gap(6.0)
         .center()
@@ -1444,6 +1561,44 @@ fn compact_button(
             .font(rune::TextStyle::new(11.5, 580.0))
             .color(if primary { Color::WHITE } else { paint.t.text }),
     )
+}
+
+fn icon_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    paint: Paint,
+    primary: bool,
+    f: impl Fn(&mut Ui) + 'static,
+) -> El {
+    let mut content = row()
+        .key(key.into())
+        .role("button")
+        .label(label.into())
+        .size(32.0, 32.0)
+        .center()
+        .radius(9.0)
+        .continuous_corners()
+        .fill(if primary {
+            paint.primary_fill
+        } else {
+            paint.inset
+        })
+        .hover(if primary {
+            Color::WHITE.alpha(0.08)
+        } else {
+            paint.hover_wash
+        })
+        .press(if primary {
+            Color::WHITE.alpha(0.15)
+        } else {
+            paint.press_wash
+        })
+        .on_press(f);
+    if !primary {
+        content = content.border(1.0, paint.line);
+    }
+    content.child(icon(glyph, 15.0).color(if primary { Color::WHITE } else { paint.t.text }))
 }
 
 fn segment(
@@ -1829,9 +1984,25 @@ fn sidebar_device(ui: &Ui, paint: Paint, collapsed: bool) -> El {
                             .connection
                             .route
                             .to_ascii_lowercase()
+                            .contains("usb")
+                        {
+                            "USB".into()
+                        } else if ui
+                            .snap
+                            .connection
+                            .route
+                            .to_ascii_lowercase()
                             .contains("lan")
                         {
-                            "Direct LAN".into()
+                            "LAN".into()
+                        } else if ui
+                            .snap
+                            .connection
+                            .route
+                            .to_ascii_lowercase()
+                            .contains("tailscale")
+                        {
+                            "Tailscale".into()
                         } else {
                             "Connected".into()
                         }
@@ -1855,7 +2026,7 @@ fn sidebar(ui: &Ui, paint: Paint, compact: bool) -> El {
         Page::Transfers,
         Page::Notifications,
         Page::Links,
-        Page::Timeline,
+        Page::Clipboard,
         Page::Extensions,
     ] {
         menu = menu.child(nav(page, ui.page == page, collapsed, compact, paint));
@@ -1896,8 +2067,12 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
         "Paused"
     } else if !conn.linked {
         "Offline"
+    } else if conn.route.to_ascii_lowercase().contains("usb") {
+        "USB"
     } else if conn.route.to_ascii_lowercase().contains("lan") {
-        "Direct LAN"
+        "LAN"
+    } else if conn.route.to_ascii_lowercase().contains("tailscale") {
+        "Tailscale"
     } else if conn.route.to_ascii_lowercase().contains("relay") {
         "Relay"
     } else {
@@ -2042,13 +2217,28 @@ fn summary_connection(ui: &Ui, paint: Paint, compact: bool) -> El {
                         |ui| ui.open_picker(),
                     ))
                     .child({
+                        let hero_ringing = ui
+                            .selected_phone_id()
+                            .as_deref()
+                            .is_some_and(|id| ui.is_peer_ringing(id));
                         let mut secondary = row().gap(6.0).child(action_button(
                             "connection-ring",
-                            "Ring phone",
-                            Some(&icons::BELL),
+                            if hero_ringing {
+                                "Stop ringing"
+                            } else {
+                                "Ring phone"
+                            },
+                            Some(if hero_ringing {
+                                &icons::SQUARE
+                            } else {
+                                &icons::BELL
+                            }),
                             paint,
-                            false,
-                            |ui| ui.ring_phone(false),
+                            hero_ringing,
+                            move |ui| {
+                                let t = ui.selected_phone_id();
+                                ui.ring_phone(t, hero_ringing);
+                            },
                         ));
                         if !ui.snap.pairing.paired && !conn.linked {
                             secondary = secondary.child(action_button(
@@ -2182,37 +2372,46 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
     if !tr.terminal {
         let pause_id = tr.id.clone();
         let is_paused = tr.state == "paused";
-        body = body.child(compact_button(
-            format!("pause-{}", tr.id),
-            if is_paused { "Resume" } else { "Pause" },
-            Some(if is_paused {
-                &icons::PLAY
-            } else {
-                &icons::PAUSE
-            }),
-            paint,
-            false,
-            move |ui| {
-                let id = pause_id.clone();
-                if is_paused {
-                    ui.resume_transfer(id);
-                } else {
-                    ui.pause_transfer(id);
-                }
-            },
-        ));
         let id = tr.id.clone();
-        body = body.child(compact_button(
-            format!("cancel-{}", tr.id),
-            "Cancel",
-            Some(&icons::CLOSE),
-            paint,
-            false,
-            move |ui| {
-                let id = id.clone();
-                ui.cancel_transfer(id);
-            },
-        ));
+        body = body.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icon_button(
+                    format!("pause-{}", tr.id),
+                    if is_paused {
+                        "Resume transfer"
+                    } else {
+                        "Pause transfer"
+                    },
+                    if is_paused {
+                        &icons::PLAY
+                    } else {
+                        &icons::PAUSE
+                    },
+                    paint,
+                    is_paused,
+                    move |ui| {
+                        let id = pause_id.clone();
+                        if is_paused {
+                            ui.resume_transfer(id);
+                        } else {
+                            ui.pause_transfer(id);
+                        }
+                    },
+                ))
+                .child(icon_button(
+                    format!("cancel-{}", tr.id),
+                    "Cancel transfer",
+                    &icons::CLOSE,
+                    paint,
+                    false,
+                    move |ui| {
+                        let id = id.clone();
+                        ui.cancel_transfer(id);
+                    },
+                )),
+        );
     } else {
         let status_color = match tr.state.as_str() {
             "completed" => paint.green,
@@ -2243,31 +2442,35 @@ fn transfer_row(transfer: &bridge::Transfer, paint: Paint) -> El {
         if tr.state == "completed" && tr.direction == "inbound" {
             let open_name = tr.name.clone();
             let reveal_name = tr.name.clone();
-            body = body
-                .child(compact_button(
-                    format!("open-{}", tr.id),
-                    "Open",
-                    Some(&icons::EXTERNAL_LINK),
-                    paint,
-                    false,
-                    move |ui| {
-                        let name = open_name.clone();
-                        ui.operation("Opening file", move || bridge::open_received_file(&name));
-                    },
-                ))
-                .child(compact_button(
-                    format!("reveal-{}", tr.id),
-                    "Folder",
-                    Some(&icons::FOLDER),
-                    paint,
-                    false,
-                    move |ui| {
-                        let name = reveal_name.clone();
-                        ui.operation("Showing in folder", move || {
-                            bridge::reveal_received_file(&name)
-                        });
-                    },
-                ));
+            body = body.child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon_button(
+                        format!("open-{}", tr.id),
+                        "Open file",
+                        &icons::EXTERNAL_LINK,
+                        paint,
+                        false,
+                        move |ui| {
+                            let name = open_name.clone();
+                            ui.operation("Opening file", move || bridge::open_received_file(&name));
+                        },
+                    ))
+                    .child(icon_button(
+                        format!("reveal-{}", tr.id),
+                        "Show in folder",
+                        &icons::FOLDER,
+                        paint,
+                        false,
+                        move |ui| {
+                            let name = reveal_name.clone();
+                            ui.operation("Showing in folder", move || {
+                                bridge::reveal_received_file(&name)
+                            });
+                        },
+                    )),
+            );
         }
         body = body.child(
             status.child(
@@ -2421,26 +2624,31 @@ fn transfer_filters(ui: &Ui, paint: Paint) -> El {
 
 fn transfers(ui: &Ui, paint: Paint) -> El {
     let has_terminal = ui.snap.transfers.iter().any(|t| t.terminal);
-    let mut actions = row().gap(8.0).center_y();
-    actions = actions.child(action_button(
+    let mut actions = row().gap(6.0).center_y();
+    actions = actions.child(icon_button(
         "transfers-open-folder",
-        "Open folder",
-        Some(&icons::FOLDER),
+        "Open downloads folder",
+        &icons::FOLDER,
         paint,
         false,
         |ui| ui.operation("Opening downloads", || bridge::open_folder("received")),
     ));
     if has_terminal {
-        actions = actions.child(action_button(
+        let confirming = ui.confirm.as_deref() == Some("transfers");
+        actions = actions.child(icon_button(
             "clear-transfers",
-            if ui.confirm.as_deref() == Some("transfers") {
-                "Confirm clear"
+            if confirming {
+                "Confirm clear history"
             } else {
-                "Clear history"
+                "Clear transfer history"
             },
-            Some(&icons::TRASH),
+            if confirming {
+                &icons::CHECK
+            } else {
+                &icons::TRASH
+            },
             paint,
-            false,
+            confirming,
             |ui| {
                 if ui.confirm.as_deref() != Some("transfers") {
                     ui.confirm = Some("transfers".into());
@@ -2451,10 +2659,10 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
             },
         ));
     }
-    actions = actions.child(action_button(
+    actions = actions.child(icon_button(
         "send-new-folder",
         "Send folder",
-        Some(&icons::FOLDER),
+        &icons::FOLDER_PLUS,
         paint,
         false,
         |ui| ui.open_folder_picker(),
@@ -2489,9 +2697,14 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
                     &format!("Waiting to send ({})", ui.snap.offline_queue.len()),
                     paint,
                 ))
-                .child(button("clear-offline-queue", "Clear", paint, false, |ui| {
-                    ui.clear_offline_queue()
-                })),
+                .child(icon_button(
+                    "clear-offline-queue",
+                    "Clear queued items",
+                    &icons::TRASH,
+                    paint,
+                    false,
+                    |ui| ui.clear_offline_queue(),
+                )),
         );
         for item in &ui.snap.offline_queue {
             let item_id = item.id.clone();
@@ -2525,9 +2738,10 @@ fn transfers(ui: &Ui, paint: Paint) -> El {
                             .color(paint.t.text)
                             .truncate(),
                     )
-                    .child(button(
+                    .child(icon_button(
                         format!("remove-offline-{}", item.id),
-                        "Remove",
+                        "Remove queued item",
+                        &icons::TRASH,
                         paint,
                         false,
                         move |ui| ui.remove_offline_item(item_id.clone()),
@@ -2583,32 +2797,39 @@ fn notification_toolbar(ui: &Ui, paint: Paint) -> El {
                 ),
         )
         .child(el().grow(1.0))
-        .child(button(
+        .child(icon_button(
             "notification-group-toggle",
             if ui.group_notifications_by_app {
-                "Timeline"
+                "Show chronological"
             } else {
                 "Group by app"
             },
+            &icons::LAYERS,
             paint,
             ui.group_notifications_by_app,
             |ui| {
                 ui.group_notifications_by_app = !ui.group_notifications_by_app;
             },
         ))
-        .child(button(
+        .child(compact_button(
             "notification-retention",
             retention,
+            Some(&icons::SETTINGS),
             paint,
             false,
             |ui| ui.navigate(Page::Settings),
         ))
-        .child(button(
+        .child(icon_button(
             "clear-notifications",
             if ui.confirm.as_deref() == Some("notifications") {
-                "Confirm clear"
+                "Confirm clear notifications"
             } else {
-                "Clear history"
+                "Clear notification history"
+            },
+            if ui.confirm.as_deref() == Some("notifications") {
+                &icons::CHECK
+            } else {
+                &icons::TRASH
             },
             paint,
             ui.confirm.as_deref() == Some("notifications"),
@@ -2633,9 +2854,7 @@ fn notification_app_icon(ui: &Ui, notification: &bridge::Notification, paint: Pa
         .label(format!("{} app icon", notification.app))
         .center();
     if let Some((_, image)) = ui.notification_icons.get(&notification.package) {
-        return container
-            .fill(paint.inset)
-            .pixels_fit(image.pixels(), SurfaceFit::Fit);
+        return container.pixels_fit(image.pixels(), SurfaceFit::Fit);
     }
     // A missing cache entry has an honest app initial, never an unrelated logo.
     let initial = notification
@@ -2862,10 +3081,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
             } else {
                 format!("{}\n{}", notification.title, notification.body)
             };
-            actions = actions.child(compact_button(
+            actions = actions.child(icon_button(
                 format!("copy-notif-{}", notification.id),
-                "Copy text",
-                Some(&icons::COPY),
+                "Copy notification text",
+                &icons::COPY,
                 paint,
                 false,
                 move |ui| {
@@ -2877,10 +3096,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
             ));
             if !notification.key.is_empty() {
                 let dismiss_key = notification.key.clone();
-                actions = actions.child(compact_button(
+                actions = actions.child(icon_button(
                     format!("dismiss-notif-{}", notification.id),
-                    "Dismiss",
-                    Some(&icons::CLOSE),
+                    "Dismiss notification",
+                    &icons::CLOSE,
                     paint,
                     false,
                     move |ui| {
@@ -2895,10 +3114,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
             }
             if !notification.package.is_empty() {
                 let mute_pkg = notification.package.clone();
-                actions = actions.child(compact_button(
+                actions = actions.child(icon_button(
                     format!("mute-notif-{}", notification.id),
                     "Mute app",
-                    Some(&icons::VOLUME_X),
+                    &icons::BELL_OFF,
                     paint,
                     false,
                     move |ui| {
@@ -2945,9 +3164,10 @@ fn notification_card(ui: &Ui, notification: &bridge::Notification, paint: Paint)
                                         .on_edit(|ui: &mut Ui| &mut ui.notif_reply_input),
                                 ),
                         )
-                        .child(button(
+                        .child(icon_button(
                             format!("reply-notif-{}", notification.id),
-                            "Reply",
+                            "Send reply",
+                            &icons::SEND,
                             paint,
                             true,
                             move |ui| {
@@ -3076,33 +3296,42 @@ fn links(ui: &Ui, paint: Paint) -> El {
                                     .truncate_middle(),
                             ),
                     )
-                    .child(compact_button(
-                        format!("copy-link-{}", item.id),
-                        "Copy",
-                        Some(&icons::COPY),
-                        paint,
-                        false,
-                        {
-                            let copy_url = item.url.clone();
-                            move |ui| {
-                                match bridge::copy_to_clipboard(&copy_url, false) {
-                                    Ok(()) => ui.show_notice("Link copied", NoticeKind::Success),
-                                    Err(e) => ui.show_notice(e, NoticeKind::Error),
-                                };
-                            }
-                        },
-                    ))
-                    .child(action_button(
-                        format!("open-{}", item.id),
-                        "Open",
-                        Some(&icons::ARROW_UP_RIGHT),
-                        paint,
-                        false,
-                        move |ui| {
-                            let url = url.clone();
-                            ui.operation("Opening link", move || bridge::open_external(&url));
-                        },
-                    )),
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(icon_button(
+                                format!("copy-link-{}", item.id),
+                                "Copy link",
+                                &icons::COPY,
+                                paint,
+                                false,
+                                {
+                                    let copy_url = item.url.clone();
+                                    move |ui| {
+                                        match bridge::copy_to_clipboard(&copy_url, false) {
+                                            Ok(()) => {
+                                                ui.show_notice("Link copied", NoticeKind::Success)
+                                            }
+                                            Err(e) => ui.show_notice(e, NoticeKind::Error),
+                                        };
+                                    }
+                                },
+                            ))
+                            .child(icon_button(
+                                format!("open-{}", item.id),
+                                "Open link",
+                                &icons::ARROW_UP_RIGHT,
+                                paint,
+                                false,
+                                move |ui| {
+                                    let url = url.clone();
+                                    ui.operation("Opening link", move || {
+                                        bridge::open_external(&url)
+                                    });
+                                },
+                            )),
+                    ),
             );
         }
     }
@@ -3122,22 +3351,33 @@ fn links(ui: &Ui, paint: Paint) -> El {
                         "Links received from your phone",
                         paint,
                     ))
-                    .child(action_button(
-                        "clear-links",
-                        if ui.confirm.as_deref() == Some("links") {
-                            "Confirm clear"
-                        } else {
-                            "Clear"
-                        },
-                        Some(&icons::TRASH),
-                        paint,
-                        ui.confirm.as_deref() == Some("links"),
-                        |ui| {
-                            if ui.confirm_action("links") {
-                                ui.operation("Clearing links", || bridge::clear_history("links"));
-                            }
-                        },
-                    )),
+                    .child(if ui.snap.links.is_empty() {
+                        el()
+                    } else {
+                        let confirming = ui.confirm.as_deref() == Some("links");
+                        icon_button(
+                            "clear-links",
+                            if confirming {
+                                "Confirm clear links"
+                            } else {
+                                "Clear links"
+                            },
+                            if confirming {
+                                &icons::CHECK
+                            } else {
+                                &icons::TRASH
+                            },
+                            paint,
+                            confirming,
+                            |ui| {
+                                if ui.confirm_action("links") {
+                                    ui.operation("Clearing links", || {
+                                        bridge::clear_history("links")
+                                    });
+                                }
+                            },
+                        )
+                    }),
             )
             .child(list),
     )
@@ -3162,7 +3402,7 @@ fn share_link_block(ui: &Ui, paint: Paint) -> El {
                             .role("textbox")
                             .grow(1.0)
                             .min_w(0.0)
-                            .h(40.0)
+                            .h(34.0)
                             .px(12.0)
                             .center_y()
                             .fill(paint.inset)
@@ -3296,43 +3536,98 @@ fn pairing(ui: &Ui, paint: Paint) -> El {
             let toggle_target = id.clone();
             let forget_target = id.clone();
             let send_target = id.clone();
-            let select_target = id.clone();
+            let click_id = id.clone();
+            let click_name = peer.name.clone();
+            let already_selected = peer.selected;
             let enabled = peer.enabled;
-            let mut title_row = row().gap(8.0).center_y().child(
-                text(peer.name.clone())
-                    .font(rune::TextStyle::new(16.0, 620.0))
-                    .color(paint.t.text)
-                    .truncate(),
-            );
-            if multi_peer && peer.selected {
-                title_row = title_row.child(tag("Send target", paint, true));
-            }
+            let is_renaming = ui.renaming_peer.as_deref() == Some(id.as_str());
+            let title_row = if is_renaming {
+                let save_id = id.clone();
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .w(170.0)
+                            .h(30.0)
+                            .px(8.0)
+                            .center_y()
+                            .radius(8.0)
+                            .continuous_corners()
+                            .fill(paint.inset)
+                            .border(1.0, paint.accent.alpha(0.6))
+                            .child(
+                                text_input(&ui.rename_input, type_::BODY)
+                                    .key(format!("pair-rename-input-{id}"))
+                                    .w_full()
+                                    .single_line()
+                                    .placeholder("Device name", paint.subdued)
+                                    .color(paint.t.text)
+                                    .caret(paint.accent, paint.accent.alpha(0.22))
+                                    .on_edit(|ui: &mut Ui| &mut ui.rename_input),
+                            ),
+                    )
+                    .child(icon_button(
+                        format!("pair-rename-save-{id}"),
+                        "Save device name",
+                        &icons::CHECK,
+                        paint,
+                        true,
+                        move |ui| {
+                            let next = ui.rename_input.text.clone();
+                            ui.rename_peer(save_id.clone(), next);
+                        },
+                    ))
+                    .child(icon_button(
+                        format!("pair-rename-cancel-{id}"),
+                        "Cancel rename",
+                        &icons::CLOSE,
+                        paint,
+                        false,
+                        |ui| {
+                            ui.renaming_peer = None;
+                        },
+                    ))
+            } else {
+                let name_id = id.clone();
+                let name_value = peer.name.clone();
+                row().w_full().center_y().child(
+                    row()
+                        .key(format!("pair-name-{id}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(6.0)
+                        .continuous_corners()
+                        .hover(paint.hover_wash)
+                        .child(
+                            text(peer.name.clone())
+                                .font(rune::TextStyle::new(16.0, 620.0))
+                                .color(paint.t.text)
+                                .truncate(),
+                        )
+                        .on_press(move |ui: &mut Ui| {
+                            ui.handle_peer_name_click(name_id.clone(), name_value.clone());
+                        }),
+                )
+            };
             let mut peer_actions = row().gap(6.0).center_y();
-            if multi_phone && !peer.selected {
-                peer_actions = peer_actions.child(button(
-                    format!("pair-select-{id}"),
-                    "Set target",
-                    paint,
-                    false,
-                    move |ui| ui.peer_command("select", select_target.clone()),
-                ));
-            }
             if multi_phone && reachable {
-                peer_actions = peer_actions.child(action_button(
+                peer_actions = peer_actions.child(icon_button(
                     format!("pair-send-{id}"),
                     "Send file",
-                    Some(&icons::SEND),
+                    &icons::SEND,
                     paint,
                     false,
                     move |ui| ui.open_picker_for(Some(&send_target)),
                 ));
             }
             peer_actions = peer_actions
-                .child(button(
+                .child(icon_button(
                     format!("pair-toggle-{id}"),
                     if enabled { "Disconnect" } else { "Connect" },
+                    &icons::POWER,
                     paint,
-                    false,
+                    !enabled,
                     move |ui| {
                         ui.peer_command(
                             if enabled { "disconnect" } else { "connect" },
@@ -3340,12 +3635,17 @@ fn pairing(ui: &Ui, paint: Paint) -> El {
                         )
                     },
                 ))
-                .child(button(
+                .child(icon_button(
                     confirm_key.clone(),
                     if confirming {
                         "Confirm unpair"
                     } else {
-                        "Forget"
+                        "Forget device"
+                    },
+                    if confirming {
+                        &icons::CHECK
+                    } else {
+                        &icons::TRASH
                     },
                     paint,
                     confirming,
@@ -3362,25 +3662,50 @@ fn pairing(ui: &Ui, paint: Paint) -> El {
                         }
                     },
                 ));
-            devices = devices.child(tonal_block(
-                paint,
+            let mut identity = col().grow(1.0).min_w(0.0).gap(5.0).child(title_row).child(
                 row()
-                    .key(format!("paired-{id}"))
-                    .w_full()
+                    .gap(8.0)
                     .center_y()
-                    .gap(12.0)
-                    .child(icon(&icons::SMARTPHONE, 25.0).color(paint.accent))
-                    .child(
-                        col().grow(1.0).min_w(0.0).gap(5.0).child(title_row).child(
-                            row()
-                                .gap(8.0)
-                                .center_y()
-                                .child(muted("Trusted phone", paint))
-                                .child(tag(state, paint, reachable)),
-                        ),
+                    .child(muted("Trusted phone", paint))
+                    .child(tag(state, paint, reachable)),
+            );
+            let _ = click_name;
+            if !is_renaming {
+                identity = identity.on_press(move |ui: &mut Ui| {
+                    ui.select_peer_from_card(click_id.clone(), already_selected);
+                });
+            }
+            let focused = multi_peer && peer.selected;
+            devices = devices.child(
+                col()
+                    .w_full()
+                    .padding(14.0)
+                    .radius(12.0)
+                    .continuous_corners()
+                    .fill(if focused { paint.selected } else { paint.block })
+                    .border(
+                        if focused { 1.5 } else { 1.0 },
+                        if focused {
+                            paint.accent.alpha(0.55)
+                        } else {
+                            paint.line
+                        },
                     )
-                    .child(peer_actions),
-            ));
+                    .child(
+                        row()
+                            .key(format!("paired-{id}"))
+                            .w_full()
+                            .center_y()
+                            .gap(12.0)
+                            .child(icon(&icons::SMARTPHONE, 25.0).color(if focused {
+                                paint.accent
+                            } else {
+                                paint.subdued
+                            }))
+                            .child(identity)
+                            .child(peer_actions),
+                    ),
+            );
         }
         content = content.child(devices).child(row().child(action_button(
             "start-pair",
@@ -3634,7 +3959,7 @@ fn settings(ui: &Ui, paint: Paint) -> El {
         .continuous_corners()
         .fill(paint.inset);
     for (mode, label) in [
-        ("direct", "Direct"),
+        ("direct", "No proxy"),
         ("system", "System proxy"),
         ("manual", "SOCKS5"),
     ] {
@@ -3701,6 +4026,21 @@ fn settings(ui: &Ui, paint: Paint) -> El {
             move |ui| ui.set_material(material),
         ));
     }
+    let mut languages = row()
+        .gap(3.0)
+        .padding(3.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(paint.inset);
+    for (pref, label) in [("system", "System"), ("en", "English"), ("zh", "简体中文")] {
+        languages = languages.child(segment(
+            format!("language-{pref}"),
+            label,
+            ui.language == pref,
+            paint,
+            move |ui| ui.set_language(pref),
+        ));
+    }
     let appearance_card = settings_group(
         "settings-appearance",
         Some("Appearance"),
@@ -3731,6 +4071,20 @@ fn settings(ui: &Ui, paint: Paint) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(3.0)
+                        .child(heading("Language", paint))
+                        .child(muted("Follow Windows language or choose manually", paint)),
+                )
+                .child(languages),
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
                         .child(heading("Window material", paint))
                         .child(muted(
                             if ui.backdrop_active {
@@ -3746,27 +4100,86 @@ fn settings(ui: &Ui, paint: Paint) -> El {
         ],
     );
 
-    let mut connection_rows =
-        vec![row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(
+    let mut relay_modes = row()
+        .gap(3.0)
+        .padding(3.0)
+        .radius(10.0)
+        .continuous_corners()
+        .fill(paint.inset);
+    for (mode, label) in [("default", "Auto"), ("custom", "Custom"), ("off", "Off")] {
+        relay_modes = relay_modes.child(segment(
+            format!("relay-{mode}"),
+            label,
+            ui.relay_mode == mode,
+            paint,
+            move |ui| {
+                ui.relay_mode = mode.to_owned();
+                if mode != "custom" || !ui.parsed_relays().is_empty() {
+                    ui.save_settings();
+                }
+            },
+        ));
+    }
+    let relay_subtitle = if ui.relay_mode == "off" {
+        "Relay parking disabled (LAN / Tailscale / iroh only)"
+    } else {
+        "Self-hosted relays sync automatically to paired Android phones"
+    };
+    let mut connection_rows = vec![
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(heading("Relay servers", paint))
+                    .child(muted(relay_subtitle, paint).max_lines(2)),
+            )
+            .child(relay_modes),
+    ];
+    if ui.relay_mode == "custom" {
+        connection_rows.push(
             col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(heading("Proxy route", paint))
+                .w_full()
+                .gap(6.0)
+                .child(field("Custom relays (host:port)", &ui.relays, paint, |s| {
+                    &mut s.relays
+                }))
                 .child(
                     muted(
-                        "Direct LAN on the same network; off-LAN uses NAT traversal or relay",
+                        "Separate multiple servers with commas or semicolons, e.g. relay.example.com:41113",
                         paint,
                     )
                     .max_lines(2),
                 ),
-        )
-        .child(proxy_modes)];
+        );
+    }
+    connection_rows.push(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(heading("Proxy route", paint))
+                    .child(
+                        muted(
+                            "LAN on the same network; off-LAN uses Tailscale or relay",
+                            paint,
+                        )
+                        .max_lines(2),
+                    ),
+            )
+            .child(proxy_modes),
+    );
     if ui.proxy_mode == "manual" {
         connection_rows.push(field("SOCKS5 URL", &ui.manual_proxy, paint, |s| {
             &mut s.manual_proxy
@@ -3798,9 +4211,10 @@ fn settings(ui: &Ui, paint: Paint) -> El {
                         false,
                         |ui| ui.pick_receive_dir(),
                     ))
-                    .child(button(
+                    .child(action_button(
                         "folder-received",
                         "Open downloads",
+                        Some(&icons::EXTERNAL_LINK),
                         paint,
                         false,
                         |ui| ui.operation("Opening downloads", || bridge::open_folder("received")),
@@ -3935,9 +4349,10 @@ fn settings(ui: &Ui, paint: Paint) -> El {
                                         .truncate(),
                                 ),
                         )
-                        .child(button(
+                        .child(icon_button(
                             format!("ls-send-{}", peer.fingerprint),
                             "Send file",
+                            &icons::SEND,
                             paint,
                             false,
                             move |ui| ui.send_localsend(target.clone()),
@@ -4391,8 +4806,10 @@ fn peer_route_label(peer: &bridge::PeerDevice) -> (&'static str, bool) {
     }
     let route = peer.route.to_ascii_lowercase();
     match peer.state.as_str() {
-        "connected" if route.contains("lan") => ("Direct LAN", true),
-        "connected" if route.contains("relay") => ("Direct Relay", true),
+        "connected" if route.contains("usb") => ("USB", true),
+        "connected" if route.contains("lan") => ("LAN", true),
+        "connected" if route.contains("tailscale") => ("Tailscale", true),
+        "connected" if route.contains("relay") => ("Relay", true),
         "connected" => ("Connected", true),
         _ if matches!(peer.phone_route.as_str(), "lan" | "relay" | "online") => {
             ("Online via phone", true)
@@ -4427,7 +4844,7 @@ fn target_device_bar(ui: &Ui, paint: Paint) -> El {
             .w_full()
             .center_y()
             .gap(10.0)
-            .child(muted("Send target:", paint))
+            .child(icon(&icons::SMARTPHONE, 15.0).color(paint.subdued))
             .child(chips),
     )
 }
@@ -4440,7 +4857,8 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
         .filter(|peer| peer.kind == "phone")
         .count()
         > 1;
-    let peers: Vec<_> = if multi_phone {
+    let show_all = multi_phone;
+    let peers: Vec<_> = if show_all {
         ui.snap.peers.iter().collect()
     } else {
         ui.snap
@@ -4455,15 +4873,76 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
         let (state, reachable) = peer_route_label(peer);
         let id = peer.id.clone();
         let is_phone = peer.kind == "phone";
-        let mut name_row = row().gap(8.0).center_y().child(
-            text(peer.name.clone())
-                .font(rune::TextStyle::new(14.0, 600.0))
-                .color(paint.t.text)
-                .truncate(),
-        );
-        if peer.selected {
-            name_row = name_row.child(tag("Send target", paint, true));
-        }
+        let is_renaming = ui.renaming_peer.as_deref() == Some(id.as_str());
+        let name_row = if is_renaming {
+            let save_id = id.clone();
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    row()
+                        .w(170.0)
+                        .h(30.0)
+                        .px(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .continuous_corners()
+                        .fill(paint.inset)
+                        .border(1.0, paint.accent.alpha(0.6))
+                        .child(
+                            text_input(&ui.rename_input, type_::BODY)
+                                .key(format!("rename-input-{id}"))
+                                .w_full()
+                                .single_line()
+                                .placeholder("Device name", paint.subdued)
+                                .color(paint.t.text)
+                                .caret(paint.accent, paint.accent.alpha(0.22))
+                                .on_edit(|ui: &mut Ui| &mut ui.rename_input),
+                        ),
+                )
+                .child(icon_button(
+                    format!("rename-save-{id}"),
+                    "Save device name",
+                    &icons::CHECK,
+                    paint,
+                    true,
+                    move |ui| {
+                        let next = ui.rename_input.text.clone();
+                        ui.rename_peer(save_id.clone(), next);
+                    },
+                ))
+                .child(icon_button(
+                    format!("rename-cancel-{id}"),
+                    "Cancel rename",
+                    &icons::CLOSE,
+                    paint,
+                    false,
+                    |ui| {
+                        ui.renaming_peer = None;
+                    },
+                ))
+        } else {
+            let name_id = id.clone();
+            let name_value = peer.name.clone();
+            row().w_full().center_y().child(
+                row()
+                    .key(format!("peer-name-{id}"))
+                    .px(4.0)
+                    .py(1.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .hover(paint.hover_wash)
+                    .child(
+                        text(peer.name.clone())
+                            .font(rune::TextStyle::new(14.0, 600.0))
+                            .color(paint.t.text)
+                            .truncate(),
+                    )
+                    .on_press(move |ui: &mut Ui| {
+                        ui.handle_peer_name_click(name_id.clone(), name_value.clone());
+                    }),
+            )
+        };
         let mut detail = row()
             .gap(8.0)
             .center_y()
@@ -4481,21 +4960,31 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
             .child(name_row)
             .child(detail);
         let mut actions = row().gap(6.0).center_y();
-        if !peer.selected {
-            let target = id.clone();
-            actions = actions.child(button(
-                format!("select-peer-{id}"),
-                "Set target",
+        if !is_renaming && is_phone && reachable {
+            let ring_id = id.clone();
+            let ringing = ui.is_peer_ringing(&id);
+            actions = actions.child(icon_button(
+                format!("ring-peer-{id}"),
+                if ringing {
+                    "Stop ringing"
+                } else {
+                    "Ring phone"
+                },
+                if ringing {
+                    &icons::SQUARE
+                } else {
+                    &icons::BELL
+                },
                 paint,
-                false,
-                move |ui| ui.peer_command("select", target.clone()),
+                ringing,
+                move |ui| ui.ring_phone(Some(ring_id.clone()), ringing),
             ));
         }
         let target_file = id.clone();
-        actions = actions.child(action_button(
+        actions = actions.child(icon_button(
             format!("send-peer-{id}"),
             "Send file",
-            Some(&icons::SEND),
+            &icons::SEND,
             paint,
             false,
             move |ui| ui.open_picker_for(Some(&target_file)),
@@ -4506,51 +4995,93 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
         } else {
             ("Connect", "connect")
         };
-        actions = actions.child(button(
+        actions = actions.child(icon_button(
             format!("toggle-peer-{id}"),
             toggle,
+            &icons::POWER,
             paint,
-            false,
+            !peer.enabled,
             move |ui| ui.peer_command(action, target.clone()),
         ));
-        rows = rows.child(tonal_block(
-            paint,
-            row()
-                .key(format!("peer-row-{id}"))
-                .w_full()
-                .center_y()
-                .gap(12.0)
-                .child(
-                    el().size(36.0, 36.0)
-                        .radius(10.0)
-                        .continuous_corners()
-                        .fill(paint.inset)
-                        .center()
-                        .child(
-                            icon(
-                                if is_phone {
-                                    &icons::SMARTPHONE
-                                } else {
-                                    &icons::MONITOR
-                                },
-                                18.0,
-                            )
-                            .color(if peer.selected {
-                                paint.accent
+        let mut main_area = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .center_y()
+            .gap(12.0)
+            .child(
+                el().size(36.0, 36.0)
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(if peer.selected {
+                        paint.accent.alpha(0.14)
+                    } else {
+                        paint.inset
+                    })
+                    .center()
+                    .child(
+                        icon(
+                            if is_phone {
+                                &icons::SMARTPHONE
                             } else {
-                                paint.subdued
-                            }),
-                        ),
-                )
-                .child(identity)
-                .child(actions),
-        ));
+                                &icons::MONITOR
+                            },
+                            18.0,
+                        )
+                        .color(if peer.selected {
+                            paint.accent
+                        } else {
+                            paint.subdued
+                        }),
+                    ),
+            )
+            .child(identity);
+        if !is_renaming {
+            let click_id = id.clone();
+            let already_selected = peer.selected;
+            main_area = main_area
+                .key(format!("peer-main-{id}"))
+                .on_press(move |ui: &mut Ui| {
+                    ui.select_peer_from_card(click_id.clone(), already_selected);
+                });
+        }
+        let mut card_row = col()
+            .w_full()
+            .padding(12.0)
+            .radius(12.0)
+            .continuous_corners()
+            .fill(if peer.selected {
+                paint.selected
+            } else {
+                paint.block
+            })
+            .border(
+                if peer.selected { 1.5 } else { 1.0 },
+                if peer.selected {
+                    paint.accent.alpha(0.55)
+                } else {
+                    paint.line
+                },
+            );
+        if !peer.selected {
+            card_row = card_row.hover(paint.hover_wash);
+        }
+        rows = rows.child(
+            card_row.child(
+                row()
+                    .key(format!("peer-row-{id}"))
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(main_area)
+                    .child(actions),
+            ),
+        );
     }
-    let (heading_icon, title, subtitle) = if multi_phone {
+    let (heading_icon, title, subtitle) = if show_all {
         (
             &icons::SMARTPHONE,
             "Paired devices",
-            "Pick a send target or send directly to any connected device",
+            "Click a device to focus · double-click name to rename",
         )
     } else {
         (
@@ -4577,58 +5108,142 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
     )
 }
 
-fn timeline(ui: &Ui, paint: Paint) -> El {
-    let mut filter_bar = row().key("timeline-filters").gap(6.0).center_y();
-    for filter in TimelineFilter::ALL {
-        let active = ui.timeline_filter == filter;
-        filter_bar = filter_bar.child(button(
+fn clipboard_page(ui: &Ui, paint: Paint) -> El {
+    let mut filter_segments = row()
+        .key("clipboard-filters")
+        .gap(3.0)
+        .padding(3.0)
+        .radius(11.0)
+        .continuous_corners()
+        .fill(paint.inset);
+    for filter in ClipboardFilter::ALL {
+        let active = ui.clipboard_filter == filter;
+        filter_segments = filter_segments.child(segment(
             filter.key(),
             filter.label(),
-            paint,
             active,
+            paint,
             move |ui| {
-                ui.timeline_filter = filter;
+                ui.clipboard_filter = filter;
             },
         ));
     }
-    let entries = surfaces::timeline_entries(&ui.snap, ui.timeline_filter, &ui.search.text);
+    let mut filter_bar = row().gap(8.0).center_y().child(filter_segments);
+    if !ui.snap.clipboard.is_empty() {
+        let confirming = ui.confirm.as_deref() == Some("clipboard");
+        filter_bar = filter_bar.child(icon_button(
+            "clear-clipboard",
+            if confirming {
+                "Confirm clear clipboard history"
+            } else {
+                "Clear clipboard history"
+            },
+            if confirming {
+                &icons::CHECK
+            } else {
+                &icons::TRASH
+            },
+            paint,
+            confirming,
+            |ui| {
+                if ui.confirm.as_deref() == Some("clipboard") {
+                    ui.confirm = None;
+                    ui.operation_as(
+                        "Clearing clipboard history",
+                        "Clipboard history cleared",
+                        bridge::clear_clipboard_history,
+                    );
+                } else {
+                    ui.confirm = Some("clipboard".into());
+                }
+            },
+        ));
+    }
+    let entries = surfaces::clipboard_entries(&ui.snap, ui.clipboard_filter, &ui.search.text);
     let mut list = col().gap(8.0);
     if entries.is_empty() {
         list = list.child(empty_state(
             if ui.search.text.trim().is_empty() {
-                "Timeline is empty"
+                "Clipboard history is empty"
             } else {
-                "No matching timeline entries"
+                "No matching clipboard items"
             },
             if ui.search.text.trim().is_empty() {
-                "Notifications, file transfers, and shared links will appear here together."
+                "Synced clipboard text and images between your devices will appear here."
             } else {
-                "Try another search term or switch the category filter."
+                "Try another search term or switch the filter."
             },
-            &icons::FILE_TEXT,
+            &icons::COPY,
             paint,
         ));
     } else {
-        for entry in entries.into_iter().take(80) {
-            let glyph = match entry.kind {
-                TimelineKind::Notification => &icons::BELL,
-                TimelineKind::Transfer => &icons::TRANSFER,
-                TimelineKind::Link => &icons::LINK,
+        for entry in entries.into_iter().take(100) {
+            let is_image = entry.kind == "image";
+            let glyph = if is_image {
+                &icons::FILE_IMAGE
+            } else {
+                &icons::FILE_TEXT
             };
-            let stamp = if entry.kind != TimelineKind::Transfer && entry.timestamp_ms > 0 {
+            let dir_label = if entry.direction == "out" {
+                format!("Sent to {}", entry.peer_name)
+            } else {
+                format!("From {}", entry.peer_name)
+            };
+            let stamp = if entry.timestamp_ms > 0 {
                 notification_time::format(entry.timestamp_ms).full
             } else {
                 String::new()
             };
-            let mut item_row = row()
-                .key(format!("timeline-{}", entry.id))
+            let meta = if stamp.is_empty() {
+                dir_label
+            } else {
+                format!("{} · {}", dir_label, stamp)
+            };
+            let mut item_actions = row().gap(6.0).center_y();
+            if !is_image && !entry.text.is_empty() {
+                let copy_val = entry.text.clone();
+                item_actions = item_actions.child(icon_button(
+                    format!("clip-copy-{}", entry.id),
+                    "Copy to clipboard",
+                    &icons::COPY,
+                    paint,
+                    false,
+                    move |ui| match bridge::copy_to_clipboard(&copy_val, false) {
+                        Ok(()) => {
+                            ui.show_notice("Copied to clipboard", NoticeKind::Success);
+                        }
+                        Err(e) => {
+                            ui.show_notice(e, NoticeKind::Error);
+                        }
+                    },
+                ));
+            }
+            let del_id = entry.id.clone();
+            item_actions = item_actions.child(icon_button(
+                format!("clip-del-{}", entry.id),
+                "Remove clipboard item",
+                &icons::TRASH,
+                paint,
+                false,
+                move |ui| {
+                    let id = del_id.clone();
+                    ui.operation_as(
+                        "Removing clipboard item",
+                        "Clipboard item removed",
+                        move || bridge::remove_clipboard_item(&id),
+                    );
+                },
+            ));
+            let item_row = row()
+                .key(format!("clip-item-{}", entry.id))
                 .w_full()
-                .padding(13.0)
                 .gap(12.0)
                 .center_y()
+                .padding(12.0)
                 .radius(12.0)
                 .continuous_corners()
                 .fill(paint.block)
+                .border(1.0, paint.line)
                 .hover(paint.hover_wash)
                 .child(
                     el().size(34.0, 34.0)
@@ -4644,61 +5259,24 @@ fn timeline(ui: &Ui, paint: Paint) -> El {
                         .min_w(0.0)
                         .gap(4.0)
                         .child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .center_y()
-                                .child(
-                                    text(entry.title)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .font(rune::TextStyle::new(13.0, 590.0))
-                                        .color(paint.t.text)
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(if stamp.is_empty() {
-                                        entry.badge
-                                    } else {
-                                        format!("{} · {}", entry.badge, stamp)
-                                    })
-                                    .font(rune::TextStyle::new(11.0, 500.0))
-                                    .color(paint.faint),
-                                ),
+                            text(entry.preview.clone())
+                                .font(rune::TextStyle::new(13.0, 560.0))
+                                .color(paint.t.text)
+                                .truncate(),
                         )
-                        .child(muted(entry.subtitle, paint).truncate()),
-                );
-            if let Some(url) = entry.url {
-                item_row = item_row.child(action_button(
-                    format!("timeline-open-{}", entry.id),
-                    "Open",
-                    Some(&icons::ARROW_UP_RIGHT),
-                    paint,
-                    false,
-                    move |ui| {
-                        let target = url.clone();
-                        ui.operation("Opening link", move || bridge::open_external(&target));
-                    },
-                ));
-            } else if entry.transfer_done
-                && let Some(name) = entry.transfer_name
-            {
-                item_row = item_row.child(button(
-                    format!("timeline-file-{}", entry.id),
-                    "Open file",
-                    paint,
-                    false,
-                    move |ui| {
-                        let target = name.clone();
-                        ui.operation("Opening file", move || bridge::open_received_file(&target));
-                    },
-                ));
-            }
+                        .child(
+                            text(meta)
+                                .font(rune::TextStyle::new(11.0, 500.0))
+                                .color(paint.faint)
+                                .truncate(),
+                        ),
+                )
+                .child(item_actions);
             list = list.child(item_row);
         }
     }
     card(
-        "timeline",
+        "clipboard",
         paint,
         col()
             .w_full()
@@ -4709,9 +5287,9 @@ fn timeline(ui: &Ui, paint: Paint) -> El {
                     .justify_between()
                     .center_y()
                     .child(section_heading(
-                        &icons::FILE_TEXT,
-                        "Unified timeline",
-                        "Search notifications, transfers, and handoff links in one stream",
+                        &icons::COPY,
+                        "Clipboard history",
+                        "Synced text and image clipboard records across devices",
                         paint,
                     ))
                     .child(filter_bar),
@@ -4810,10 +5388,10 @@ fn command_palette_panel(ui: &Ui, paint: Paint) -> El {
                                     .on_edit(|ui: &mut Ui| &mut ui.palette_query),
                             ),
                     )
-                    .child(compact_button(
+                    .child(icon_button(
                         "palette-close",
-                        "Close",
-                        Some(&icons::CLOSE),
+                        "Close palette",
+                        &icons::CLOSE,
                         paint,
                         false,
                         |ui| ui.palette_open = false,
@@ -4913,51 +5491,6 @@ fn studio_tab_button(
                     paint.subdued
                 }),
         )
-}
-
-fn subtle_button(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    glyph: Option<&'static Icon>,
-    paint: Paint,
-    accent: bool,
-    f: impl Fn(&mut Ui) + 'static,
-) -> El {
-    let title = label.into();
-    let mut btn = row()
-        .key(key.into())
-        .role("button")
-        .label(title.clone())
-        .h(28.0)
-        .px(10.0)
-        .gap(5.0)
-        .center()
-        .radius(8.0)
-        .continuous_corners()
-        .fill(if accent {
-            paint.accent.alpha(if paint.dark { 0.16 } else { 0.11 })
-        } else {
-            paint.inset
-        })
-        .hover(if accent {
-            paint.accent.alpha(0.14)
-        } else {
-            paint.hover_wash
-        })
-        .press(paint.press_wash)
-        .on_press(f);
-    if !accent {
-        btn = btn.border(1.0, paint.line);
-    }
-    let fg = if accent { paint.accent } else { paint.subdued };
-    if let Some(glyph) = glyph {
-        btn = btn.child(icon(glyph, 13.0).color(fg));
-    }
-    btn.child(
-        text(title)
-            .font(rune::TextStyle::new(11.5, 600.0))
-            .color(fg),
-    )
 }
 
 fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
@@ -5152,24 +5685,24 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
             !elev.is_active(),
             |ui| ui.grant_elevated(),
         ))
-        .child(action_button(
+        .child(icon_button(
             "elevated-refresh",
-            "Refresh",
-            Some(&icons::REFRESH),
+            "Refresh status",
+            &icons::REFRESH,
             paint,
             false,
             |ui| ui.refresh_elevated(),
         ))
-        .child(action_button(
+        .child(icon_button(
             "elevated-wireless-toggle",
             if ui.wireless_open {
-                "Hide Wi-Fi"
+                "Hide Wi-Fi setup"
             } else {
                 "Wi-Fi setup"
             },
-            Some(&icons::WIFI),
+            &icons::WIFI,
             paint,
-            false,
+            ui.wireless_open,
             |ui| ui.wireless_open = !ui.wireless_open,
         ));
 
@@ -5261,10 +5794,10 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
             };
             let mut controls = row().gap(8.0).center_y();
             if running {
-                controls = controls.child(compact_button(
+                controls = controls.child(icon_button(
                     format!("studio-plugin-stop-{}", slot.id),
-                    "Stop",
-                    Some(&icons::SQUARE),
+                    "Stop extension",
+                    &icons::SQUARE,
                     paint,
                     false,
                     move |ui| ui.run_plugin_action("stop", stop_id.clone()),
@@ -5348,10 +5881,10 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
         let glyph = plugin_glyph(&slot.id);
         let mut right_controls = row().gap(8.0).center_y();
         if running {
-            right_controls = right_controls.child(compact_button(
+            right_controls = right_controls.child(icon_button(
                 format!("plugin-stop-{}", slot.id),
-                "Stop",
-                Some(&icons::SQUARE),
+                "Stop extension",
+                &icons::SQUARE,
                 paint,
                 false,
                 move |ui| ui.run_plugin_action("stop", stop_id.clone()),
@@ -5534,10 +6067,10 @@ fn extensions(ui: &Ui, paint: Paint, compact: bool) -> El {
                             .child(icon(&icons::BLOCKS, 18.0).color(paint.accent))
                             .child(heading("Companion studio", paint)),
                     )
-                    .child(action_button(
+                    .child(icon_button(
                         "plugins-open-folder",
-                        "Downloads",
-                        Some(&icons::FOLDER),
+                        "Open downloads folder",
+                        &icons::FOLDER,
                         paint,
                         false,
                         |ui| {
@@ -5825,10 +6358,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
             row()
                 .gap(6.0)
                 .center_y()
-                .child(compact_button(
+                .child(icon_button(
                     "np-prev",
-                    "Prev",
-                    Some(&icons::SKIP_BACK),
+                    "Previous track",
+                    &icons::SKIP_BACK,
                     paint,
                     false,
                     |ui| {
@@ -5841,14 +6374,14 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                         );
                     },
                 ))
-                .child(compact_button(
+                .child(icon_button(
                     "np-play",
                     if ps.media_playing { "Pause" } else { "Play" },
-                    Some(if ps.media_playing {
+                    if ps.media_playing {
                         &icons::PAUSE
                     } else {
                         &icons::PLAY
-                    }),
+                    },
                     paint,
                     ps.media_playing,
                     |ui| {
@@ -5861,10 +6394,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                         );
                     },
                 ))
-                .child(compact_button(
+                .child(icon_button(
                     "np-next",
-                    "Next",
-                    Some(&icons::SKIP_FORWARD),
+                    "Next track",
+                    &icons::SKIP_FORWARD,
                     paint,
                     false,
                     |ui| {
@@ -5881,17 +6414,23 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
 
     let torch_on = ps.torch_on;
     let ringer = ps.ringer_mode.as_str();
-    let vol_label = format!("Vol {}%", ps.volume_pct);
+    let vol_label = format!("{}%", ps.volume_pct);
+    let audio_running = ui
+        .snap
+        .plugins
+        .iter()
+        .any(|p| p.id == "audio-output" && p.running);
+    let _ = compact;
 
-    let mut controls_row = row()
+    let controls_row = row()
         .key("quick-phone-controls")
         .w_full()
-        .gap(5.0)
+        .gap(6.0)
         .center_y()
-        .child(compact_button(
+        .child(icon_button(
             "qc-torch",
             if torch_on { "Torch on" } else { "Flashlight" },
-            Some(&icons::FLASHLIGHT),
+            &icons::FLASHLIGHT,
             paint,
             torch_on,
             move |ui| {
@@ -5909,10 +6448,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "qc-ring-normal",
             "Sound",
-            Some(&icons::VOLUME_2),
+            &icons::BELL,
             paint,
             ringer == "normal",
             |ui| {
@@ -5925,10 +6464,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "qc-ring-vibrate",
             "Vibrate",
-            Some(&icons::VIBRATE),
+            &icons::VIBRATE,
             paint,
             ringer == "vibrate",
             |ui| {
@@ -5941,10 +6480,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "qc-ring-silent",
             "Silent",
-            Some(&icons::VOLUME_X),
+            &icons::BELL_OFF,
             paint,
             ringer == "silent",
             |ui| {
@@ -5957,10 +6496,10 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "qc-vol-down",
-            "Vol -",
-            Some(&icons::VOLUME_1),
+            "Volume down",
+            &icons::VOLUME_1,
             paint,
             false,
             |ui| {
@@ -5973,11 +6512,24 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(tag(vol_label, paint, false))
-        .child(compact_button(
+        .child(
+            row()
+                .h(32.0)
+                .px(8.0)
+                .center()
+                .radius(9.0)
+                .continuous_corners()
+                .fill(paint.inset)
+                .child(
+                    text(vol_label)
+                        .font(rune::TextStyle::new(11.5, 580.0))
+                        .color(paint.subdued),
+                ),
+        )
+        .child(icon_button(
             "qc-vol-up",
-            "Vol +",
-            Some(&icons::VOLUME_2),
+            "Volume up",
+            &icons::VOLUME_2,
             paint,
             false,
             |ui| {
@@ -5989,54 +6541,43 @@ fn now_playing_and_quick_controls(ui: &Ui, paint: Paint, compact: bool) -> El {
                     "Phone volume raised",
                 );
             },
+        ))
+        .child(el().grow(1.0))
+        .child(icon_button(
+            "qc-snap",
+            "Snap photo",
+            &icons::CAMERA_STILL,
+            paint,
+            false,
+            |ui| {
+                ui.invoke_plugin(
+                    "virtual-webcam",
+                    "snap_photo",
+                    String::new(),
+                    "Opening phone camera",
+                    "Take a photo on your phone — it syncs here automatically",
+                );
+            },
+        ))
+        .child(icon_button(
+            "qc-audio-output",
+            if audio_running {
+                "Stop PC audio"
+            } else {
+                "Stream PC audio to phone"
+            },
+            if audio_running {
+                &icons::SQUARE
+            } else {
+                &icons::CAST
+            },
+            paint,
+            audio_running,
+            move |ui| {
+                let act = if audio_running { "stop" } else { "start" };
+                ui.run_plugin_action(act, "audio-output".into());
+            },
         ));
-
-    if !compact {
-        controls_row = controls_row
-            .child(el().grow(1.0))
-            .child(compact_button(
-                "qc-snap",
-                "Snap photo",
-                Some(&icons::CAMERA_STILL),
-                paint,
-                false,
-                |ui| {
-                    ui.invoke_plugin(
-                        "virtual-webcam",
-                        "snap_photo",
-                        String::new(),
-                        "Opening phone camera",
-                        "Take a photo on your phone — it syncs here automatically",
-                    );
-                },
-            ))
-            .child({
-                let audio_running = ui
-                    .snap
-                    .plugins
-                    .iter()
-                    .any(|p| p.id == "audio-output" && p.running);
-                compact_button(
-                    "qc-audio-output",
-                    if audio_running {
-                        "Stop PC audio"
-                    } else {
-                        "PC audio -> Phone"
-                    },
-                    Some(if audio_running {
-                        &icons::SQUARE
-                    } else {
-                        &icons::VOLUME_2
-                    }),
-                    paint,
-                    audio_running,
-                    move |ui| {
-                        let act = if audio_running { "stop" } else { "start" };
-                        ui.run_plugin_action(act, "audio-output".into());
-                    },
-                )
-            });
-    }
 
     col()
         .w_full()
@@ -6339,12 +6880,12 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
 
     let mut nav_keys = row()
         .w_full()
-        .gap(5.0)
+        .gap(6.0)
         .center_y()
-        .child(compact_button(
+        .child(icon_button(
             "pk-back",
             "Back",
-            Some(&icons::ARROW_LEFT),
+            &icons::ARROW_LEFT,
             paint,
             false,
             |ui| {
@@ -6357,10 +6898,10 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "pk-home",
             "Home",
-            Some(&icons::HOME),
+            &icons::HOME,
             paint,
             false,
             |ui| {
@@ -6373,10 +6914,10 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "pk-recents",
             "Recents",
-            Some(&icons::LAYERS),
+            &icons::LAYERS,
             paint,
             false,
             |ui| {
@@ -6389,10 +6930,10 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "pk-shade",
-            "Notifications",
-            Some(&icons::BELL),
+            "Notification shade",
+            &icons::BELL,
             paint,
             false,
             |ui| {
@@ -6405,10 +6946,10 @@ fn studio_input_and_media(ui: &Ui, paint: Paint, compact: bool) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "pk-lock",
-            "Lock",
-            Some(&icons::LOCK),
+            "Lock phone",
+            &icons::LOCK,
             paint,
             false,
             |ui| {
@@ -6617,10 +7158,10 @@ fn studio_messages_and_calls(ui: &Ui, paint: Paint) -> El {
                             )
                             .child(muted(&item.body, paint).truncate()),
                     )
-                    .child(subtle_button(
+                    .child(icon_button(
                         format!("msg-reply-jump-{nid}"),
-                        "Reply",
-                        Some(&icons::MESSAGE_SQUARE),
+                        "Reply to notification",
+                        &icons::MESSAGE_SQUARE,
                         paint,
                         false,
                         move |ui| {
@@ -6693,10 +7234,10 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
     let mut nav_bar = row().w_full().gap(6.0).center_y().child(shortcuts);
     if !cur.is_empty() {
         let up = parent_path;
-        nav_bar = nav_bar.child(compact_button(
+        nav_bar = nav_bar.child(icon_button(
             "rs-up",
-            "Up",
-            Some(&icons::ARROW_UP),
+            "Parent folder",
+            &icons::ARROW_UP,
             paint,
             false,
             move |ui| {
@@ -6728,10 +7269,10 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                 );
             },
         ))
-        .child(compact_button(
+        .child(icon_button(
             "rs-refresh",
-            "Refresh",
-            Some(&icons::REFRESH),
+            "Refresh folder",
+            &icons::REFRESH,
             paint,
             false,
             move |ui| {
@@ -6772,10 +7313,10 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                         .on_edit(|ui: &mut Ui| &mut ui.new_folder_input),
                 ),
         )
-        .child(action_button(
+        .child(icon_button(
             "rs-mkdir-btn",
-            "New folder",
-            Some(&icons::FOLDER_PLUS),
+            "Create folder",
+            &icons::FOLDER_PLUS,
             paint,
             false,
             move |ui| {
@@ -6799,10 +7340,10 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                 }
             },
         ))
-        .child(action_button(
+        .child(icon_button(
             "rs-upload-btn",
-            "Send file",
-            Some(&icons::SEND),
+            "Send file to phone",
+            &icons::SEND,
             paint,
             false,
             |ui| ui.open_picker(),
@@ -6878,14 +7419,18 @@ fn remote_storage_studio(ui: &Ui, paint: Paint) -> El {
                                     .color(paint.faint),
                             ),
                     )
-                    .child(subtle_button(
+                    .child(icon_button(
                         format!("rs-act-{idx}"),
-                        if is_dir { "Open" } else { "Save" },
-                        Some(if is_dir {
-                            &icons::FOLDER
+                        if is_dir {
+                            "Open folder"
+                        } else {
+                            "Download file"
+                        },
+                        if is_dir {
+                            &icons::CHEVRON_RIGHT
                         } else {
                             &icons::DOWNLOAD
-                        }),
+                        },
                         paint,
                         !is_dir,
                         move |ui| {
@@ -6960,7 +7505,7 @@ fn content(ui: &Ui, paint: Paint, compact: bool) -> El {
             Page::Transfers => transfers(ui, paint),
             Page::Notifications => notifications(ui, paint),
             Page::Links => links(ui, paint),
-            Page::Timeline => timeline(ui, paint),
+            Page::Clipboard => clipboard_page(ui, paint),
             Page::Extensions => extensions(ui, paint, compact),
             Page::Pairing => pairing(ui, paint),
             Page::Settings => settings(ui, paint),
@@ -7052,6 +7597,7 @@ fn caption(paint: Paint) -> El {
 }
 
 fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
+    i18n::set_active_lang(ui.lang);
     let compact = cx.layout_size("window").is_some_and(|size| size[0] < 930.0);
     let dark = match ui.appearance.as_str() {
         "light" => false,
@@ -7061,7 +7607,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let paint = Paint::new(dark).with_backdrop(ui.backdrop_active, ui.transparency);
     let searchable = matches!(
         ui.page,
-        Page::Transfers | Page::Notifications | Page::Links | Page::Timeline
+        Page::Transfers | Page::Notifications | Page::Links | Page::Clipboard
     );
     let header_online = ui
         .snap
@@ -7106,10 +7652,10 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 ),
         );
     }
-    right = right.child(compact_button(
+    right = right.child(icon_button(
         "header-palette",
-        "Palette",
-        Some(&icons::SEARCH),
+        "Command palette",
+        &icons::SEARCH,
         paint,
         ui.palette_open,
         |ui| ui.toggle_palette(),
@@ -7310,6 +7856,8 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
         Key::Escape => {
             if ui.palette_open {
                 ui.palette_open = false;
+            } else if ui.renaming_peer.is_some() {
+                ui.renaming_peer = None;
             } else {
                 ui.confirm = None;
                 ui.dismiss_notice();
@@ -7349,7 +7897,7 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
             true
         }
         Key::Command('8') => {
-            ui.navigate(Page::Timeline);
+            ui.navigate(Page::Clipboard);
             true
         }
         Key::Command('9') => {
@@ -7391,6 +7939,9 @@ fn on_window_shown() {
         let next = bridge::snapshot();
         handle.update(move |ui, tx| {
             ui.sync(next);
+            ui.backdrop_active =
+                window_material::apply(ui.material, &ui.appearance, ui.transparency);
+            let _ = window_icon::update_appearance(&ui.appearance);
             tx.instant();
         });
     }
@@ -8327,12 +8878,136 @@ mod tests {
             }
             // The transfer summary stays reachable below the device list.
             assert!(rt.find("overview-summary").is_some());
-            // The selected computer needs no target button; the other one does.
+            // Target selection happens by clicking the row; rename happens on double-click.
             assert!(rt.find("select-peer-qa-studio").is_none());
-            assert!(rt.find("select-peer-qa-office").is_some());
+            assert!(rt.find("select-peer-qa-office").is_none());
+            assert!(rt.find("rename-peer-qa-office").is_none());
             assert!(rt.find("send-peer-qa-studio").is_some());
             assert!(rt.find("toggle-peer-qa-office").is_some());
         }
+    }
+
+    #[test]
+    fn double_clicking_peer_name_renames_only_while_card_clicks_only_focus() {
+        let mut ui = Ui::init();
+        qa_multipeer(&mut ui);
+        let mut rt = Runtime::new(ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let name_el = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("peer-name-qa-office"))
+            .expect("peer name hit target");
+        let main_el = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("peer-main-qa-office"))
+            .expect("peer main hit target");
+        // Name hit target must hug the text, not stretch across the whole card.
+        assert!(
+            name_el.rect[2] < main_el.rect[2] * 0.5,
+            "name target too wide: {:?} vs main {:?}",
+            name_el.rect,
+            main_el.rect
+        );
+
+        // Double-clicking the card body (blank space right of the name) must NEVER rename.
+        let card_x = main_el.rect[0] + main_el.rect[2] - 20.0;
+        let card_y = main_el.rect[1] + main_el.rect[3] * 0.5;
+        for _ in 0..2 {
+            rt.pointer_down(card_x, card_y);
+            rt.pointer_up(card_x, card_y);
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("rename-input-qa-office").is_none(),
+            "double-clicking card outside name should not open rename"
+        );
+
+        // Double-clicking directly on the name text opens rename WITHOUT triggering select.
+        let mut ui2 = Ui::init();
+        qa_multipeer(&mut ui2);
+        let mut rt2 = Runtime::new(ui2, view, (1020.0, 605.0), Env::new(true, 1.0));
+        rt2.frame(0.0);
+        rt2.frame(1.0 / 60.0);
+        let (nx, ny) = rt2.find("peer-name-qa-office").expect("peer name center");
+        for _ in 0..2 {
+            rt2.pointer_down(nx, ny);
+            rt2.pointer_up(nx, ny);
+            rt2.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt2.find("rename-input-qa-office").is_some(),
+            "double-clicking device name should open inline rename"
+        );
+        assert!(
+            rt2.find("notice").is_none(),
+            "double-clicking device name must not trigger focus-switch notice"
+        );
+    }
+
+    #[test]
+    fn shared_links_and_clipboard_rows_use_uniform_icon_buttons() {
+        let mut ui = Ui::init();
+        qa_overview(&mut ui);
+        ui.page = Page::Links;
+        ui.snap.links = vec![bridge::SharedLink {
+            id: "l1".into(),
+            timestamp_ms: 1_793_888_400_000,
+            title: "Example".into(),
+            url: "https://example.com".into(),
+            source: "Phone".into(),
+        }];
+        let mut rt = Runtime::new(ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let copy_btn = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("copy-link-l1"))
+            .expect("copy link icon button");
+        let open_btn = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("open-l1"))
+            .expect("open link icon button");
+        assert_eq!(copy_btn.rect[2], 32.0);
+        assert_eq!(copy_btn.rect[3], 32.0);
+        assert_eq!(open_btn.rect[2], 32.0);
+        assert_eq!(open_btn.rect[3], 32.0);
+        assert!(rt.find("clear-links").is_some());
+
+        let mut clip_ui = Ui::init();
+        qa_overview(&mut clip_ui);
+        clip_ui.page = Page::Clipboard;
+        clip_ui.snap.clipboard = vec![bridge::ClipboardItem {
+            id: "c1".into(),
+            timestamp_ms: 1_793_888_400_000,
+            direction: "in".into(),
+            peer_name: "Phone".into(),
+            kind: "text".into(),
+            bytes: 12,
+            preview: "Hello world".into(),
+            text: "Hello world".into(),
+        }];
+        let mut clip_rt = Runtime::new(clip_ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+        clip_rt.frame(0.0);
+        let clip_copy = clip_rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("clip-copy-c1"))
+            .expect("clip copy icon button");
+        let clip_del = clip_rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("clip-del-c1"))
+            .expect("clip remove icon button");
+        assert_eq!(clip_copy.rect[2], 32.0);
+        assert_eq!(clip_copy.rect[3], 32.0);
+        assert_eq!(clip_del.rect[2], 32.0);
+        assert_eq!(clip_del.rect[3], 32.0);
+        assert!(clip_rt.find("clear-clipboard").is_some());
     }
 
     #[test]
@@ -8449,11 +9124,11 @@ mod tests {
         };
         assert_eq!(
             peer_route_label(&peer("connected", "lan", "")),
-            ("Direct LAN", true)
+            ("LAN", true)
         );
         assert_eq!(
             peer_route_label(&peer("connected", "relay", "")),
-            ("Direct Relay", true)
+            ("Relay", true)
         );
         assert_eq!(
             peer_route_label(&peer("connected", "", "")),
@@ -8510,7 +9185,7 @@ mod tests {
                 .any(|t| t == "Synced from your phone · direct encrypted transfer"),
             "missing sync subtitle: {shown:?}"
         );
-        assert!(shown.iter().any(|t| t == "Direct LAN"));
+        assert!(shown.iter().any(|t| t == "LAN"));
         // Each synced computer says it once: as its state tag when the phone is the only
         // route, or as muted detail next to a direct route.
         assert_eq!(
@@ -8641,11 +9316,11 @@ mod tests {
         assert!(rt.find("command-palette").is_some());
         assert!(rt.find("header-shelf").is_none());
 
-        let (tx, ty) = rt.find("nav-Timeline").expect("timeline nav");
+        let (tx, ty) = rt.find("nav-Clipboard").expect("clipboard nav");
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("timeline").is_some());
+        assert!(rt.find("clipboard").is_some());
     }
 
     #[test]
@@ -8833,7 +9508,7 @@ mod tests {
         assert_eq!((phone.rect[2], phone.rect[3]), (44.0, 96.0));
         assert!(phone.rect[3] / phone.rect[2] > 2.0);
 
-        for page in [Page::Notifications, Page::Transfers, Page::Timeline] {
+        for page in [Page::Notifications, Page::Transfers, Page::Clipboard] {
             let mut p_ui = Ui::init();
             qa_notifications(&mut p_ui);
             for idx in 0..16 {
@@ -8855,6 +9530,16 @@ mod tests {
                     state: "completed".into(),
                     terminal: true,
                     ..Default::default()
+                });
+                p_ui.snap.clipboard.push(bridge::ClipboardItem {
+                    id: format!("c-{idx}"),
+                    timestamp_ms: 1_793_888_400_000 + idx as u64,
+                    direction: "in".into(),
+                    peer_name: "Phone".into(),
+                    kind: "text".into(),
+                    bytes: 42,
+                    preview: format!("Clipboard snippet {idx} for scrolling test"),
+                    text: format!("Clipboard snippet {idx} for scrolling test"),
                 });
             }
             p_ui.page = page;
@@ -8889,5 +9574,38 @@ mod tests {
                 .expect(&thumb_key);
             assert!(moved_thumb.rect[1] > thumb.rect[1] + 50.0);
         }
+    }
+
+    #[test]
+    fn settings_exposes_custom_relay_and_bilingual_labels() {
+        let mut ui = Ui::init();
+        ui.page = Page::Settings;
+        ui.relay_mode = "custom".into();
+        ui.relays.replace_text("relay.example.com:41113");
+        assert!(ui.has_unsaved_settings());
+        assert_eq!(
+            ui.parsed_relays(),
+            vec!["relay.example.com:41113".to_owned()]
+        );
+
+        let mut rt = Runtime::new(ui, view, (1020.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|el| el.key).collect();
+        assert!(keys.iter().any(|k| k == "relay-default"));
+        assert!(keys.iter().any(|k| k == "relay-custom"));
+        assert!(keys.iter().any(|k| k == "relay-off"));
+        assert!(keys.iter().any(|k| k == "language-system"));
+        assert!(keys.iter().any(|k| k == "language-en"));
+        assert!(keys.iter().any(|k| k == "language-zh"));
+
+        let mut zh_ui = Ui::init();
+        zh_ui.page = Page::Settings;
+        zh_ui.language = "zh".into();
+        zh_ui.lang = i18n::Lang::Zh;
+        let mut zh_rt = Runtime::new(zh_ui, view, (1020.0, 820.0), Env::new(true, 1.0));
+        zh_rt.frame(0.0);
+        assert_eq!(i18n::active_lang(), i18n::Lang::Zh);
+        assert_eq!(i18n::translate_active("Relay servers"), "中继服务器");
+        i18n::set_active_lang(i18n::Lang::En);
     }
 }

@@ -257,6 +257,7 @@ impl Outbound {
             relative_path: relative_path.unwrap_or_default(),
             resume_token,
             start_offset: clamped_offset,
+            target_peer_id: String::new(),
         };
         Ok(Self {
             path,
@@ -946,6 +947,7 @@ mod tests {
             relative_path: String::new(),
             resume_token: Vec::new(),
             start_offset: 0,
+            target_peer_id: String::new(),
         }
     }
 

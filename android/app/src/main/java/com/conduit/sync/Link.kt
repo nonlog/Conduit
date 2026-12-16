@@ -251,6 +251,9 @@ class Link(
         /** Incoming desktop out-of-process add-on control envelope. */
         fun onPluginControl(control: PluginControl) {}
 
+        /** Online sibling peers reported by the desktop for phone-to-phone file relay. */
+        fun onPeerRoster(roster: PeerRoster) {}
+
         /**
          * A session that was actually up has gone. A dial that never completed its
          * handshake deliberately does not call this: re-dialling on a refusal is how a
@@ -325,6 +328,7 @@ class Link(
         val relativePath: String = "",
         val resumeToken: ByteArray = ByteArray(0),
         val startOffset: Long = 0L,
+        val targetPeerId: String = "",
     ) {
         val receipt = TransferReceipt(id)
         var source: Files.Outgoing? = null
@@ -518,6 +522,7 @@ class Link(
         relativePath: String = "",
         resumeToken: ByteArray = ByteArray(0),
         startOffset: Long = 0L,
+        targetPeerId: String = "",
         open: () -> Files.Source?,
     ): String =
         synchronized(connectionLock) {
@@ -538,7 +543,7 @@ class Link(
                 )
                 return@synchronized id
             }
-            val upload = Upload(owner, id, what, sha256, relativePath, resumeToken, startOffset)
+            val upload = Upload(owner, id, what, sha256, relativePath, resumeToken, startOffset, targetPeerId)
             val admitted =
                 synchronized(uploadLock) {
                     if (uploads.size >= 16) {
@@ -586,6 +591,7 @@ class Link(
                             relativePath = upload.relativePath,
                             resumeToken = upload.resumeToken,
                             startOffset = upload.startOffset,
+                            targetPeerId = upload.targetPeerId,
                         )
                     } catch (e: Exception) {
                         runCatching { source.stream.close() }
@@ -1315,6 +1321,10 @@ class Link(
 
             Kind.PLUGIN_CONTROL -> {
                 events.onPluginControl(PluginControl.parseFrom(envelope.payload))
+            }
+
+            Kind.PEER_ROSTER -> {
+                events.onPeerRoster(PeerRoster.parseFrom(envelope.payload))
             }
 
             Kind.AUDIO_PCM -> {

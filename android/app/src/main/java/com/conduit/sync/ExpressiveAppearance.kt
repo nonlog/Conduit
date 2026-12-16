@@ -236,7 +236,7 @@ internal fun ExpressiveSectionTitle(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            title,
+            tr(title),
             modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.primary,
@@ -245,7 +245,7 @@ internal fun ExpressiveSectionTitle(
         )
         if (!detail.isNullOrBlank()) {
             Text(
-                detail,
+                tr(detail),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -296,7 +296,7 @@ internal fun ExpressiveTopBar(
             }
         }
         Text(
-            title,
+            tr(title),
             Modifier.weight(1f),
             style = MaterialTheme.typography.headlineLarge,
             maxLines = 1,
@@ -449,6 +449,7 @@ private fun DockItem(
             coverage,
         )
     val scale = (1f + 0.09f * coverage) * pressScale
+    val localizedLabel = tr(label)
     Column(
         modifier
             .fillMaxHeight()
@@ -462,7 +463,7 @@ private fun DockItem(
                 interactionSource = interactive,
                 indication = null,
             )
-            .semantics(mergeDescendants = true) { contentDescription = label },
+            .semantics(mergeDescendants = true) { contentDescription = localizedLabel },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {

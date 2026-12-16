@@ -95,6 +95,8 @@ mod native {
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
     const WM_COPYGLOBALDATA: u32 = 0x0049;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const WM_THEMECHANGED: u32 = 0x031A;
 
     #[link(name = "ole32")]
     unsafe extern "system" {
@@ -229,6 +231,13 @@ mod native {
             if message == WM_ERASEBKGND && clear_backing_dc(hwnd, wparam as HDC) {
                 return 1;
             }
+            if matches!(message, WM_SETTINGCHANGE | WM_THEMECHANGED) {
+                let _ = crate::window_icon::refresh_hwnd(hwnd as *mut core::ffi::c_void);
+                let mode = crate::bridge::theme_preference();
+                let material = crate::bridge::material_preference();
+                let transparency = crate::bridge::transparency_preference();
+                let _ = apply(material, &mode, transparency);
+            }
             if message == WM_NCDESTROY {
                 RemoveWindowSubclass(hwnd, Some(backing_proc), id);
                 let _ =
@@ -339,6 +348,14 @@ mod native {
                 .map(|light| light == 0)
                 .unwrap_or(false),
         }
+    }
+
+    pub fn system_uses_dark_theme() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
+            .map(|light| light == 0)
+            .unwrap_or(true)
     }
 
     #[repr(C)]
@@ -621,6 +638,17 @@ pub fn animations_enabled() -> bool {
 pub fn effective_dark(mode: &str) -> bool {
     mode == "dark"
 }
+pub fn system_uses_dark_theme() -> bool {
+    #[cfg(windows)]
+    {
+        native::system_uses_dark_theme()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(not(windows))]
 pub fn apply(_: Material, _: &str, _: u8) -> bool {
     false

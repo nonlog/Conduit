@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**A lightweight, end-to-end encrypted Android ↔ Windows companion** for clipboard sync, notifications, file transfers, and recent captures — designed to stay fast and quiet in the background.
+**A lightweight, end-to-end encrypted Android ↔ Windows companion** for clipboard sync, notifications, file transfers, multi-device relay, and recent captures — designed to stay fast and quiet in the background.
 
 ---
 
@@ -10,25 +10,25 @@ English | [简体中文](README.zh-CN.md)
 
 Microsoft Phone Link works, until it doesn't: over days of use, its native transport leaks threads and memory until the phone starts lagging, heating up, and draining battery.
 
-Conduit takes the opposite approach. Instead of trying to do everything, it focuses strictly on the few things you actually use every day — built on a simple, event-driven background that stays just as light after weeks of uptime as it was on day one:
+Conduit takes the opposite approach. It stays strictly event-driven so the background stays just as light after weeks of uptime as it was on day one:
 
 - **Near-zero idle overhead on Android** — No polling, no periodic network scans, no long wake locks, and no connection churn when switching networks.
-- **Lightweight native Windows footprint** — A small Rust background daemon paired with an on-demand native desktop UI (`conduit-rune`), keeping memory, handles, and threads strictly bounded.
-- **One clean connection lifecycle** — Direct LAN when possible, encrypted relay when away, with no ICE/STUN/TURN machinery.
-
-> **Out of scope by design:** Telephony, SMS, screen mirroring, remote mouse/keyboard input, media controls, and browsable remote filesystems.
+- **Lightweight native Windows footprint** — A small Rust background daemon (`conduit-daemon`) paired with an on-demand native desktop UI (`conduit-rune`) featuring controllable Acrylic, Mica, and Solid window backdrops.
+- **Clean, predictable transport** — Direct LAN (including Tailscale and cross-subnet LAN) or USB when available, falling back seamlessly to an end-to-end encrypted blind TCP relay with no ICE/STUN/TURN overhead.
 
 ---
 
 ## Features
 
-- **Two-way Clipboard Sync** — Automatically syncs text and images between your phone and PC. Supports seamless background reading on rooted Android via LSPosed, or an event-driven Accessibility fallback on stock Android.
-- **Notifications → Windows Toasts** — Mirror Android notifications as native Windows toasts, complete with live updates, dismissal sync, notification actions, and inline replies.
-- **Two-way File Transfer** — Send files from Android via the system Share sheet (including Direct Share targets for each paired PC), or from Windows via File Explorer and the native Windows Share Target.
+- **Two-way Clipboard Sync & Desktop History** — Automatically syncs text, images, and copied Explorer files (`Ctrl+C`) between your phone and PC, with a searchable desktop Clipboard history page.
+- **Notifications → Windows Toasts** — Mirror Android notifications as native Windows toasts, complete with live updates, dismissal sync, notification actions, inline replies, per-app muting, and optional auto-copy of verification codes.
+- **Two-way File Transfer & Expressive Share Sheet** — Send files from Android via the system Share sheet (zero-UI instant send for a single target, or a Material 3 Expressive bottom sheet when choosing across multiple PCs and relayed phones), or from Windows via the per-device File Explorer **Send to phone** submenu and native Windows Share Target.
+- **Multi-PC, Multi-Phone & Phone-to-Phone File Relay** — Pair multiple Windows computers and multiple Android phones, rename devices with custom aliases, and relay files cleanly from one paired phone to another through your Windows desktop.
 - **Photo & Screenshot Capture Toasts** — Newly taken photos and screenshots on your phone pop up as Windows notifications, with optional one-click handoff to Snipping Tool.
-- **Webpage Sharing** — Send links between phone and PC in one tap.
-- **Multi-PC Support** — Pair your phone with multiple Windows computers and manage them individually from **Settings → Devices**.
-- **End-to-End Encrypted Transport** — Prefers direct LAN connections via mDNS (`TCP 41112`) and falls back seamlessly to a blind TCP relay (`TCP 41113`) on cellular or foreign networks. All traffic is encrypted end-to-end with Noise (`Noise_XX_25519_ChaChaPoly_BLAKE2s`), so the relay only forwards opaque bytes and cannot read your data.
+- **Webpage & Link Handoff** — Send links between phone and PC in one tap.
+- **End-to-End Encrypted Transport & Self-Hosted Relay** — Prefers direct LAN via mDNS (`TCP 41112`), Tailscale / cross-subnet LAN, or USB, and falls back to a stateless blind TCP relay (`TCP 41113`) off-LAN. All traffic is encrypted end-to-end with Noise (`Noise_XX_25519_ChaChaPoly_BLAKE2s`). Configure your own self-hosted relay once in Windows Settings and paired Android phones sync it automatically ([Relay Deployment Guide](docs/relay-deployment.md)).
+- **Bilingual UI (English / 简体中文)** — Follows your OS language automatically on both Windows and Android, with instant manual switching in Settings.
+- **Optional Add-ons & Automation** — Keep core sync minimal by default, or opt into Companion Studio extensions, verified APK installs, and a local Windows stdio MCP server.
 
 ---
 
@@ -41,7 +41,7 @@ Conduit takes the opposite approach. Instead of trying to do everything, it focu
 
 ### 1. Install on Windows
 
-Download the latest Windows package from [GitHub Releases](https://github.com/nonlog/Conduit/releases/latest) and extract it, or install via [Scoop](https://scoop.sh) if you use the [`nonlog/scoop-www`](https://github.com/nonlog/scoop-www) bucket:
+Download the latest Windows package from [GitHub Releases](https://github.com/nonlog/Conduit/releases/latest) and extract it, or install via [Scoop](https://scoop.sh) using the [`nonlog/scoop-www`](https://github.com/nonlog/scoop-www) bucket:
 
 ```powershell
 scoop bucket add www https://github.com/nonlog/scoop-www
@@ -60,10 +60,15 @@ Download and install the signed APK from [GitHub Releases](https://github.com/no
 
 ### 4. Enable Background Clipboard Sync on Android
 
-Android 10+ restricts background apps from reading the clipboard. Conduit supports two zero-polling modes:
+Android 10+ restricts background apps from reading the clipboard. Conduit supports event-driven, zero-polling modes for every setup:
 
-- **Rooted devices (LSPosed — recommended):** Enable the Conduit module in LSPosed for **System Framework** and **Conduit**, then reboot. Conduit will use the low-overhead hook automatically.
-- **Stock Android (no root):** Enable **Conduit clipboard sync** in Android Accessibility settings when prompted. It only activates while a desktop is connected and never polls in the background.
+- **Non-root devices (recommended — Shizuku):** Install and start [Shizuku](https://shizuku.rikka.app/) via Android Wireless Debugging or ADB (no root and no reboot required), then authorize Conduit in **Settings → Sync & privacy → Clipboard sync mode**. Shizuku gives Conduit fast, low-overhead background clipboard sync and helps prevent aggressive OEM background freezing.
+- **Rooted devices (Zygisk-Sui or LSPosed):** Authorize Conduit via **Zygisk-Sui** (Shizuku-compatible root backend) for instant setup without a framework hook, or enable the **LSPosed** module for **System Framework** and **Conduit** and reboot.
+- **Stock fallback (no Shizuku / no root):** Enable **Conduit clipboard sync** in Android Accessibility settings when prompted. It activates only while a desktop is connected and never polls in the background.
+
+### 5. Self-Hosted Relay (Optional)
+
+Want to run your own off-LAN relay server on any Linux VPS? Follow the [Self-Hosted Relay Deployment & Usage Guide](docs/relay-deployment.md). Once configured in Windows **Settings → Connection & network → Relay servers**, your custom relay list is automatically synced to all paired Android phones.
 
 ---
 
@@ -71,9 +76,9 @@ Android 10+ restricts background apps from reading the clipboard. Conduit suppor
 
 | Directory | Stack | Role |
 |---|---|---|
-| `android/` | Kotlin, Jetpack Compose | Android app, notification listener, and optional LSPosed clipboard module |
-| `windows/conduit-daemon/` | Rust | Lightweight resident Windows background service |
-| `windows/conduit-rune/` | Rust | On-demand native Windows desktop UI |
+| `android/` | Kotlin, Jetpack Compose (M3E) | Android app, notification listener, Shizuku/Sui & optional LSPosed clipboard hooks |
+| `windows/conduit-daemon/` | Rust | Lightweight resident Windows background service & stdio MCP server |
+| `windows/conduit-rune/` | Rust | On-demand native Windows desktop UI with Acrylic/Mica/Solid backdrops |
 | `windows/conduit-share-target/` | Rust | Native Windows Share Target host |
 | `relay/` | Rust | Stateless blind TCP rendezvous relay for off-LAN connections |
 | `proto/` | Protocol Buffers | Shared wire contract (single source of truth for all platforms) |
@@ -82,8 +87,9 @@ Android 10+ restricts background apps from reading the clipboard. Conduit suppor
 
 ## Documentation
 
-For contributors and deeper technical details:
+For deployment, architecture, and contributor details:
 
+- [Self-Hosted Relay Deployment & Usage Guide](docs/relay-deployment.md) ([简体中文](docs/relay-deployment.zh-CN.md)) — Deploy `conduit-relay` with `systemd` and sync custom relays across PC and Android
 - [Architecture Overview](docs/architecture.md) — Transport, Noise XX handshake, framing, and security model
 - [Development Guide](docs/development.md) — Building, testing, GitHub Actions CI, and installing dev builds
 - [Design Decisions](docs/decisions.md) — Rationale behind key protocol and platform trade-offs
@@ -96,3 +102,4 @@ Formal release binaries for Android, Windows, and the Relay are built reproducib
 ## Provenance
 
 Conduit is a clean-room implementation. [KDE Connect](https://kdeconnect.kde.org/) and [Sefirah](https://github.com/shrimqy/Sefirah) were studied for protocol and architecture ideas, and no code was copied from either project.
+

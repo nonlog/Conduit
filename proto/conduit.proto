@@ -164,7 +164,8 @@ message FileOffer {
   bytes  sha256        = 8;  // optional 32-byte SHA-256 of complete file for end-to-end verification
   string relative_path = 9;  // optional POSIX relative path (e.g. "folder/sub/a.txt") for folder transfers
   bytes  resume_token  = 10; // optional 16-byte stable token for reconnect partial resume
-  uint64 start_offset  = 11; // byte offset (multiple of chunk_size) where chunks begin on resume
+  uint64 start_offset   = 11; // byte offset (multiple of chunk_size) where chunks begin on resume
+  string target_peer_id = 12; // optional: desktop hub forwards this file to another paired peer
 }
 
 message FileChunk {

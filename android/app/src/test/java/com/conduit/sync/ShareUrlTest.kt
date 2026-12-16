@@ -47,4 +47,40 @@ class ShareUrlTest {
             ),
         )
     }
+
+    @Test fun build_share_destinations_orders_primary_desktop_extra_connected_desktops_and_relay_phones() {
+        val devices = listOf(
+            ConnectedDevice("pc-1", "Log", LinkState.Connected, "LAN · 192.168.1.2:41300"),
+            ConnectedDevice("pc-2", "Work", LinkState.Connected, "Tailscale"),
+            ConnectedDevice("pc-3", "OfflinePC", LinkState.Idle, ""),
+        )
+        val phones = listOf(
+            RelayPhone(id = "phone-2", name = "Marble", viaDesktopId = "pc-1", viaDesktopName = "Log"),
+        )
+        val list = buildShareDestinations(
+            primaryDesktopId = "pc-1",
+            primaryDesktopName = "Log",
+            primaryConnected = true,
+            devices = devices,
+            relayPhones = phones,
+        )
+        assertEquals(3, list.size)
+        assertEquals("Log", list[0].name)
+        assertEquals(false, list[0].isPhone)
+        assertEquals("Computer · LAN · 192.168.1.2", list[0].detail)
+        assertEquals("Work", list[1].name)
+        assertEquals(false, list[1].isPhone)
+        assertEquals("Computer · Tailscale", list[1].detail)
+        assertEquals("Marble", list[2].name)
+        assertEquals(true, list[2].isPhone)
+        assertEquals("phone-2", list[2].relayTargetPeerId)
+        assertEquals("Phone · via Log", list[2].detail)
+    }
+
+    @Test fun share_payload_summary_formats_single_multi_and_capped_batches() {
+        assertEquals("song.flac · 40.4 MB", sharePayloadSummary(1, 1, "song.flac", 42_362_470L))
+        assertEquals("1 file", sharePayloadSummary(1, 1, null, null))
+        assertEquals("3 files", sharePayloadSummary(3, 3, null, null))
+        assertEquals("First 16 of 20 files", sharePayloadSummary(20, 16, null, null))
+    }
 }

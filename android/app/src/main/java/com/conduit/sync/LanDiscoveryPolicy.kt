@@ -85,6 +85,59 @@ internal object LanDiscoveryPolicy {
         return (bytes[0].toInt() and 255) == 198 && (bytes[1].toInt() and 255) in 18..19
     }
 
+    /** Tailscale / CGNAT IPv4 range (100.64.0.0/10). */
+    fun isTailscaleIpv4(address: InetAddress?): Boolean {
+        val v4 = address as? Inet4Address ?: return false
+        val bytes = v4.address
+        return (bytes[0].toInt() and 255) == 100 && ((bytes[1].toInt() and 255) and 0xC0) == 64
+    }
+
+    /* Clean user-facing route label for a direct socket target. */
+    fun routeLabel(address: InetSocketAddress): String {
+        val ip = address.address
+        if (ip != null && ip.isLoopbackAddress) return "USB"
+        if (isTailscaleIpv4(ip)) return "Tailscale"
+        return "LAN"
+    }
+
+    /**
+     * Cross-subnet private IPv4 target reachable over an active physical LAN/hotspot interface
+     * (e.g. Wi-Fi hotspot 10.131.251.0/24 routed to USB tether 10.194.208.0/24 without Tailscale).
+     */
+    fun crossSubnetLanTarget(
+        hint: String?,
+        subnets: List<Subnet>,
+    ): InetSocketAddress? {
+        val local = subnets.filter { it.address is Inet4Address && it.prefixLength in 1..32 }
+        if (local.isEmpty()) return null
+        for (candidate in parseHintCandidates(hint)) {
+            val address = candidate.address as? Inet4Address ?: continue
+            if (!address.isSiteLocalAddress) continue
+            if (local.any { it.address == address }) continue
+            if (local.none { onLinkHost(address, it) }) return candidate
+        }
+        return null
+    }
+
+    /**
+     * Direct Tailscale (100.64.0.0/10) target when the desktop advertised its Tailscale IP and
+     * the Android kernel routes it through a local 100.64.0.0/10 Tailscale address.
+     */
+    fun tailscaleTarget(
+        hint: String?,
+        routeLocalAddress: (Inet4Address, Int) -> Inet4Address? = ::udpRouteLocalIpv4,
+    ): InetSocketAddress? {
+        for (candidate in parseHintCandidates(hint)) {
+            val target = candidate.address as? Inet4Address ?: continue
+            if (!isTailscaleIpv4(target)) continue
+            val local = routeLocalAddress(target, candidate.port) ?: continue
+            if (isTailscaleIpv4(local) && local != target) {
+                return candidate
+            }
+        }
+        return null
+    }
+
     private fun onLinkHost(address: Inet4Address, subnet: Subnet): Boolean {
         val mask = (0xffff_ffffL shl (32 - subnet.prefixLength)) and 0xffff_ffffL
         val candidate = ipv4(address)
