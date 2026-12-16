@@ -68,6 +68,9 @@ private val EXACT_ZH: Map<String, String> = mapOf(
     "Pair PC" to "配对电脑",
     "Pair a PC" to "配对电脑",
     "Pair another PC" to "配对更多电脑",
+    "Pair another phone" to "配对另一台手机",
+    "Pair phone directly" to "直接配对手机",
+    "Scan this QR code or enter the six-digit code on the other phone. Direct phone sync works over LAN, Tailscale, or Relay without a PC." to "在另一台手机上扫描此二维码或输入 6 位配对码。手机间可通过局域网、Tailscale 或中继直连同步，无需电脑在线。",
     "Scan QR" to "扫码配对",
     "Scan QR code" to "扫描二维码",
     "Enter code" to "输入配对码",
@@ -184,6 +187,9 @@ private fun dynamicZh(s: String): String? {
     if (s.startsWith("Phone · via ")) {
         val rest = s.removePrefix("Phone · via ")
         return "手机 · 经由 " + rest.replace(" · Offline", " · 离线")
+    }
+    if (s.startsWith("Phone · ")) {
+        return "手机 · " + translateRouteFragment(s.removePrefix("Phone · "))
     }
     if (s.startsWith("Online · ")) {
         return "在线 · " + translateRouteFragment(s.removePrefix("Online · "))

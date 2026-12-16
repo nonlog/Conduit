@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.Binder
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
@@ -27,6 +28,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+internal object SuiWorkerRecoveryPolicy {
+    val BACKOFF_MS = longArrayOf(2_000L, 5_000L, 15_000L, 30_000L, 60_000L)
+    const val HEALTHY_UPTIME_MS = 10_000L
+
+    fun nextDelayMs(consecutiveFailures: Int): Long =
+        BACKOFF_MS[consecutiveFailures.coerceIn(0, BACKOFF_MS.lastIndex)]
+
+    fun shouldResetBackoff(readyAtMs: Long, endedAtMs: Long): Boolean =
+        readyAtMs > 0L && (endedAtMs - readyAtMs) >= HEALTHY_UPTIME_MS
+}
+
 internal object SuiClipboardBridge {
     private const val TAG = "conduit.clip.sui"
     private const val LISTENER_DESCRIPTOR = "android.content.IOnPrimaryClipChangedListener"
@@ -34,6 +46,7 @@ internal object SuiClipboardBridge {
     private const val SHELL_UID = 2000
 
     private val lock = Any()
+    private val main by lazy { Handler(Looper.getMainLooper()) }
     private val io =
         Executors.newSingleThreadExecutor { r ->
             Thread(r, "conduit-sui-clip").apply { isDaemon = true }
@@ -56,6 +69,41 @@ internal object SuiClipboardBridge {
     @Volatile private var lastEventClip: ClipData? = null
     @Volatile private var lastEventAtMs: Long = 0L
 
+    @Volatile private var desiredListening: Boolean = false
+    @Volatile private var desiredContext: Context? = null
+    @Volatile private var desiredCallback: ((ClipData?) -> Unit)? = null
+    @Volatile private var consecutiveFailures: Int = 0
+    private var binderListenersRegistered: Boolean = false
+    private var pendingRestart: Runnable? = null
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        Log.i(TAG, "Shizuku/Sui binder received; ensuring background clipboard listener is active")
+        consecutiveFailures = 0
+        ensureRunning()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        Log.w(TAG, "Shizuku/Sui binder died; clearing cached direct proxy")
+        synchronized(lock) {
+            activeClipboardProxy = null
+            activeListenerProxy = null
+        }
+        if (desiredListening) {
+            scheduleRestart(generation.get(), readyAtMs = 0L)
+        }
+    }
+
+    private fun ensureBinderListenersRegistered() {
+        synchronized(lock) {
+            if (binderListenersRegistered) return
+            runCatching {
+                Shizuku.addBinderReceivedListener(binderReceivedListener)
+                Shizuku.addBinderDeadListener(binderDeadListener)
+                binderListenersRegistered = true
+            }
+        }
+    }
+
     private fun currentUserId(): Int = Process.myUid() / 100_000
 
     private fun suiUid(): Int = runCatching { Shizuku.getUid() }.getOrDefault(-1)
@@ -74,7 +122,7 @@ internal object SuiClipboardBridge {
         SuiHiddenApi.ensureExempted()
         val raw = runCatching { SystemServiceHelper.getSystemService("clipboard") }.getOrNull() ?: return null
         val wrapped = ShizukuBinderWrapper(raw)
-        val stub = Class.forName("android.content.IClipboard\$Stub")
+        val stub = Class.forName("android.content.IClipboard" + '$' + "Stub")
         val asInterface = stub.getMethod("asInterface", IBinder::class.java)
         return asInterface.invoke(null, wrapped)
     }
@@ -193,10 +241,28 @@ internal object SuiClipboardBridge {
         }
     }
 
+    fun isHealthy(): Boolean = synchronized(lock) { shellSessionActive || activeListenerProxy != null }
+
+    fun ensureRunning() {
+        if (!desiredListening) return
+        if (isHealthy()) return
+        val ctx = desiredContext ?: return
+        val cb = desiredCallback ?: return
+        startListening(ctx, cb)
+    }
+
     fun startListening(context: Context, onChanged: (ClipData?) -> Unit): Boolean {
         val appCtx = context.applicationContext
+        desiredContext = appCtx
+        desiredCallback = onChanged
+        desiredListening = true
+        ensureBinderListenersRegistered()
+        cancelPendingRestart()
         ElevatedMode.ensureSuiInitialized(appCtx)
-        if (!ElevatedMode.hasSuiOrShizukuPermission(appCtx)) return false
+        if (!ElevatedMode.hasSuiOrShizukuPermission(appCtx)) {
+            scheduleRestart(generation.get(), readyAtMs = 0L)
+            return false
+        }
         if (suiUid() == 0) {
             return startShellWorkerAsync(appCtx, onChanged)
         }
@@ -223,7 +289,7 @@ internal object SuiClipboardBridge {
                         }
                     }
                 }
-            val listenerStub = runCatching { Class.forName("android.content.IOnPrimaryClipChangedListener\$Stub") }.getOrNull() ?: return false
+            val listenerStub = runCatching { Class.forName("android.content.IOnPrimaryClipChangedListener" + '$' + "Stub") }.getOrNull() ?: return false
             val listenerProxy =
                 runCatching { listenerStub.getMethod("asInterface", IBinder::class.java).invoke(null, localBinder) }
                     .getOrNull() ?: return false
@@ -233,13 +299,14 @@ internal object SuiClipboardBridge {
                     runCatching {
                         invokeListenerMethod(proxy, "addPrimaryClipChangedListener", listenerProxy, pkg, userId)
                     }.onFailure { err ->
-                        Log.w(TAG, "addPrimaryClipChangedListener failed for pkg=$pkg: ${(err.cause ?: err).message}")
+                        Log.w(TAG, "addPrimaryClipChangedListener failed for pkg=" + pkg + ": " + (err.cause ?: err).message)
                     }.getOrDefault(false)
                 if (ok) {
                     activeClipboardProxy = proxy
                     activeListenerProxy = listenerProxy
                     activeCallingPackage = pkg
-                    Log.i(TAG, "Shizuku direct background clipboard listener active (pkg=$pkg, userId=$userId)")
+                    consecutiveFailures = 0
+                    Log.i(TAG, "Shizuku direct background clipboard listener active (pkg=" + pkg + ", userId=" + userId + ")")
                     return true
                 }
             }
@@ -268,13 +335,13 @@ internal object SuiClipboardBridge {
     }
 
     private fun runShellWorkerSession(appCtx: Context, gen: Long, onChanged: (ClipData?) -> Unit) {
-        val socketName = "conduit_clip_${randomHex(12)}"
+        val socketName = "conduit_clip_" + randomHex(12)
         val authToken = randomHex(16)
         val userId = currentUserId()
         val server =
             runCatching { LocalServerSocket(socketName) }.getOrElse { err ->
-                Log.w(TAG, "Could not open abstract LocalServerSocket: ${err.message}")
-                clearShellSession(gen)
+                Log.w(TAG, "Could not open abstract LocalServerSocket: " + err.message)
+                clearShellSessionAndRecover(gen, 0L)
                 return
             }
         synchronized(lock) {
@@ -303,40 +370,40 @@ internal object SuiClipboardBridge {
         val (launched, launchDetail) =
             ElevatedMode.startShellClipboardLauncherBlocking(appCtx, socketName, authToken, userId)
         if (!launched || generation.get() != gen) {
-            Log.w(TAG, "Failed to launch uid 2000 clipboard worker: $launchDetail")
+            Log.w(TAG, "Failed to launch uid 2000 clipboard worker: " + launchDetail)
             runCatching { server.close() }
-            clearShellSession(gen)
+            clearShellSessionAndRecover(gen, 0L)
             return
         }
 
         if (!acceptLatch.await(10L, TimeUnit.SECONDS)) {
             Log.w(TAG, "Timed out waiting for uid 2000 clipboard worker connection")
             runCatching { server.close() }
-            clearShellSession(gen)
+            clearShellSessionAndRecover(gen, 0L)
             return
         }
         val client = acceptedRef.get()
         if (client == null || generation.get() != gen) {
             runCatching { client?.close() }
-            clearShellSession(gen)
+            clearShellSessionAndRecover(gen, 0L)
             return
         }
 
         val peerUid = runCatching { client.peerCredentials?.uid }.getOrDefault(-1)
         if (peerUid != SHELL_UID) {
-            Log.w(TAG, "Rejected clipboard worker with unexpected peer uid=$peerUid")
+            Log.w(TAG, "Rejected clipboard worker with unexpected peer uid=" + peerUid)
             runCatching { client.close() }
-            clearShellSession(gen)
+            clearShellSessionAndRecover(gen, 0L)
             return
         }
 
         val reader = BufferedReader(InputStreamReader(client.inputStream, StandardCharsets.UTF_8))
         val writer = BufferedWriter(OutputStreamWriter(client.outputStream, StandardCharsets.UTF_8))
         val hello = runCatching { reader.readLine() }.getOrNull()
-        if (hello != "HELLO $authToken") {
+        if (hello != "HELLO " + authToken) {
             Log.w(TAG, "Rejected clipboard worker with invalid handshake")
             runCatching { client.close() }
-            clearShellSession(gen)
+            clearShellSessionAndRecover(gen, 0L)
             return
         }
 
@@ -350,15 +417,18 @@ internal object SuiClipboardBridge {
         }
 
         val readerThread = Thread({
+            var readyAtMs = 0L
             try {
                 while (generation.get() == gen) {
                     val line = reader.readLine() ?: break
                     when {
                         line == "READY" -> {
-                            Log.i(TAG, "Zygisk-Sui uid 2000 background clipboard listener active (pkg=com.android.shell, userId=$userId)")
+                            readyAtMs = SystemClock.elapsedRealtime()
+                            consecutiveFailures = 0
+                            Log.i(TAG, "Zygisk-Sui uid 2000 background clipboard listener active (pkg=com.android.shell, userId=" + userId + ")")
                         }
                         line.startsWith("ERROR ") -> {
-                            Log.w(TAG, "uid 2000 clipboard worker error: ${line.removePrefix("ERROR ")}")
+                            Log.w(TAG, "uid 2000 clipboard worker error: " + line.removePrefix("ERROR "))
                             break
                         }
                         line.startsWith("EVENT ") -> {
@@ -382,25 +452,63 @@ internal object SuiClipboardBridge {
             } finally {
                 runCatching { client.close() }
                 synchronized(pendingReadLock) { pendingReadLatch?.countDown() }
-                clearShellSession(gen)
+                clearShellSessionAndRecover(gen, readyAtMs)
             }
         }, "conduit-sui-clip-read")
         readerThread.isDaemon = true
         readerThread.start()
     }
 
-    private fun clearShellSession(gen: Long) {
+    private fun clearShellSessionAndRecover(gen: Long, readyAtMs: Long) {
+        val shouldRecover: Boolean
         synchronized(lock) {
             if (generation.get() == gen) {
                 shellSessionActive = false
                 shellServer = null
                 shellClient = null
                 shellWriter = null
+                shouldRecover = desiredListening
+            } else {
+                shouldRecover = false
             }
+        }
+        if (shouldRecover) {
+            scheduleRestart(gen, readyAtMs)
+        }
+    }
+
+    private fun scheduleRestart(expectedGen: Long, readyAtMs: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (SuiWorkerRecoveryPolicy.shouldResetBackoff(readyAtMs, now)) {
+            consecutiveFailures = 0
+        }
+        val delay = SuiWorkerRecoveryPolicy.nextDelayMs(consecutiveFailures)
+        consecutiveFailures += 1
+        val attempt = consecutiveFailures
+        synchronized(lock) {
+            pendingRestart?.let { main.removeCallbacks(it) }
+            val task = Runnable {
+                if (!desiredListening || generation.get() != expectedGen) return@Runnable
+                ensureRunning()
+            }
+            pendingRestart = task
+            Log.w(TAG, "background clipboard worker stopped unexpectedly; restarting in " + delay + "ms (attempt " + attempt + ")")
+            main.postDelayed(task, delay)
+        }
+    }
+
+    private fun cancelPendingRestart() {
+        synchronized(lock) {
+            pendingRestart?.let { main.removeCallbacks(it) }
+            pendingRestart = null
         }
     }
 
     fun stopListening() {
+        desiredListening = false
+        desiredCallback = null
+        consecutiveFailures = 0
+        cancelPendingRestart()
         generation.incrementAndGet()
         val proxy: Any?
         val listener: Any?

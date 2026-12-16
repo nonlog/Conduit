@@ -113,6 +113,11 @@ internal fun desktopShareDetail(device: ConnectedDevice?, connected: Boolean): S
     return if (route.isNotEmpty()) "Computer · $route" else "Computer · Connected"
 }
 
+internal fun phoneShareDetail(device: ConnectedDevice): String {
+    val route = cleanRouteLabel(device.path)
+    return if (route.isNotEmpty()) "Phone · $route" else "Phone · Direct"
+}
+
 internal fun buildShareDestinations(
     primaryDesktopId: String,
     primaryDesktopName: String,
@@ -122,19 +127,21 @@ internal fun buildShareDestinations(
 ): List<ShareDestination> {
     val result = ArrayList<ShareDestination>(1 + devices.size + relayPhones.size)
     val primaryDevice = devices.firstOrNull { it.id == primaryDesktopId }
-    result.add(
-        ShareDestination(
-            id = "desktop:$primaryDesktopId",
-            name = primaryDesktopName,
-            desktopId = primaryDesktopId,
-            relayTargetPeerId = null,
-            isPhone = false,
-            online = primaryConnected,
-            detail = desktopShareDetail(primaryDevice, primaryConnected),
-        ),
-    )
+    if (primaryDesktopId.isNotBlank() && primaryDevice?.isPhone != true) {
+        result.add(
+            ShareDestination(
+                id = "desktop:$primaryDesktopId",
+                name = primaryDesktopName,
+                desktopId = primaryDesktopId,
+                relayTargetPeerId = null,
+                isPhone = false,
+                online = primaryConnected,
+                detail = desktopShareDetail(primaryDevice, primaryConnected),
+            ),
+        )
+    }
     devices
-        .filter { it.id != primaryDesktopId && it.state == LinkState.Connected }
+        .filter { !it.isPhone && it.id != primaryDesktopId && it.state == LinkState.Connected }
         .forEach { desktop ->
             result.add(
                 ShareDestination(
@@ -148,20 +155,39 @@ internal fun buildShareDestinations(
                 ),
             )
         }
-    relayPhones.forEach { phone ->
-        result.add(
-            ShareDestination(
-                id = "phone:${phone.viaDesktopId}:${phone.id}",
-                name = phone.name.ifBlank { "Phone" },
-                desktopId = phone.viaDesktopId,
-                relayTargetPeerId = phone.id,
-                isPhone = true,
-                online = true,
-                detail = "Phone · via ${phone.viaDesktopName}",
-                viaDesktopName = phone.viaDesktopName,
-            ),
-        )
-    }
+    val directPhoneIds = HashSet<String>()
+    devices
+        .filter { it.isPhone && it.state == LinkState.Connected }
+        .forEach { phone ->
+            directPhoneIds.add(phone.id)
+            result.add(
+                ShareDestination(
+                    id = "phone:direct:${phone.id}",
+                    name = phone.name.ifBlank { "Phone" },
+                    desktopId = phone.id,
+                    relayTargetPeerId = null,
+                    isPhone = true,
+                    online = true,
+                    detail = phoneShareDetail(phone),
+                ),
+            )
+        }
+    relayPhones
+        .filterNot { it.id in directPhoneIds }
+        .forEach { phone ->
+            result.add(
+                ShareDestination(
+                    id = "phone:${phone.viaDesktopId}:${phone.id}",
+                    name = phone.name.ifBlank { "Phone" },
+                    desktopId = phone.viaDesktopId,
+                    relayTargetPeerId = phone.id,
+                    isPhone = true,
+                    online = true,
+                    detail = "Phone · via ${phone.viaDesktopName}",
+                    viaDesktopName = phone.viaDesktopName,
+                ),
+            )
+        }
     return result
 }
 
@@ -301,7 +327,8 @@ class ShareActivity : ComponentActivity() {
                 }
                 val explicitRelayTarget = intent.getStringExtra(EXTRA_TARGET_PEER_ID)?.trim()?.takeIf(String::isNotEmpty)
                 val relayPhones = LinkStatus.relayPhones
-                if (explicitTarget == null && explicitRelayTarget == null && relayPhones.isNotEmpty()) {
+                val hasMultipleTargets = relayPhones.isNotEmpty() || LinkStatus.devices.count { it.state == LinkState.Connected } > 1
+                if (explicitTarget == null && explicitRelayTarget == null && hasMultipleTargets) {
                     val destinations = buildShareDestinations(
                         primaryDesktopId = target,
                         primaryDesktopName = peer,

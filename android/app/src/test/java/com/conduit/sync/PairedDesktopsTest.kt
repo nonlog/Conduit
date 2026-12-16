@@ -145,4 +145,36 @@ class PairedDesktopsTest {
         PairedDesktops.setEnabled(dir, work, true)
         assertEquals(listOf(true, true), PairedDesktops.list(dir).map { it.enabled })
     }
+
+    @Test
+    fun phonePeersRoundTripAndNeverOverwriteDesktopLegacyPeer() = withDir { dir ->
+        val phone = "p".repeat(ID_LEN)
+        PairedDesktops.remember(dir, phone, isPhone = true)
+        PairedDesktops.rename(dir, phone, "Marble")
+        assertEquals(null, Identity.peer(dir))
+        val pOnly = PairedDesktops.list(dir).single()
+        assertTrue(pOnly.isPhone)
+        assertFalse(pOnly.notificationsEnabled)
+        assertTrue(pOnly.clipboardEnabled)
+        assertEquals("Marble", pOnly.name)
+        PairedDesktops.remember(dir, home)
+        assertEquals(home, Identity.peer(dir))
+        PairedDesktops.remove(dir, home)
+        assertEquals(null, Identity.peer(dir))
+        assertEquals(listOf(phone), PairedDesktops.list(dir).map { it.id })
+    }
+
+    @Test
+    fun autoEnrolledPhoneRespectsForgottenTombstoneUntilExplicitPair() = withDir { dir ->
+        val local = "l".repeat(ID_LEN)
+        val phone = "p".repeat(ID_LEN)
+        assertTrue(PairedDesktops.rememberAutoPhone(dir, phone, "Marble", local))
+        assertFalse(PairedDesktops.rememberAutoPhone(dir, phone, "Marble", local))
+        assertFalse(PairedDesktops.rememberAutoPhone(dir, local, "Self", local))
+        PairedDesktops.remove(dir, phone)
+        assertFalse(PairedDesktops.rememberAutoPhone(dir, phone, "Marble", local))
+        PairedDesktops.remember(dir, phone, isPhone = true)
+        assertEquals(listOf(phone), PairedDesktops.list(dir).map { it.id })
+        assertTrue(PairedDesktops.list(dir).single().isPhone)
+    }
 }

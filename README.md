@@ -20,11 +20,11 @@ Conduit takes the opposite approach. It stays strictly event-driven so the backg
 
 ## Features
 
-- **Two-way Clipboard Sync & Desktop History** — Automatically syncs text, images, and copied Explorer files (`Ctrl+C`) between your phone and PC, with a searchable desktop Clipboard history page.
+- **Two-way Clipboard Sync & Desktop History** — Automatically syncs text, images, screenshots, and copied Explorer files (`Ctrl+C`) across paired phones and PCs, with a searchable desktop Clipboard history page.
 - **Notifications → Windows Toasts** — Mirror Android notifications as native Windows toasts, complete with live updates, dismissal sync, notification actions, inline replies, per-app muting, and optional auto-copy of verification codes.
-- **Two-way File Transfer & Expressive Share Sheet** — Send files from Android via the system Share sheet (zero-UI instant send for a single target, or a Material 3 Expressive bottom sheet when choosing across multiple PCs and relayed phones), or from Windows via the per-device File Explorer **Send to phone** submenu and native Windows Share Target.
-- **Multi-PC, Multi-Phone & Phone-to-Phone File Relay** — Pair multiple Windows computers and multiple Android phones, rename devices with custom aliases, and relay files cleanly from one paired phone to another through your Windows desktop.
-- **Photo & Screenshot Capture Toasts** — Newly taken photos and screenshots on your phone pop up as Windows notifications, with optional one-click handoff to Snipping Tool.
+- **Two-way File Transfer & Expressive Share Sheet** — Send files from Android via the system Share sheet (zero-UI instant send for a single target, or a Material 3 Expressive bottom sheet when choosing across multiple PCs and phones), or from Windows via the per-device File Explorer **Send to phone** submenu and native Windows Share Target.
+- **Direct Phone-to-Phone Mesh & Multi-PC Sync** — Pair Android phones directly via QR or 6-digit code to sync clipboard text, screenshots, files, and links over LAN, Tailscale, or Relay without requiring a PC online, while still supporting multi-PC setups and desktop relay fallback.
+- **Photo & Screenshot Capture Sync** — Newly taken photos and screenshots on your phone pop up as Windows notifications (with optional one-click handoff to Snipping Tool) and can sync screenshots directly into another paired phone's clipboard.
 - **Webpage & Link Handoff** — Send links between phone and PC in one tap.
 - **End-to-End Encrypted Transport & Self-Hosted Relay** — Prefers direct LAN via mDNS (`TCP 41112`), Tailscale / cross-subnet LAN, or USB, and falls back to a stateless blind TCP relay (`TCP 41113`) off-LAN. All traffic is encrypted end-to-end with Noise (`Noise_XX_25519_ChaChaPoly_BLAKE2s`). Configure your own self-hosted relay once in Windows Settings and paired Android phones sync it automatically ([Relay Deployment Guide](docs/relay-deployment.md)).
 - **Bilingual UI (English / 简体中文)** — Follows your OS language automatically on both Windows and Android, with instant manual switching in Settings.

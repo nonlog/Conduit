@@ -82,12 +82,16 @@ private const val PEER_NAME_MAX = 64
  */
 private val RELAY_MAGIC = "CDT1".toByteArray()
 private const val RELAY_INITIATOR = '>'.code.toByte()
+private const val RELAY_RESPONDER = '<'.code.toByte()
+private const val RESPONDER_LAN_PING_MS = 60_000
+private const val RESPONDER_RELAY_PING_MS = 240_000
 
-internal fun relayPreamble(rendezvous: String): ByteArray {
+internal fun relayPreamble(rendezvous: String, initiator: Boolean = true): ByteArray {
     require(rendezvous.length == ID_LEN && rendezvous.all(::relayIdChar)) {
         "relay rendezvous id must be $ID_LEN base64url characters"
     }
-    return RELAY_MAGIC + byteArrayOf(RELAY_INITIATOR) + rendezvous.toByteArray(Charsets.US_ASCII)
+    val role = if (initiator) RELAY_INITIATOR else RELAY_RESPONDER
+    return RELAY_MAGIC + byteArrayOf(role) + rendezvous.toByteArray(Charsets.US_ASCII)
 }
 
 private fun relayIdChar(c: Char): Boolean = c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '-' || c == '_'
@@ -224,6 +228,12 @@ class Link(
          */
         fun onPeerName(name: String)
 
+        fun onPeerKind(isPhone: Boolean) {}
+
+        fun localLanHint(): String = ""
+
+        fun verifyPairingProof(remoteId: String, proof: ByteArray): Boolean = true
+
         /** The desktop's cached phone-wallpaper hash. Empty means it has no preview yet. */
         fun onWallpaperHash(hash: ByteArray) {}
 
@@ -297,6 +307,7 @@ class Link(
         val generation: Long,
         val network: Network?,
         val socket: Socket = Socket(),
+        val viaRelay: Boolean = false,
     ) {
         @Volatile var live: WireSession? = null
 
@@ -786,10 +797,36 @@ class Link(
         relay: InetSocketAddress,
         rendezvous: String,
         fallbackIp: String? = null,
-    ) = dial(relay, rendezvous, fallbackIp, null, null)
+        initiator: Boolean = true,
+    ) = dial(relay, rendezvous, fallbackIp, null, null, initiator)
 
     fun connectViaIroh(peerIrohId: String) =
-        dial(InetSocketAddress.createUnresolved("127.0.0.1", 1), null, null, null, peerIrohId)
+        dial(InetSocketAddress.createUnresolved("127.0.0.1", 1), null, null, null, peerIrohId, true)
+
+    fun adoptAcceptedSession(
+        socket: Socket,
+        live: WireSession,
+        viaRelay: Boolean = false,
+    ): Boolean {
+        val owner: Connection
+        synchronized(connectionLock) {
+            if (spent) return false
+            val existing = current
+            if (existing != null && existing.authenticated && !existing.viaRelay && usable(existing)) {
+                return false
+            }
+            if (existing != null && hasActiveFileTransfers) {
+                return false
+            }
+            existing?.let(::stop)
+            owner = Connection(opened.incrementAndGet(), null, socket, viaRelay = viaRelay)
+            owner.live = live
+            current = owner
+            events.onState(LinkState.Discovering, null)
+            Thread({ pumpAdopted(owner, live, viaRelay) }, "conduit-recv").start()
+        }
+        return true
+    }
 
     private fun dial(
         address: InetSocketAddress,
@@ -797,13 +834,14 @@ class Link(
         fallbackIp: String?,
         network: Network?,
         irohPeerId: String?,
+        initiator: Boolean = true,
     ) {
         synchronized(connectionLock) {
             if (spent || current?.socket?.isClosed == false) return
-            val owner = Connection(opened.incrementAndGet(), network)
+            val owner = Connection(opened.incrementAndGet(), network, viaRelay = rendezvous != null || irohPeerId != null)
             current = owner
             events.onState(LinkState.Discovering, null)
-            Thread({ pump(owner, address, rendezvous, fallbackIp, network, irohPeerId) }, "conduit-recv").start()
+            Thread({ pump(owner, address, rendezvous, fallbackIp, network, irohPeerId, initiator) }, "conduit-recv").start()
         }
     }
 
@@ -1008,6 +1046,23 @@ class Link(
         sender.close()
     }
 
+    private fun pumpAdopted(
+        owner: Connection,
+        live: WireSession,
+        viaRelay: Boolean,
+    ) {
+        var established = false
+        try {
+            owner.socket.use { sock ->
+                established = runAuthenticatedSession(owner, sock, live, viaRelay, initiator = false)
+            }
+        } catch (t: Exception) {
+            Log.w(TAG, "session " + owner.generation + " ended: " + t.javaClass.name + ": " + t.message, t)
+        } finally {
+            cleanupSession(owner, established)
+        }
+    }
+
     private fun pump(
         owner: Connection,
         address: InetSocketAddress,
@@ -1015,6 +1070,7 @@ class Link(
         fallbackIp: String?,
         network: Network?,
         irohPeerId: String?,
+        initiator: Boolean = true,
     ) {
         var established = false
         try {
@@ -1036,9 +1092,6 @@ class Link(
                         owner.physicallyBound = true
                     } catch (denied: SocketException) {
                         if (!shouldRetryLanThroughSystemRoute(target, denied)) throw denied
-                        // The VPN disallows bypassing it to choose the physical Wi-Fi. Keep this
-                        // exact LAN target, but let Android/VPN route an ordinary app socket.
-                        // There is no fwmark/source-IP bypass or change to device VPN settings.
                         Log.i(TAG, "VPN denied physical LAN socket binding; trying system-routed LAN")
                     }
                 }
@@ -1054,95 +1107,140 @@ class Link(
                 sock.connect(target, connectTimeout)
                 if (rendezvous != null) {
                     sock.getOutputStream().apply {
-                        write(relayPreamble(rendezvous))
+                        write(relayPreamble(rendezvous, initiator))
                         flush()
                     }
                     if (current === owner) events.onState(LinkState.Waiting, null)
                 }
-                val live = WireSession.handshake(sock.getInputStream(), sock.getOutputStream(), privateKey, initiator = true)
+                val live = WireSession.handshake(sock.getInputStream(), sock.getOutputStream(), privateKey, initiator = initiator)
                 owner.live = live
-                val remoteId = Identity.deviceId(live.peerStatic)
                 val viaRelay = rendezvous != null || irohPeerId != null
-                if (viaRelay) sock.soTimeout = RELAY_READ_DEADLINE_MS
-                val hello =
-                    PairRequest
-                        .newBuilder()
-                        .setDeviceId(localDeviceId)
-                        .setDeviceName(localDeviceName.take(PEER_NAME_MAX))
-                        .setPairing(events.pairingRequested())
-                        .setTransferProtocol(2)
-                        .setDeviceKind(DeviceKind.DEVICE_KIND_PHONE)
-                        .setIrohEndpointId(IrohBridge.endpointId)
-                        .apply {
-                            pairingCodeProvider()?.let { code ->
-                                setPairingProof(
-                                    ByteString.copyFrom(PairingCode.proof(code, localDeviceId, remoteId)),
-                                )
-                            }
-                        }.build()
-                control(owner, priority = true) { it.send(Kind.PAIR_REQUEST, hello.toByteArray()) }
-                val first = live.recv()
-                if (first.kind != Kind.PAIR_REQUEST) throw SecurityException("Desktop did not send pairing hello")
-                val desktopHello = PairRequest.parseFrom(first.payload)
-                if (desktopHello.deviceId.isNotEmpty() && desktopHello.deviceId != remoteId) {
-                    throw SecurityException("Desktop hello does not match its Noise identity")
-                }
-                if (!events.authorizePeer(remoteId, viaRelay, desktopHello.pairing)) {
-                    throw SecurityException("Desktop is not paired; open pairing on both devices")
-                }
-                synchronized(connectionLock) {
-                    if (!usable(owner)) return
-                    owner.transferProtocol = desktopHello.transferProtocol >= 1
-                    owner.transferProtocolVersion = desktopHello.transferProtocol
-                    owner.authenticated = true
-                    events.onPeer(remoteId)
-                    desktopHello.deviceName
-                        .take(PEER_NAME_MAX)
-                        .takeIf { it.isNotBlank() }
-                        ?.let(events::onPeerName)
-                    established = true
-                    events.onState(LinkState.Connected, Identity.fingerprint(live.peerStatic))
-                    events.onWallpaperHash(desktopHello.wallpaperHash.toByteArray())
-                    events.onPeerLanHint(desktopHello.lanHint)
-                    if (desktopHello.irohEndpointId.isNotBlank()) {
-                        events.onPeerIrohId(desktopHello.irohEndpointId)
-                    }
-                    if (desktopHello.relayEndpointsList.isNotEmpty()) {
-                        events.onPeerRelayEndpoints(desktopHello.relayEndpointsList)
-                    }
-                }
-                while (usable(owner)) {
-                    val envelope = live.recv()
-                    if (usable(owner)) {
-                        try {
-                            dispatch(owner, envelope)
-                        } catch (malformed: com.google.protobuf.InvalidProtocolBufferException) {
-                            // The encrypted frame is already consumed. Invalid inner data must not
-                            // break an unrelated transfer or desynchronise the Noise stream.
-                            Log.w(TAG, "malformed ${envelope.kind} payload dropped", malformed)
-                        }
-                    }
-                }
+                established = runAuthenticatedSession(owner, sock, live, viaRelay, initiator)
             }
         } catch (t: Exception) {
-            Log.w(TAG, "session ${owner.generation} ended: ${t.javaClass.name}: ${t.message}", t)
+            Log.w(TAG, "session " + owner.generation + " ended: " + t.javaClass.name + ": " + t.message, t)
         } finally {
-            stop(owner)
-            synchronized(owner.receiveLock) {
-                if (owner.incoming != null) endIncoming(owner, TransferPhase.Failed, "Connection lost")
-                owner.image = null
+            cleanupSession(owner, established)
+        }
+    }
+
+    private fun runAuthenticatedSession(
+        owner: Connection,
+        sock: Socket,
+        live: WireSession,
+        viaRelay: Boolean,
+        initiator: Boolean,
+    ): Boolean {
+        var established = false
+        val remoteId = Identity.deviceId(live.peerStatic)
+        sock.soTimeout =
+            if (initiator) {
+                if (viaRelay) RELAY_READ_DEADLINE_MS else READ_DEADLINE_MS
+            } else {
+                if (viaRelay) RESPONDER_RELAY_PING_MS else RESPONDER_LAN_PING_MS
             }
-            sender.requestMaintenance()
-            owner.live = null
-            synchronized(connectionLock) {
-                if (current === owner) {
-                    current = null
-                    events.onState(LinkState.Idle, null)
-                    if (established && !spent) events.onSessionLost()
+        val localHint = events.localLanHint().trim()
+        val hello =
+            PairRequest
+                .newBuilder()
+                .setDeviceId(localDeviceId)
+                .setDeviceName(localDeviceName.take(PEER_NAME_MAX))
+                .setPairing(events.pairingRequested())
+                .setTransferProtocol(2)
+                .setDeviceKind(DeviceKind.DEVICE_KIND_PHONE)
+                .setIrohEndpointId(IrohBridge.endpointId)
+                .apply {
+                    if (localHint.isNotEmpty()) setLanHint(localHint)
+                    if (initiator) {
+                        pairingCodeProvider()?.let { code ->
+                            setPairingProof(
+                                ByteString.copyFrom(PairingCode.proof(code, localDeviceId, remoteId)),
+                            )
+                        }
+                    }
+                }.build()
+        control(owner, priority = true) { it.send(Kind.PAIR_REQUEST, hello.toByteArray()) }
+        val first = live.recv()
+        if (first.kind != Kind.PAIR_REQUEST) throw SecurityException("Peer did not send pairing hello")
+        val peerHello = PairRequest.parseFrom(first.payload)
+        if (peerHello.deviceId.isNotEmpty() && peerHello.deviceId != remoteId) {
+            throw SecurityException("Peer hello does not match its Noise identity")
+        }
+        if (!initiator && events.pairingRequested()) {
+            if (!events.verifyPairingProof(remoteId, peerHello.pairingProof.toByteArray())) {
+                throw SecurityException("Pairing code proof mismatch")
+            }
+        }
+        if (!events.authorizePeer(remoteId, viaRelay, peerHello.pairing)) {
+            throw SecurityException("Peer is not paired; open pairing on both devices")
+        }
+        val peerIsPhone = peerHello.deviceKind == DeviceKind.DEVICE_KIND_PHONE
+        synchronized(connectionLock) {
+            if (!usable(owner)) return false
+            owner.transferProtocol = peerHello.transferProtocol >= 1
+            owner.transferProtocolVersion = peerHello.transferProtocol
+            owner.authenticated = true
+            events.onPeerKind(peerIsPhone)
+            events.onPeer(remoteId)
+            peerHello.deviceName
+                .take(PEER_NAME_MAX)
+                .takeIf { it.isNotBlank() }
+                ?.let(events::onPeerName)
+            established = true
+            events.onState(LinkState.Connected, Identity.fingerprint(live.peerStatic))
+            if (!peerIsPhone) {
+                events.onWallpaperHash(peerHello.wallpaperHash.toByteArray())
+            }
+            events.onPeerLanHint(peerHello.lanHint)
+            if (peerHello.irohEndpointId.isNotBlank()) {
+                events.onPeerIrohId(peerHello.irohEndpointId)
+            }
+            if (peerHello.relayEndpointsList.isNotEmpty()) {
+                events.onPeerRelayEndpoints(peerHello.relayEndpointsList)
+            }
+        }
+        var awaitingPong = false
+        while (usable(owner)) {
+            val envelope =
+                try {
+                    val frame = live.recv()
+                    awaitingPong = false
+                    frame
+                } catch (timeout: java.net.SocketTimeoutException) {
+                    if (!initiator && !awaitingPong && usable(owner)) {
+                        awaitingPong = true
+                        control(owner, priority = true) { it.send(Kind.PING) }
+                        continue
+                    }
+                    throw timeout
+                }
+            if (usable(owner)) {
+                try {
+                    dispatch(owner, envelope)
+                } catch (malformed: com.google.protobuf.InvalidProtocolBufferException) {
+                    Log.w(TAG, "malformed " + envelope.kind + " payload dropped", malformed)
                 }
             }
-            Log.i(TAG, "session ${owner.generation} closed: opened=${opened.get()} closed=${closed.incrementAndGet()}")
         }
+        return established
+    }
+
+    private fun cleanupSession(owner: Connection, established: Boolean) {
+        stop(owner)
+        synchronized(owner.receiveLock) {
+            if (owner.incoming != null) endIncoming(owner, TransferPhase.Failed, "Connection lost")
+            owner.image = null
+        }
+        sender.requestMaintenance()
+        owner.live = null
+        synchronized(connectionLock) {
+            if (current === owner) {
+                current = null
+                events.onState(LinkState.Idle, null)
+                if (established && !spent) events.onSessionLost()
+            }
+        }
+        Log.i(TAG, "session " + owner.generation + " closed: opened=" + opened.get() + " closed=" + closed.incrementAndGet())
     }
 
     private fun dispatch(

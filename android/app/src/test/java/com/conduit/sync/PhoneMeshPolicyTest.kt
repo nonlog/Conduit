@@ -1,0 +1,172 @@
+package com.conduit.sync
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.InetAddress
+
+class PhoneMeshPolicyTest {
+    private val phoneA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    private val phoneB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+    @Test
+    fun initiatorRoleIsAntisymmetric() {
+        assertNotEquals(
+            PhoneMeshPolicy.isPhoneInitiator(phoneA, phoneB),
+            PhoneMeshPolicy.isPhoneInitiator(phoneB, phoneA),
+        )
+        assertTrue(PhoneMeshPolicy.isPhoneInitiator(phoneB, phoneA))
+        assertFalse(PhoneMeshPolicy.isPhoneInitiator(phoneA, phoneB))
+    }
+
+    @Test
+    fun pairRendezvousIsSymmetricAndValidBase64Url() {
+        val ab = PhoneMeshPolicy.phonePairRendezvous(phoneA, phoneB)
+        val ba = PhoneMeshPolicy.phonePairRendezvous(phoneB, phoneA)
+        assertEquals(ID_LEN, ab.length)
+        assertEquals(ab, ba)
+        assertNotEquals(phoneA, ab)
+        assertNotEquals(phoneB, ab)
+    }
+
+    @Test
+    fun relayPreambleEncodesInitiatorAndResponderRoles() {
+        val rendezvous = PhoneMeshPolicy.phonePairRendezvous(phoneA, phoneB)
+        val init = relayPreamble(rendezvous, initiator = true)
+        val resp = relayPreamble(rendezvous, initiator = false)
+        assertEquals(48, init.size)
+        assertEquals(48, resp.size)
+        assertEquals('>'.code.toByte(), init[4])
+        assertEquals('<'.code.toByte(), resp[4])
+        assertArrayEquals(init.copyOfRange(5, 48), resp.copyOfRange(5, 48))
+    }
+
+    @Test
+    fun autoEnrollRespectsLocalExistingForgottenAndMaxPeers() {
+        assertTrue(
+            PhoneMeshPolicy.shouldAutoEnrollPhone(
+                peerId = phoneB,
+                localId = phoneA,
+                existingIds = emptySet(),
+                forgottenIds = emptySet(),
+                maxPeers = 8,
+            ),
+        )
+        assertFalse(
+            PhoneMeshPolicy.shouldAutoEnrollPhone(
+                peerId = phoneA,
+                localId = phoneA,
+                existingIds = emptySet(),
+                forgottenIds = emptySet(),
+                maxPeers = 8,
+            ),
+        )
+        assertFalse(
+            PhoneMeshPolicy.shouldAutoEnrollPhone(
+                peerId = phoneB,
+                localId = phoneA,
+                existingIds = setOf(phoneB),
+                forgottenIds = emptySet(),
+                maxPeers = 8,
+            ),
+        )
+        assertFalse(
+            PhoneMeshPolicy.shouldAutoEnrollPhone(
+                peerId = phoneB,
+                localId = phoneA,
+                existingIds = emptySet(),
+                forgottenIds = setOf(phoneB),
+                maxPeers = 8,
+            ),
+        )
+        assertFalse(
+            PhoneMeshPolicy.shouldAutoEnrollPhone(
+                peerId = phoneB,
+                localId = phoneA,
+                existingIds = (1..8).map { "X".repeat(42) + it }.toSet(),
+                forgottenIds = emptySet(),
+                maxPeers = 8,
+            ),
+        )
+    }
+
+    @Test
+    fun relayMatrixPreventsPhoneToPhoneForwarding() {
+        assertTrue(PhoneMeshPolicy.shouldRelayClip(originIsPhone = false, targetIsPhone = false))
+        assertTrue(PhoneMeshPolicy.shouldRelayClip(originIsPhone = false, targetIsPhone = true))
+        assertTrue(PhoneMeshPolicy.shouldRelayClip(originIsPhone = true, targetIsPhone = false))
+        assertFalse(PhoneMeshPolicy.shouldRelayClip(originIsPhone = true, targetIsPhone = true))
+    }
+
+    @Test
+    fun textAndImageDedupSuppressBothRemoteAndLocalEchoesWithinWindow() {
+        assertTrue(
+            PhoneMeshPolicy.shouldSuppressIncomingText(
+                normalised = "hello",
+                lastRemoteText = "",
+                lastRemoteAtMs = 0L,
+                lastLocalText = "hello",
+                lastLocalAtMs = 1_000L,
+                nowMs = 3_500L,
+            ),
+        )
+        assertFalse(
+            PhoneMeshPolicy.shouldSuppressIncomingText(
+                normalised = "hello",
+                lastRemoteText = "",
+                lastRemoteAtMs = 0L,
+                lastLocalText = "hello",
+                lastLocalAtMs = 1_000L,
+                nowMs = 5_000L,
+            ),
+        )
+        val bytes = byteArrayOf(1, 2, 3, 4)
+        val digest = PhoneMeshPolicy.imageDigestHex(bytes)
+        assertEquals(64, digest.length)
+        assertTrue(
+            PhoneMeshPolicy.shouldSuppressRecentImage(
+                hash = digest,
+                lastRemoteHash = "",
+                lastRemoteAtMs = 0L,
+                lastLocalHash = digest,
+                lastLocalAtMs = 10_000L,
+                nowMs = 14_000L,
+            ),
+        )
+        assertFalse(
+            PhoneMeshPolicy.shouldSuppressRecentImage(
+                hash = digest,
+                lastRemoteHash = "",
+                lastRemoteAtMs = 0L,
+                lastLocalHash = digest,
+                lastLocalAtMs = 10_000L,
+                nowMs = 16_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun formatLanHintsOrdersLanBeforeTailscaleAndDropsFakeVpn() {
+        val addrs = listOf(
+            InetAddress.getByName("127.0.0.1"),
+            InetAddress.getByName("198.18.0.2"),
+            InetAddress.getByName("169.254.1.9"),
+            InetAddress.getByName("100.92.245.69"),
+            InetAddress.getByName("192.168.1.50"),
+        )
+        assertEquals(
+            "192.168.1.50:41114,100.92.245.69:41114",
+            PhoneMeshPolicy.formatLanHints(addrs, PhoneMeshPolicy.PHONE_LAN_PORT),
+        )
+    }
+
+    @Test
+    fun qrPayloadRoundTripsWithPairingCode() {
+        val code = PhoneMeshPolicy.generatePairingCode()
+        assertTrue(PairingCode.isValid(code))
+        assertEquals(code, PairingCode.fromQrPayload(PhoneMeshPolicy.qrPayload(code)))
+    }
+}

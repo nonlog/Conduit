@@ -41,4 +41,12 @@ class ConduitL10nTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun translatesPhoneDirectRouteAndPairingLabels() {
+        assertEquals("手机 · 局域网", tr(ConduitLang.Zh, "Phone · LAN"))
+        assertEquals("手机 · 直连", tr(ConduitLang.Zh, "Phone · Direct"))
+        assertEquals("配对另一台手机", tr(ConduitLang.Zh, "Pair another phone"))
+        assertEquals("直接配对手机", tr(ConduitLang.Zh, "Pair phone directly"))
+    }
 }

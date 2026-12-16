@@ -33,7 +33,7 @@ pub const MAX_IMAGE: usize = 10 * 1024 * 1024;
 /// wedged and the newest clip is the only one worth keeping anyway. Broadcast rather
 /// than mpsc because the bridge outlives sessions — each session subscribes, and a
 /// clip copied while nothing is connected simply ages out.
-const QUEUE: usize = 4;
+const QUEUE: usize = 16;
 
 /// What one clipboard change carries.
 ///

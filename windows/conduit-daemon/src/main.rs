@@ -2858,17 +2858,19 @@ async fn serve(
                     continue;
             },
             local = clips.recv(), if !heartbeat.awaiting_pong() && data_ready => {
-                let local = match local {
+                let (origin_peer_id, local) = match local {
                     Ok(event) if event.origin_peer_id.as_deref() == Some(remote_id.as_str()) => {
                         continue;
                     }
-                    Ok(event) => Ok(event.clip),
-                    Err(e) => Err(e),
+                    Ok(event) => (event.origin_peer_id, Ok(event.clip)),
+                    Err(e) => (None, Err(e)),
                 };
                 match local {
                     Ok(clip::Clip::Text(text)) => {
-                        let peer_label = desktop_status.peer_name_for(&remote_id);
-                        let _ = clipboard_history.record_text("out", &peer_label, &text);
+                        if origin_peer_id.is_none() {
+                            let peer_label = desktop_status.peer_name_for(&remote_id);
+                            let _ = clipboard_history.record_text("out", &peer_label, &text);
+                        }
                         let clip = pb::ClipText {
                             timestamp_ms: now_ms(),
                             mime: "text/plain".into(),
@@ -2886,8 +2888,10 @@ async fn serve(
                     }
                     Ok(clip::Clip::Image(png)) => {
                         info!(bytes = png.len(), "clip image out");
-                        let peer_label = desktop_status.peer_name_for(&remote_id);
-                        let _ = clipboard_history.record_image("out", &peer_label, png.len(), None);
+                        if origin_peer_id.is_none() {
+                            let peer_label = desktop_status.peer_name_for(&remote_id);
+                            let _ = clipboard_history.record_image("out", &peer_label, png.len(), None);
+                        }
                         // Keep the latest clipboard value behind an image already being sent.
                         match image::Outgoing::new(png) {
                             Ok(image) if outgoing_image.is_none() => outgoing_image = Some(image),
@@ -3358,26 +3362,39 @@ async fn serve(
                 }
                 match assembly.push(&chunk) {
                     Ok(None) => {}
-                    Ok(Some(png)) => {
+                    Ok(Some(raw_bytes)) => {
                         let photo = assembly.is_photo();
                         let screenshot = assembly.is_screenshot();
                         incoming = None;
-                        info!(bytes = png.len(), photo, screenshot, "image complete");
-                        if !photo {
+                        info!(bytes = raw_bytes.len(), photo, screenshot, "image complete");
+                        let relay_to_peers = should_relay_incoming_image(photo, screenshot);
+                        if relay_to_peers {
                             let peer_label = desktop_status.peer_name_for(&remote_id);
                             let label = if screenshot { Some("Screenshot") } else { None };
-                            let _ = clipboard_history.record_image("in", &peer_label, png.len(), label);
+                            let _ = clipboard_history.record_image("in", &peer_label, raw_bytes.len(), label);
                         }
-                        let relayed_png = if !photo { Some(Arc::new(png.clone())) } else { None };
+                        let relay_source = if relay_to_peers { Some(raw_bytes.clone()) } else { None };
                         if let Err(e) = image_jobs.try_send(image::IncomingWork::Image {
-                            bytes: png,
+                            bytes: raw_bytes,
                             photo,
                             screenshot,
                         }) {
                             warn!(error = %e, "image processing queue closed");
                         }
-                        if let Some(png_bytes) = relayed_png {
-                            bridge.relay_from_peer(&remote_id, clip::Clip::Image(png_bytes));
+                        if let Some(relay_bytes) = relay_source {
+                            let bridge_relay = bridge.clone();
+                            let origin = remote_id.clone();
+                            tokio::task::spawn_blocking(move || match image::to_png(&relay_bytes) {
+                                Ok(png) => {
+                                    bridge_relay.relay_from_peer(
+                                        &origin,
+                                        clip::Clip::Image(Arc::new(png.into_owned())),
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "could not transcode incoming image to PNG for peer relay");
+                                }
+                            });
                         }
                     }
                     Err(e) => {
@@ -4666,6 +4683,12 @@ fn fail_send_request(
     request.finish(Err(detail.into()));
 }
 
+/// Clipboard images and phone screenshots are relayed to other connected peers.
+/// Camera photos (`photo == true && !screenshot`) are saved to disk without touching clipboards.
+fn should_relay_incoming_image(photo: bool, screenshot: bool) -> bool {
+    !photo || screenshot
+}
+
 #[cfg(test)]
 mod heartbeat_tests {
     use super::*;
@@ -5103,5 +5126,13 @@ mod peer_tests {
         );
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn incoming_image_relay_policy_includes_screenshots_but_not_camera_photos() {
+        assert!(should_relay_incoming_image(false, false));
+        assert!(should_relay_incoming_image(true, true));
+        assert!(should_relay_incoming_image(false, true));
+        assert!(!should_relay_incoming_image(true, false));
     }
 }

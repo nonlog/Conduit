@@ -83,4 +83,30 @@ class ShareUrlTest {
         assertEquals("3 files", sharePayloadSummary(3, 3, null, null))
         assertEquals("First 16 of 20 files", sharePayloadSummary(20, 16, null, null))
     }
+
+    @Test fun build_share_destinations_prefers_direct_phone_peers_and_deduplicates_relay_phones() {
+        val devices = listOf(
+            ConnectedDevice("phone-2", "Marble", LinkState.Connected, "LAN · 192.168.1.9:41114", isPhone = true),
+            ConnectedDevice("phone-3", "OfflinePhone", LinkState.Idle, "", isPhone = true),
+        )
+        val relay = listOf(
+            RelayPhone(id = "phone-2", name = "Marble", viaDesktopId = "pc-1", viaDesktopName = "Log"),
+            RelayPhone(id = "phone-4", name = "Pixel", viaDesktopId = "pc-1", viaDesktopName = "Log"),
+        )
+        val list = buildShareDestinations(
+            primaryDesktopId = "",
+            primaryDesktopName = "",
+            primaryConnected = false,
+            devices = devices,
+            relayPhones = relay,
+        )
+        assertEquals(2, list.size)
+        assertEquals("Marble", list[0].name)
+        assertEquals(true, list[0].isPhone)
+        assertNull(list[0].relayTargetPeerId)
+        assertEquals("Phone · LAN · 192.168.1.9", list[0].detail)
+        assertEquals("Pixel", list[1].name)
+        assertEquals("phone-4", list[1].relayTargetPeerId)
+        assertEquals("Phone · via Log", list[1].detail)
+    }
 }

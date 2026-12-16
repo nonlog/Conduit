@@ -89,7 +89,7 @@ internal object ElevatedMode {
      * when Android framework / binder classes are absent).
      */
     fun ensureSuiInitialized(context: Context): Boolean {
-        if (suiDetected) return true
+        if (suiDetected && runCatching { Shizuku.pingBinder() }.getOrDefault(false)) return true
         val ok = runCatching { Sui.init(context.packageName) }.getOrDefault(false)
         if (ok) {
             suiDetected = true

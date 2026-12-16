@@ -223,6 +223,8 @@ const val ACTION_BOOT_CONNECT = "com.conduit.sync.BOOT_CONNECT"
 const val ACTION_DISCONNECT = "com.conduit.sync.DISCONNECT"
 const val ACTION_PAIR = "com.conduit.sync.PAIR"
 const val ACTION_CANCEL_PAIR = "com.conduit.sync.CANCEL_PAIR"
+const val ACTION_HOST_PHONE_PAIR = "com.conduit.sync.HOST_PHONE_PAIR"
+const val ACTION_CANCEL_PHONE_PAIR_HOST = "com.conduit.sync.CANCEL_PHONE_PAIR_HOST"
 const val ACTION_FORGET = "com.conduit.sync.FORGET"
 const val EXTRA_PAIRING_CODE = "pairing_code"
 
@@ -252,7 +254,7 @@ const val EXTRA_TARGET_PEER_ID = "target_peer_id"
 internal fun serviceStartMayRedial(
     action: String?,
     connected: Boolean,
-) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_PUSH_CLIP_TEXT && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL && action != ACTION_RELOAD_RELAYS && action != ACTION_RENAME_DEVICE
+) : Boolean = !connected && action != ACTION_SHARE && action != ACTION_CANCEL_TRANSFER && action != ACTION_PAUSE_TRANSFER && action != ACTION_RESUME_TRANSFER && action != ACTION_CLEAR_OFFLINE_QUEUE && action != ACTION_REMOVE_OFFLINE_ITEM && action != ACTION_ACCESSIBILITY_CLIP && action != ACTION_PUSH_CLIP_TEXT && action != ACTION_REFRESH_CAPABILITIES && action != ACTION_PLUGIN_CONTROL && action != ACTION_RELOAD_RELAYS && action != ACTION_RENAME_DEVICE && action != ACTION_HOST_PHONE_PAIR && action != ACTION_CANCEL_PHONE_PAIR_HOST
 
 /** A focused accessibility handoff carrying the exact ClipData Android just allowed us to read. */
 const val ACTION_ACCESSIBILITY_CLIP = "com.conduit.sync.ACCESSIBILITY_CLIP"
@@ -302,14 +304,20 @@ class SyncService : Service() {
         fun connectedLinks(): List<Pair<String, Link>> =
             connectedSnapshot.filter { (_, link) -> link.hasAuthenticatedSession }
 
+        fun desktopLinks(): List<Pair<String, Link>> =
+            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.isPhone != true }
+
         fun notificationLinks(): List<Pair<String, Link>> =
-            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.notificationsEnabled != false }
+            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.isPhone != true && desktopFeaturesSnapshot[id]?.notificationsEnabled != false }
 
         fun clipboardLinks(): List<Pair<String, Link>> =
             connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.clipboardEnabled != false }
 
         fun captureLinks(): List<Pair<String, Link>> =
-            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.capturesEnabled != false }
+            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.isPhone != true && desktopFeaturesSnapshot[id]?.capturesEnabled != false }
+
+        fun phoneCaptureLinks(): List<Pair<String, Link>> =
+            connectedSnapshot.filter { (id, link) -> link.hasAuthenticatedSession && desktopFeaturesSnapshot[id]?.isPhone == true && desktopFeaturesSnapshot[id]?.capturesEnabled != false && desktopFeaturesSnapshot[id]?.clipboardEnabled != false }
 
         fun isClipboardEnabledFor(desktopId: String?): Boolean =
             desktopId == null || desktopFeaturesSnapshot[desktopId]?.clipboardEnabled != false
@@ -317,6 +325,7 @@ class SyncService : Service() {
 
     private lateinit var phonePrivateKey: ByteArray
     private lateinit var companions: CompanionLinks
+    private lateinit var phonePeerListener: PhonePeerListener
     private lateinit var link: Link
     private lateinit var discovery: Discovery
     private lateinit var photos: Photos
@@ -375,6 +384,34 @@ class SyncService : Service() {
     @Volatile private var lastRemoteTextAtMs = 0L
     @Volatile private var lastLocalText = ""
     @Volatile private var lastLocalTextAtMs = 0L
+    @Volatile private var lastLocalImageHash = ""
+    @Volatile private var lastLocalImageAtMs = 0L
+    @Volatile private var lastRemoteImageHash = ""
+    @Volatile private var lastRemoteImageAtMs = 0L
+    @Volatile private var pairingRemoteIsPhone = false
+    @Volatile private var lastPairedPhoneId: String? = null
+    @Volatile private var phonePairHostCode: String? = null
+    @Volatile private var phonePairHostUntilUptimeMs = 0L
+    @Volatile private var phonePairHostLink: Link? = null
+    @Volatile private var hostedPhonePeerId: String? = null
+    private val phonePairHostTimeout = Runnable { cancelPhonePairHost() }
+
+    private fun recordLocalImageHash(bytes: ByteArray) {
+        val hash = PhoneMeshPolicy.imageDigestHex(bytes)
+        if (hash.isNotEmpty()) {
+            lastLocalImageHash = hash
+            lastLocalImageAtMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun phonePairHostActive(): Boolean =
+        phonePairHostUntilUptimeMs > SystemClock.uptimeMillis() && phonePairHostCode != null
+
+    private fun reconcilePhoneListener() {
+        if (destroyed || !::phonePeerListener.isInitialized || !::companions.isInitialized) return
+        val needed = Settings.linkWanted && (companions.needsPhoneListener() || phonePairHostActive())
+        if (needed) phonePeerListener.ensureStarted(physicalLanNetwork()) else phonePeerListener.stop()
+    }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { onLocalClip() }
 
@@ -445,6 +482,7 @@ class SyncService : Service() {
                     notificationsEnabled = peer.notificationsEnabled,
                     clipboardEnabled = peer.clipboardEnabled,
                     capturesEnabled = peer.capturesEnabled,
+                    isPhone = peer.isPhone,
                 )
             }
         val connected = ArrayList<Pair<String, Link>>()
@@ -475,6 +513,7 @@ class SyncService : Service() {
         } else if (previouslyConnected && !pairingActive()) {
             showPairingOrHideOfflineNotification()
         }
+        reconcilePhoneListener()
         LinkTileService.refresh(this)
     }
 
@@ -500,7 +539,23 @@ class SyncService : Service() {
                 )
             }
         if (phones.isEmpty()) desktopRosters.remove(desktopId) else desktopRosters[desktopId] = phones
-        publishRelayPhones()
+        var enrolled = false
+        for (peer in roster.peersList) {
+            if (peer.deviceId.isNotBlank() && peer.deviceId != localDeviceId) {
+                if (PairedDesktops.rememberAutoPhone(filesDir, peer.deviceId, peer.deviceName, localDeviceId)) {
+                    enrolled = true
+                    Log.i(TAG, "auto-enrolled sibling phone ${peer.deviceId.take(8)} (${peer.deviceName})")
+                }
+            }
+        }
+        if (enrolled && ::companions.isInitialized) {
+            companions.reconcile(knownPeer)
+            reconcilePhoneListener()
+            ShareTarget.publishAll(this, Identity.peers(filesDir))
+            publishPeerConnections()
+        } else {
+            publishRelayPhones()
+        }
     }
 
     private fun publishRelayPhones() {
@@ -521,7 +576,7 @@ class SyncService : Service() {
             PeerRoster
                 .newBuilder()
                 .addAllPeers(
-                    LinkStatus.devices.map { device ->
+                    LinkStatus.devices.filter { !it.isPhone }.map { device ->
                         PeerInfo
                             .newBuilder()
                             .setDeviceId(device.id)
@@ -533,7 +588,7 @@ class SyncService : Service() {
                             .build()
                     },
                 ).build()
-        val live = connectedSnapshot
+        val live = desktopLinks()
         rosterSent.keys.retainAll(live.map { it.first }.toSet())
         for ((id, session) in live) {
             val delivered = rosterSent[id]
@@ -628,8 +683,9 @@ class SyncService : Service() {
     /** Wallpaper updates are pushed by Android itself; this one delayed refresh is not polling. */
     private val wallpaperRefresh =
         Runnable {
-            if (destroyed || connectedLinks().isEmpty()) return@Runnable
-            connectedLinks().forEach { (_, session) ->
+            val targets = desktopLinks()
+            if (destroyed || targets.isEmpty()) return@Runnable
+            targets.forEach { (_, session) ->
                 // The event already invalidated the cache. Encode once, reuse for every desktop.
                 session.sendWallpaperPreview(ByteArray(0)) { Wallpapers.preview(this) }
             }
@@ -777,6 +833,7 @@ class SyncService : Service() {
                         link.disconnect()
                     }
                     if (::companions.isInitialized) companions.onPhysicalLanLost(net)
+                    if (::phonePeerListener.isInitialized) phonePeerListener.refreshNsd(physicalLanNetwork())
                 }
             }
         }
@@ -851,6 +908,7 @@ class SyncService : Service() {
                 if (pairingActive()) retryPairing(net) else redial(net)
             }
             if (::companions.isInitialized) companions.onPhysicalLanReady(net, previousAddresses != null)
+            if (::phonePeerListener.isInitialized) phonePeerListener.refreshNsd(physicalLanNetwork())
         }
     }
 
@@ -868,13 +926,16 @@ class SyncService : Service() {
         clipboard = getSystemService(ClipboardManager::class.java)
         connectivity = getSystemService(ConnectivityManager::class.java)
         wallpaperManager = getSystemService(WallpaperManager::class.java)
-        knownPeer = Identity.peer(filesDir)
-        knownPeerName = Identity.peerName(filesDir)
+        val initialPeers = PairedDesktops.list(filesDir)
+        knownPeer = Identity.peer(filesDir)?.takeIf { id -> initialPeers.none { it.id == id && it.isPhone } }
+            ?: initialPeers.firstOrNull { !it.isPhone }?.id
+        knownPeerName = knownPeer?.let { id -> initialPeers.firstOrNull { it.id == id }?.name?.ifBlank { null } }
+            ?: if (knownPeer != null) Identity.peerName(filesDir) else null
         LinkStatus.pairedDeviceId = knownPeer
         LinkStatus.selectedDeviceId = PairedDesktops.selected(filesDir)
         LinkStatus.devices =
-            Identity.peers(filesDir).map { peer ->
-                ConnectedDevice(peer.id, peer.name, LinkState.Idle, "")
+            initialPeers.map { peer ->
+                ConnectedDevice(peer.id, peer.name, LinkState.Idle, "", isPhone = peer.isPhone)
             }
         LinkStatus.peerName = knownPeerName
         LinkStatus.pairing = false
@@ -945,6 +1006,7 @@ class SyncService : Service() {
                                 }
                                 cancelRetry()
                                 main.post {
+                                    if (pairingRemoteIsPhone) return@post
                                     cancelOfflineDemotion()
                                     showLinkedNotification()
                                     maybeRecheckLanAfterRelay()
@@ -1337,6 +1399,13 @@ class SyncService : Service() {
                         main.post { forgetPeer(remote = true) }
                     }
 
+                    override fun onPeerKind(isPhone: Boolean) {
+                        pairingRemoteIsPhone = isPhone
+                    }
+
+                    override fun localLanHint(): String =
+                        if (::phonePeerListener.isInitialized) phonePeerListener.localLanHint() else ""
+
                     override fun onPeer(deviceId: String) = rememberPeer(deviceId)
 
                     override fun onPeerName(name: String) = rememberPeerName(name)
@@ -1349,6 +1418,11 @@ class SyncService : Service() {
                         // Authenticated by the Noise handshake, so an unusable hint is only a
                         // failed dial; every callback replaces the previous address.
                         val normalized = hint.trim().takeIf { it.isNotEmpty() }
+                        val pairedPhone = lastPairedPhoneId
+                        if (pairingRemoteIsPhone && pairedPhone != null) {
+                            if (normalized != null) PairedDesktops.rememberLanHint(filesDir, pairedPhone, normalized)
+                            return
+                        }
                         if (normalized != null) {
                             knownPeer?.let { PairedDesktops.rememberLanHint(filesDir, it, normalized) }
                         }
@@ -1464,8 +1538,27 @@ class SyncService : Service() {
         // A parked Relay socket therefore does not make clipboard, MediaStore or wallpaper changes
         // wake Conduit while the desktop is offline.
         photos = Photos(this) { captureLinks().map { it.second } }
-        screenshots = Screenshots(this) { captureLinks().map { it.second } }
+        screenshots = Screenshots(
+            context = this,
+            links = { captureLinks().map { it.second } },
+            phoneLinks = { phoneCaptureLinks().map { it.second } },
+            onPayloadReady = ::recordLocalImageHash,
+        )
         activeLink = null
+        phonePeerListener = PhonePeerListener(
+            context = this,
+            privateKey = phonePrivateKey,
+            localId = localDeviceId,
+            onAccepted = { remoteId, sock, live ->
+                if (::companions.isInitialized && companions.adoptIncomingPhoneSocket(remoteId, sock, live)) {
+                    true
+                } else if (phonePairHostActive()) {
+                    phonePairHostLink?.adoptAcceptedSession(sock, live, viaRelay = false) == true
+                } else {
+                    false
+                }
+            },
+        )
         companions =
             CompanionLinks(
                 context = this,
@@ -1475,6 +1568,7 @@ class SyncService : Service() {
                 lanNetwork = { physicalLanNetwork() },
                 relayEndpoints = { relayEndpoints },
                 networkAvailable = { networkUp },
+                localLanHint = { phonePeerListener.localLanHint() },
                 onChange = { publishPeerConnections() },
                 onIncomingText = { id, text -> onRemoteText(text, id) },
                 onIncomingImage = { id, png, photo, screenshot ->
@@ -1516,10 +1610,12 @@ class SyncService : Service() {
                 },
                 onPeerConnected = { peerId, peerLink ->
                     flushOfflineQueue(peerId, peerLink)
-                    sendBatterySnapshot(peerLink, force = true)
-                    queueIo.execute {
-                        if (!destroyed) {
-                            peerLink.sendCapabilityManifest(PluginBoundary.buildManifest(this))
+                    if (desktopFeaturesSnapshot[peerId]?.isPhone != true) {
+                        sendBatterySnapshot(peerLink, force = true)
+                        queueIo.execute {
+                            if (!destroyed) {
+                                peerLink.sendCapabilityManifest(PluginBoundary.buildManifest(this))
+                            }
                         }
                     }
                 },
@@ -1537,6 +1633,7 @@ class SyncService : Service() {
                     }
                 },
                 onPeerRoster = { peerId, roster -> main.post { if (!destroyed) updateDesktopRoster(peerId, roster) } },
+                onPeerKind = { peerId, isPhone -> PairedDesktops.setIsPhone(filesDir, peerId, isPhone) },
                 resolveHintTarget = { hint, net -> resolveDirectHintTarget(hint, net) },
             )
         companions.reconcile(knownPeer)
@@ -1565,6 +1662,7 @@ class SyncService : Service() {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(tetherReceiver, IntentFilter(ACTION_TETHER_STATE_CHANGED))
         }
+        reconcilePhoneListener()
         if (Settings.linkWanted) companions.reconnectAll()
     }
 
@@ -1583,7 +1681,7 @@ class SyncService : Service() {
                 if (destroyed || !Settings.linkWanted) return
                 val snap = BatteryReporter.parseIntent(intent) ?: return
                 if (!BatteryReporter.shouldReport(lastReportedBattery, snap)) return
-                val live = connectedLinks()
+                val live = desktopLinks()
                 if (live.isEmpty()) return
                 lastReportedBattery = snap
                 live.forEach { (_, peerLink) ->
@@ -1702,6 +1800,12 @@ class SyncService : Service() {
                 return START_STICKY
             }
 
+            ACTION_CANCEL_PHONE_PAIR_HOST -> {
+                cancelPhonePairHost()
+                if (!Settings.linkWanted && !hasAnyEnabledPeer()) stopSelf()
+                return if (Settings.linkWanted) START_STICKY else START_NOT_STICKY
+            }
+
             ACTION_SELECT_DEVICE -> {
                 intent.getStringExtra(EXTRA_PEER_ID)?.let { id ->
                     runCatching { PairedDesktops.choose(filesDir, id) }
@@ -1806,6 +1910,10 @@ class SyncService : Service() {
                 beginPairing(intent?.getStringExtra(EXTRA_PAIRING_CODE))
             }
 
+            intent?.action == ACTION_HOST_PHONE_PAIR -> {
+                beginPhonePairHost()
+            }
+
             intent?.action == ACTION_ACCESSIBILITY_CLIP -> {
                 onAccessibilityClip(intent)
             }
@@ -1854,7 +1962,7 @@ class SyncService : Service() {
                 queueIo.execute {
                     if (!destroyed) {
                         val manifest = PluginBoundary.buildManifest(this)
-                        connectedLinks().forEach { (_, peerLink) ->
+                        desktopLinks().forEach { (_, peerLink) ->
                             peerLink.sendCapabilityManifest(manifest)
                         }
                     }
@@ -1881,7 +1989,7 @@ class SyncService : Service() {
                                         .setTimestampMs(System.currentTimeMillis())
                                         .build()
                                 val manifest = PluginBoundary.buildManifest(this)
-                                connectedLinks().forEach { (_, peerLink) ->
+                                desktopLinks().forEach { (_, peerLink) ->
                                     peerLink.sendPluginControl(reply)
                                     peerLink.sendCapabilityManifest(manifest)
                                 }
@@ -1896,7 +2004,7 @@ class SyncService : Service() {
                                         .setTimestampMs(System.currentTimeMillis())
                                         .build()
                                 val manifest = PluginBoundary.buildManifest(this)
-                                connectedLinks().forEach { (_, peerLink) ->
+                                desktopLinks().forEach { (_, peerLink) ->
                                     peerLink.sendPluginControl(ctrl)
                                     peerLink.sendCapabilityManifest(manifest)
                                 }
@@ -1996,12 +2104,15 @@ class SyncService : Service() {
         main.removeCallbacks(detachedLinkNotificationCancel)
         main.removeCallbacks(pairingTimeout)
         main.removeCallbacks(pairingRetry)
+        main.removeCallbacks(phonePairHostTimeout)
         main.removeCallbacks(wallpaperRefresh)
         if (::wallpaperManager.isInitialized) wallpaperManager.removeOnColorsChangedListener(wallpaperListener)
         // Cleared next, so the notification relay stops handing frames to a link that
         // is being torn down.
         activeLink = null
         connectedSnapshot = emptyList()
+        cancelPhonePairHost()
+        if (::phonePeerListener.isInitialized) phonePeerListener.stop()
         companions.close()
         ClipboardAccessibilityService.setLinkActive(false)
         setSyncObserversActive(false)
@@ -2039,7 +2150,7 @@ class SyncService : Service() {
      * Returns true when it did that and already stopped the service.
      */
     private fun pauseIfNothingEnabled(): Boolean {
-        if (!Settings.linkWanted || pairingActive()) return false
+        if (!Settings.linkWanted || pairingActive() || phonePairHostActive()) return false
         val peers = PairedDesktops.list(filesDir)
         if (peers.any { it.enabled }) return false
         Log.i(TAG, "no enabled computer and no pairing window; stopping all idle work")
@@ -2049,6 +2160,7 @@ class SyncService : Service() {
         discovery.stop()
         clearRelayPlan()
         link.disconnect()
+        if (::phonePeerListener.isInitialized) phonePeerListener.stop()
         if (::companions.isInitialized) {
             companions.stopSockets()
             companions.reconcile(knownPeer)
@@ -2196,6 +2308,8 @@ class SyncService : Service() {
         discovery.stop()
         clearRelayPlan()
         link.disconnect()
+        cancelPhonePairHost()
+        if (::phonePeerListener.isInitialized) phonePeerListener.stop()
         if (::companions.isInitialized) companions.stopSockets()
         hideAllTransferNotifications()
         FileTransfers.failActive("Link stopped")
@@ -2593,6 +2707,8 @@ class SyncService : Service() {
         pairingUntilUptimeMs = SystemClock.uptimeMillis() + PAIRING_WINDOW_MS
         pairingRendezvous = normalized.takeIf(String::isNotEmpty)?.let(PairingCode::rendezvous)
         pairingCode = normalized.takeIf(String::isNotEmpty)
+        pairingRemoteIsPhone = false
+        lastPairedPhoneId = null
         LinkStatus.pairing = true
         LinkStatus.state = LinkState.Pairing
         LinkStatus.path = if (pairingRendezvous != null) "Pairing · Relay" else "LAN · Pairing"
@@ -2652,6 +2768,7 @@ class SyncService : Service() {
         if (!pairingActive()) return
         pairingUntilUptimeMs = 0L
         pairingRendezvous = null
+        pairingCode = null
         LinkStatus.pairing = false
         main.removeCallbacks(pairingTimeout)
         main.removeCallbacks(pairingRetry)
@@ -2663,6 +2780,107 @@ class SyncService : Service() {
         if (resumeOldPeer && knownPeer != null && Settings.linkWanted && networkUp) {
             redial()
         }
+    }
+
+    private fun beginPhonePairHost() {
+        if (PairedDesktops.list(filesDir).size >= PairedDesktops.MAX_PEERS) {
+            android.widget.Toast.makeText(
+                this,
+                "Maximum ${PairedDesktops.MAX_PEERS} devices paired; forget one to add another",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        cancelPhonePairHost()
+        Settings.linkWanted = true
+        val code = PhoneMeshPolicy.generatePairingCode()
+        phonePairHostCode = code
+        hostedPhonePeerId = null
+        phonePairHostUntilUptimeMs = SystemClock.uptimeMillis() + PAIRING_WINDOW_MS
+        LinkStatus.phonePairHostCode = code
+        main.removeCallbacks(phonePairHostTimeout)
+        main.postDelayed(phonePairHostTimeout, PAIRING_WINDOW_MS)
+        reconcilePhoneListener()
+        val hostLink = Link(
+            phonePrivateKey,
+            localDeviceId,
+            localDeviceName,
+            object : Link.Events {
+                override fun onState(state: LinkState, peer: String?) {
+                    if (state == LinkState.Connected) {
+                        main.postDelayed({
+                            if (destroyed) return@postDelayed
+                            cancelPhonePairHost()
+                            if (::companions.isInitialized) companions.reconcile(knownPeer)
+                            reconcilePhoneListener()
+                            ShareTarget.publishAll(this@SyncService, Identity.peers(filesDir))
+                            publishPeerConnections()
+                        }, 150L)
+                    }
+                }
+                override fun onText(text: String) = Unit
+                override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean) = Unit
+                override fun onTransfer(transfer: FileTransfer) = Unit
+                override fun onSendRejected(reason: String) = Unit
+                override fun authorizePeer(deviceId: String, viaRelay: Boolean, remotePairing: Boolean): Boolean {
+                    if (!phonePairHostActive() || !remotePairing || deviceId == localDeviceId) return false
+                    val trusted = PairedDesktops.list(filesDir)
+                    return trusted.size < PairedDesktops.MAX_PEERS || trusted.any { it.id == deviceId }
+                }
+                override fun verifyPairingProof(remoteId: String, proof: ByteArray): Boolean {
+                    val activeCode = phonePairHostCode ?: return false
+                    if (!phonePairHostActive() || proof.size != 32) return false
+                    val expected = PairingCode.proof(activeCode, remoteId, localDeviceId)
+                    return java.security.MessageDigest.isEqual(proof, expected)
+                }
+                override fun pairingRequested(): Boolean = phonePairHostActive()
+                override fun localLanHint(): String =
+                    if (::phonePeerListener.isInitialized) phonePeerListener.localLanHint() else ""
+                override fun onPeer(deviceId: String) {
+                    hostedPhonePeerId = deviceId
+                    runCatching { PairedDesktops.remember(filesDir, deviceId, isPhone = true, makePrimary = false) }
+                        .onSuccess { Log.i(TAG, "paired phone peer ${deviceId.take(8)} as host") }
+                        .onFailure { Log.e(TAG, "could not persist hosted phone pairing", it) }
+                }
+                override fun onPeerName(name: String) {
+                    hostedPhonePeerId?.let { PairedDesktops.rename(filesDir, it, name) }
+                }
+                override fun onPeerLanHint(hint: String) {
+                    val normalized = hint.trim().takeIf { it.isNotEmpty() } ?: return
+                    hostedPhonePeerId?.let { PairedDesktops.rememberLanHint(filesDir, it, normalized) }
+                }
+                override fun onPeerForgotten() = Unit
+                override fun onSessionLost() = Unit
+            },
+            openIncomingFile = { offer -> Files.Incoming.begin(contentResolver, offer, File(cacheDir, "partials")) },
+            partialsDir = File(cacheDir, "partials"),
+            pairingCodeProvider = { null },
+        )
+        phonePairHostLink = hostLink
+        val rendezvous = PairingCode.rendezvous(code)
+        val endpoint = relayQuality.candidates(currentNetworkClass(), relayEndpoints, System.currentTimeMillis()).firstOrNull()
+            ?: relayEndpoints.firstOrNull()
+        if (networkUp && endpoint != null) {
+            hostLink.connectVia(
+                InetSocketAddress.createUnresolved(endpoint.host, endpoint.port),
+                rendezvous,
+                endpoint.fallbackIpv4,
+                initiator = false,
+            )
+        }
+        Log.i(TAG, "phone pairing host opened for ${PAIRING_WINDOW_MS / 1000}s")
+    }
+
+    private fun cancelPhonePairHost() {
+        main.removeCallbacks(phonePairHostTimeout)
+        phonePairHostUntilUptimeMs = 0L
+        phonePairHostCode = null
+        hostedPhonePeerId = null
+        LinkStatus.phonePairHostCode = null
+        val old = phonePairHostLink
+        phonePairHostLink = null
+        old?.close()
+        reconcilePhoneListener()
     }
 
     private fun forgetPeer(remote: Boolean) {
@@ -2732,19 +2950,24 @@ class SyncService : Service() {
         main.removeCallbacks(retry)
         discovery.stop()
         clearRelayPlan()
-        knownPeer = Identity.peer(filesDir)
-        knownPeerName = Identity.peerName(filesDir)
+        val remainingPeers = PairedDesktops.list(filesDir)
+        knownPeer = Identity.peer(filesDir)?.takeIf { pid -> remainingPeers.none { it.id == pid && it.isPhone } }
+            ?: remainingPeers.firstOrNull { !it.isPhone }?.id
+        knownPeerName = knownPeer?.let { pid -> remainingPeers.firstOrNull { it.id == pid }?.name?.ifBlank { null } }
         LinkStatus.pairedDeviceId = knownPeer
         LinkStatus.peerName = knownPeerName
         LinkStatus.peer = null
         LinkStatus.state = LinkState.Idle
         LinkStatus.path = null
         companions.reconcile(knownPeer)
+        reconcilePhoneListener()
         if (remote) link.disconnect()
         publishPeerConnections()
-        if (knownPeer == null) {
-            // No remaining trusted desktop: preserve the explicit off behaviour.
+        if (remainingPeers.isEmpty()) {
+            // No remaining trusted devices: preserve the explicit off behaviour.
             stopLink()
+        } else if (knownPeer == null) {
+            pauseIfNothingEnabled()
         } else {
             // The old owner closes after its unpair frame; its Idle callback and the
             // existing redial policy establish the promoted primary independently.
@@ -2755,6 +2978,28 @@ class SyncService : Service() {
 
     /** Persists a peer only after the desktop returned its authenticated pairing hello. */
     private fun rememberPeer(deviceId: String) {
+        if (pairingRemoteIsPhone) {
+            lastPairedPhoneId = deviceId
+            runCatching { PairedDesktops.remember(filesDir, deviceId, isPhone = true, makePrimary = false) }
+                .onSuccess { Log.i(TAG, "paired with phone $deviceId; handing off to companion mesh") }
+                .onFailure { cause ->
+                    Log.e(TAG, "could not persist new phone trust; rejecting session", cause)
+                    throw IllegalStateException("Pairing could not be saved", cause)
+                }
+            main.postDelayed({
+                if (destroyed) return@postDelayed
+                pairingRemoteIsPhone = false
+                lastPairedPhoneId = null
+                cancelPairing(resumeOldPeer = false)
+                link.disconnect()
+                if (::companions.isInitialized) companions.reconcile(knownPeer)
+                reconcilePhoneListener()
+                ShareTarget.publishAll(this, Identity.peers(filesDir))
+                publishPeerConnections()
+                if (knownPeer != null && Settings.linkWanted && !primaryPaused() && networkUp) redial()
+            }, 150L)
+            return
+        }
         val completedPairing = pairingActive()
         val completedViaRelay = completedPairing && pairingRendezvous != null
         val completedRelayId = relayAttempt?.id
@@ -2804,6 +3049,11 @@ class SyncService : Service() {
      * cheap; doing this on every session would be a launcher IPC per reconnect.
      */
     private fun rememberPeerName(name: String) {
+        val pairedPhone = lastPairedPhoneId
+        if (pairingRemoteIsPhone && pairedPhone != null) {
+            PairedDesktops.rename(filesDir, pairedPhone, name)
+            return
+        }
         val peerId = knownPeer
         if (peerId != null) PairedDesktops.rename(filesDir, peerId, name)
         val resolved = peerId?.let { id -> PairedDesktops.list(filesDir).firstOrNull { it.id == id }?.name?.ifBlank { name } } ?: name
@@ -2963,6 +3213,7 @@ class SyncService : Service() {
         val clip =
             clipboard.primaryClip
                 ?: if (ElevatedMode.hasSuiOrShizukuPermission(this)) {
+                    if (syncObserversActive) SuiClipboardBridge.ensureRunning()
                     SuiClipboardBridge.readPrimaryClip(this)
                 } else {
                     null
@@ -3085,7 +3336,7 @@ class SyncService : Service() {
         History.record(Direction.Sent, "Image", image = true)
         val payload =
             lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-                Images.fromClipboard(this, clip)
+                Images.fromClipboard(this, clip)?.also { recordLocalImageHash(it.bytes) }
             }
         clipboardLinks().forEach { (_, destination) ->
             destination.sendImage("clip image", emptyIsNoop = true) { payload.value }
@@ -3105,11 +3356,29 @@ class SyncService : Service() {
             Log.i(TAG, "$kind in: ${png.size} B, dropped; the desktop does not send captures")
             return
         }
+        if (!isClipboardEnabledFor(origin)) return
+        val hash = PhoneMeshPolicy.imageDigestHex(png)
+        val now = SystemClock.elapsedRealtime()
+        if (PhoneMeshPolicy.shouldSuppressRecentImage(
+                hash,
+                lastRemoteImageHash,
+                lastRemoteImageAtMs,
+                lastLocalImageHash,
+                lastLocalImageAtMs,
+                now,
+            )
+        ) {
+            Log.d(TAG, "duplicate or echoed remote image dropped")
+            return
+        }
+        lastRemoteImageHash = hash
+        lastRemoteImageAtMs = now
         Log.i(TAG, "clip image in: ${png.size} B")
         History.record(Direction.Received, "Image, ${png.size / 1024} kB", image = true)
-        if (!photo && !screenshot && !isClipboardEnabledFor(origin)) return
+        val originIsPhone = origin != null && desktopFeaturesSnapshot[origin]?.isPhone == true
         clipboardLinks().forEach { (id, destination) ->
-            if (id != origin) {
+            val targetIsPhone = desktopFeaturesSnapshot[id]?.isPhone == true
+            if (id != origin && PhoneMeshPolicy.shouldRelayClip(originIsPhone, targetIsPhone)) {
                 destination.sendImage("clipboard image", emptyIsNoop = true) {
                     Images.Payload(png, "image/png")
                 }
@@ -3130,17 +3399,27 @@ class SyncService : Service() {
         if (!isClipboardEnabledFor(origin)) return
         val normalised = text.replace("\r\n", "\n")
         val now = SystemClock.elapsedRealtime()
-        if (normalised == lastRemoteText && now - lastRemoteTextAtMs <= 1_500L) return
+        if (PhoneMeshPolicy.shouldSuppressIncomingText(
+                normalised,
+                lastRemoteText,
+                lastRemoteTextAtMs,
+                lastLocalText,
+                lastLocalTextAtMs,
+                now,
+            )
+        ) return
         Log.i(TAG, "clip text in: ${normalised.length} chars")
         // Recorded before the write, because the listener fires on the main thread and
         // may observe the change before setPrimaryClip has returned here.
         lastRemoteText = normalised
         lastRemoteTextAtMs = now
         History.record(Direction.Received, normalised)
-        // Relay a change arriving from one trusted computer to the other
-        // simultaneously connected computers, but never echo it to its origin.
+        val originIsPhone = origin != null && desktopFeaturesSnapshot[origin]?.isPhone == true
         clipboardLinks().forEach { (id, destination) ->
-            if (id != origin) destination.sendText(normalised)
+            val targetIsPhone = desktopFeaturesSnapshot[id]?.isPhone == true
+            if (id != origin && PhoneMeshPolicy.shouldRelayClip(originIsPhone, targetIsPhone)) {
+                destination.sendText(normalised)
+            }
         }
         main.post {
             clipboard.setPrimaryClip(ClipData.newPlainText("Conduit", normalised))

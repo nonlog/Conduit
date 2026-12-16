@@ -6,7 +6,6 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Base64
 
-/** One trusted Windows identity. The id is the Noise static-public-key hash, never a hostname. */
 data class PairedDesktop(
     val id: String,
     val name: String = "",
@@ -14,23 +13,17 @@ data class PairedDesktop(
     val notificationsEnabled: Boolean = true,
     val clipboardEnabled: Boolean = true,
     val capturesEnabled: Boolean = true,
+    val isPhone: Boolean = false,
 )
 
-/**
- * Bounded, durable trust registry for multiple independent computers.
- *
- * The original peer.txt and peer-name.txt are deliberately retained as a compatibility pointer
- * to the last paired computer. Upgrading an existing phone imports those files without rotating
- * its Noise key or replacing the previous trust decision. A newly paired computer is appended,
- * never substituted for an existing one. Selection is a separate pointer: choosing a file target
- * does not need to tear down any transport.
- */
 object PairedDesktops {
     const val MAX_PEERS = 8
     private const val REGISTRY = "paired-desktops.tsv"
     private const val IROH_REGISTRY = "iroh-peers.tsv"
     private const val LAN_HINT_REGISTRY = "lan-hints.tsv"
     private const val ALIAS_REGISTRY = "peer-aliases.tsv"
+    private const val FORGOTTEN_REGISTRY = "forgotten-peers.tsv"
+    private const val MAX_FORGOTTEN = 32
     private const val LEGACY_ID = "peer.txt"
     private const val LEGACY_NAME = "peer-name.txt"
     private const val SELECTED = "selected-peer.txt"
@@ -39,13 +32,11 @@ object PairedDesktops {
         id.length == ID_LEN && id.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }
 
     private fun safeName(value: String): String =
-        value.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim().take(64)
+        value.replace('\t', ' ').replace('\n', ' ').replace('\n', ' ').trim().take(64)
 
     private fun readOne(path: File): String? =
         runCatching { path.readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
 
-    /** Android Direct Share supplies the published shortcut id, not the full Noise id.
-     * A stale or ambiguous shortcut is never allowed to silently use another computer. */
     fun targetFromShortcut(peers: List<PairedDesktop>, shortcutId: String?): String? {
         val prefix = shortcutId?.takeIf { it.startsWith("desktop-") }
             ?.removePrefix("desktop-") ?: return null
@@ -59,7 +50,6 @@ object PairedDesktops {
         val rows = runCatching { registry.readLines() }.getOrDefault(emptyList())
         val peers = LinkedHashMap<String, PairedDesktop>()
         for (line in rows.take(MAX_PEERS * 3)) {
-            // Two columns is the pre-switch v0.1.21 form, which means "connected".
             val cols = line.split('\t')
             if (cols.size < 2 || !validId(cols[0])) continue
             val name = runCatching {
@@ -69,6 +59,7 @@ object PairedDesktops {
             val notificationsEnabled = cols.size < 4 || cols[3].trim() != "0"
             val clipboardEnabled = cols.size < 5 || cols[4].trim() != "0"
             val capturesEnabled = cols.size < 6 || cols[5].trim() != "0"
+            val isPhone = cols.size >= 7 && cols[6].trim() == "1"
             peers.putIfAbsent(
                 cols[0],
                 PairedDesktop(
@@ -78,12 +69,11 @@ object PairedDesktops {
                     notificationsEnabled = notificationsEnabled,
                     clipboardEnabled = clipboardEnabled,
                     capturesEnabled = capturesEnabled,
+                    isPhone = isPhone,
                 ),
             )
             if (peers.size == MAX_PEERS) break
         }
-        // A pre-registry phone (or a separate old component) may have saved the
-        // previous paired computer only in peer.txt. Preserve it during migration.
         val id = readOne(File(dir, LEGACY_ID))
         if (!registry.exists() && id != null && validId(id) && !peers.containsKey(id) && peers.size < MAX_PEERS) {
             peers[id] = PairedDesktop(id, safeName(readOne(File(dir, LEGACY_NAME)).orEmpty()))
@@ -101,24 +91,105 @@ object PairedDesktops {
     }
 
     @Synchronized
-    fun remember(dir: File, id: String) {
+    fun forgottenIds(dir: File): Set<String> {
+        val file = File(dir, FORGOTTEN_REGISTRY)
+        if (!file.isFile) return emptySet()
+        return runCatching { file.readLines() }.getOrDefault(emptyList())
+            .map { it.trim() }
+            .filter(::validId)
+            .toSet()
+    }
+
+    private fun markForgotten(dir: File, id: String) {
+        if (!validId(id)) return
+        val items = ArrayList(forgottenIds(dir))
+        items.remove(id)
+        items.add(id)
+        val trimmed = if (items.size > MAX_FORGOTTEN) items.takeLast(MAX_FORGOTTEN) else items
+        writeAtomic(File(dir, FORGOTTEN_REGISTRY), trimmed.joinToString("\n", postfix = "\n"))
+    }
+
+    private fun unmarkForgotten(dir: File, id: String) {
+        val file = File(dir, FORGOTTEN_REGISTRY)
+        if (!file.isFile) return
+        val remaining = forgottenIds(dir).filterNot { it == id }
+        if (remaining.isEmpty()) file.delete()
+        else writeAtomic(file, remaining.joinToString("\n", postfix = "\n"))
+    }
+
+    @Synchronized
+    fun remember(dir: File, id: String, isPhone: Boolean = false, makePrimary: Boolean = !isPhone) {
         require(validId(id)) { "invalid Noise device id" }
+        unmarkForgotten(dir, id)
         val peers = list(dir).toMutableList()
         val existing = peers.indexOfFirst { it.id == id }
         if (existing < 0) {
             require(peers.size < MAX_PEERS) { "maximum paired desktops reached" }
-            peers.add(PairedDesktop(id))
+            peers.add(
+                PairedDesktop(
+                    id = id,
+                    enabled = true,
+                    notificationsEnabled = !isPhone,
+                    clipboardEnabled = true,
+                    capturesEnabled = true,
+                    isPhone = isPhone,
+                ),
+            )
         } else {
-            // A fresh pairing handshake is an explicit "use this computer" signal.
-            peers[existing] = peers[existing].copy(enabled = true)
+            peers[existing] = peers[existing].copy(
+                enabled = true,
+                isPhone = peers[existing].isPhone || isPhone,
+            )
         }
         save(dir, peers)
-        // Legacy pointer is the main Link's next reconnection target, not the whole
-        // trust store. Save the corresponding label so existing UI remains correct.
+        val hasLegacy = readOne(File(dir, LEGACY_ID)) != null
         val name = peers.first { it.id == id }.name
-        writeAtomic(File(dir, LEGACY_ID), id + "\n")
-        writeAtomic(File(dir, LEGACY_NAME), name + "\n")
-        choose(dir, id)
+        if (!isPhone && (makePrimary || !hasLegacy)) {
+            writeAtomic(File(dir, LEGACY_ID), id + "\n")
+            writeAtomic(File(dir, LEGACY_NAME), name + "\n")
+            choose(dir, id)
+        }
+    }
+
+    @Synchronized
+    fun rememberAutoPhone(dir: File, id: String, rawName: String, localId: String): Boolean {
+        val existing = list(dir)
+        if (!PhoneMeshPolicy.shouldAutoEnrollPhone(
+                peerId = id,
+                localId = localId,
+                existingIds = existing.map { it.id }.toSet(),
+                forgottenIds = forgottenIds(dir),
+                maxPeers = MAX_PEERS,
+            )
+        ) return false
+        val peers = existing.toMutableList()
+        peers.add(
+            PairedDesktop(
+                id = id,
+                name = safeName(rawName),
+                enabled = true,
+                notificationsEnabled = false,
+                clipboardEnabled = true,
+                capturesEnabled = true,
+                isPhone = true,
+            ),
+        )
+        save(dir, peers)
+        return true
+    }
+
+    @Synchronized
+    fun setIsPhone(dir: File, id: String, isPhone: Boolean) {
+        val peers = list(dir).toMutableList()
+        val i = peers.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val cur = peers[i]
+        if (cur.isPhone == isPhone) return
+        peers[i] = cur.copy(
+            isPhone = isPhone,
+            notificationsEnabled = if (isPhone) false else cur.notificationsEnabled,
+        )
+        save(dir, peers)
     }
 
     private fun aliases(dir: File): MutableMap<String, String> {
@@ -172,7 +243,6 @@ object PairedDesktops {
         if (readOne(File(dir, LEGACY_ID)) == id) writeAtomic(File(dir, LEGACY_NAME), name + "\n")
     }
 
-    /** Per-computer Connect/Disconnect. Unlike [remove] it keeps the trust decision. */
     @Synchronized
     fun setEnabled(dir: File, id: String, enabled: Boolean) {
         val peers = list(dir).toMutableList()
@@ -182,7 +252,6 @@ object PairedDesktops {
         save(dir, peers)
     }
 
-    /** Independent per-computer feature toggles (notifications, clipboard, captures). */
     @Synchronized
     fun setFeatures(
         dir: File,
@@ -205,7 +274,6 @@ object PairedDesktops {
         save(dir, peers)
     }
 
-    /** A master Connect tap resumes every trusted computer the user paused one by one. */
     @Synchronized
     fun enableAll(dir: File) {
         val peers = list(dir)
@@ -221,13 +289,14 @@ object PairedDesktops {
 
     @Synchronized
     fun remove(dir: File, id: String) {
+        markForgotten(dir, id)
         val remaining = list(dir).filterNot { it.id == id }
         val aliasMap = aliases(dir)
         if (aliasMap.remove(id) != null) saveAliases(dir, aliasMap)
         save(dir, remaining)
         val wasPrimary = readOne(File(dir, LEGACY_ID)) == id
         if (wasPrimary) {
-            val replacement = remaining.firstOrNull()
+            val replacement = remaining.firstOrNull { !it.isPhone }
             if (replacement == null) {
                 File(dir, LEGACY_ID).delete()
                 File(dir, LEGACY_NAME).delete()
@@ -272,7 +341,7 @@ object PairedDesktops {
         }
         if (entries[id] == normalized) return
         entries[id] = normalized
-        val text = entries.entries.joinToString("\n", postfix = "\n") { "${it.key}\t${it.value}" }
+        val text = entries.entries.joinToString("\n", postfix = "\n") { it.key + "\t" + it.value }
         writeAtomic(file, text)
     }
 
@@ -287,16 +356,12 @@ object PairedDesktops {
                 remaining[parts[0]] = parts[1].lowercase()
             }
         }
-        if (remaining.isEmpty()) {
-            file.delete()
-        } else {
-            val text = remaining.entries.joinToString("\n", postfix = "\n") { "${it.key}\t${it.value}" }
-            writeAtomic(file, text)
-        }
+        if (remaining.isEmpty()) file.delete()
+        else writeAtomic(file, remaining.entries.joinToString("\n", postfix = "\n") { it.key + "\t" + it.value })
     }
 
     private fun cleanLanHint(rawHint: String): String =
-        rawHint.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim().take(256)
+        rawHint.replace('\t', ' ').replace('\n', ' ').replace('\n', ' ').trim().take(256)
 
     @Synchronized
     fun lanHint(dir: File, id: String): String? {
@@ -322,7 +387,7 @@ object PairedDesktops {
         }
         if (entries[id] == normalized) return
         entries[id] = normalized
-        val text = entries.entries.joinToString("\n", postfix = "\n") { "${it.key}\t${it.value}" }
+        val text = entries.entries.joinToString("\n", postfix = "\n") { it.key + "\t" + it.value }
         writeAtomic(file, text)
     }
 
@@ -337,12 +402,8 @@ object PairedDesktops {
                 cleanLanHint(parts[1]).takeIf { it.isNotEmpty() }?.let { remaining[parts[0]] = it }
             }
         }
-        if (remaining.isEmpty()) {
-            file.delete()
-        } else {
-            val text = remaining.entries.joinToString("\n", postfix = "\n") { "${it.key}\t${it.value}" }
-            writeAtomic(file, text)
-        }
+        if (remaining.isEmpty()) file.delete()
+        else writeAtomic(file, remaining.entries.joinToString("\n", postfix = "\n") { it.key + "\t" + it.value })
     }
 
     private fun save(dir: File, peers: List<PairedDesktop>) {
@@ -351,13 +412,14 @@ object PairedDesktops {
             val base = it.id + "\t" + Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(it.name.toByteArray(Charsets.UTF_8)) +
                 "\t" + (if (it.enabled) "1" else "0")
-            if (it.notificationsEnabled && it.clipboardEnabled && it.capturesEnabled) {
+            if (!it.isPhone && it.notificationsEnabled && it.clipboardEnabled && it.capturesEnabled) {
                 base
             } else {
                 base +
                     "\t" + (if (it.notificationsEnabled) "1" else "0") +
                     "\t" + (if (it.clipboardEnabled) "1" else "0") +
-                    "\t" + (if (it.capturesEnabled) "1" else "0")
+                    "\t" + (if (it.capturesEnabled) "1" else "0") +
+                    "\t" + (if (it.isPhone) "1" else "0")
             }
         }
         writeAtomic(File(dir, REGISTRY), text)

@@ -13,17 +13,10 @@ import com.conduit.sync.proto.PeerRoster
 import com.conduit.sync.proto.PluginControl
 import com.conduit.sync.proto.TaskNotify
 import java.net.InetSocketAddress
+import java.net.Socket
 
 private const val EXTRA_TAG = "conduit.peers"
 
-/**
- * Additional encrypted desktop sessions. The original Link is retained as the main transport for
- * upgrade compatibility, while each other trusted desktop owns an independent Link, writer queue,
- * Noise handshake, discovery window, Relay rendezvous and bounded reconnect backoff.
- *
- * No socket or callback from one computer can replace the socket of another. A phone may be
- * connected to a desktop via LAN and another via Relay at the same time.
- */
 internal class CompanionLinks(
     private val context: Context,
     private val privateKey: ByteArray,
@@ -32,6 +25,7 @@ internal class CompanionLinks(
     private val lanNetwork: () -> Network?,
     private val relayEndpoints: () -> List<RelayEndpoint>,
     private val networkAvailable: () -> Boolean,
+    private val localLanHint: () -> String = { "" },
     private val onChange: () -> Unit,
     private val onIncomingText: (String, String) -> Unit,
     private val onIncomingImage: (String, ByteArray, Boolean, Boolean) -> Unit,
@@ -47,6 +41,7 @@ internal class CompanionLinks(
     private val onCapabilityManifest: (String, CapabilityManifest) -> Unit = { _, _ -> },
     private val onPluginControl: (String, Link, PluginControl) -> Unit = { _, _, _ -> },
     private val onPeerRoster: (String, PeerRoster) -> Unit = { _, _ -> },
+    private val onPeerKind: (String, Boolean) -> Unit = { _, _ -> },
     private val resolveHintTarget: (String?, Network?) -> Pair<InetSocketAddress, Network?>? = { _, _ -> null },
 ) {
     private val main = Handler(Looper.getMainLooper())
@@ -60,36 +55,51 @@ internal class CompanionLinks(
     }
 
     fun linkFor(id: String): Link? = peers[id]?.link
+
     fun liveLinks(): List<Pair<String, Link>> = peers.values
         .filter { it.state == LinkState.Connected }
         .map { it.id to it.link }
 
-    /** Always called on the Android main thread after the trust registry changes. */
+    fun hasActivePeers(): Boolean = peers.values.any { it.enabled }
+
+    fun needsPhoneListener(): Boolean = peers.values.any {
+        it.enabled && it.isPhone && !PhoneMeshPolicy.isPhoneInitiator(localId, it.id)
+    }
+
+    fun adoptIncomingPhoneSocket(remoteId: String, socket: Socket, live: WireSession): Boolean {
+        if (closed || !Settings.linkWanted) return false
+        val peer = peers[remoteId] ?: return false
+        if (!peer.enabled || !peer.isPhone) return false
+        return peer.adoptDirectSocket(socket, live)
+    }
+
     fun reconcile(primaryId: String?) {
         if (closed) return
-        val allowed = PairedDesktops.list(context.filesDir)
+        val allowedList = PairedDesktops.list(context.filesDir)
             .filter { it.id != primaryId && it.enabled }
-            .map { it.id }.take(PairedDesktops.MAX_PEERS - 1).toSet()
+            .take(PairedDesktops.MAX_PEERS)
+        val allowed = allowedList.associateBy { it.id }
         for ((id, session) in peers.toMap()) {
-            val keep = id in allowed
-            // A paused computer closes now: its socket, discovery burst and retry chain all end
-            // here rather than surviving until the next reconnect event notices.
+            val spec = allowed[id]
+            val keep = spec != null
             session.enabled = keep
             if (!keep) {
                 peers.remove(id)
                 session.close()
+            } else {
+                session.isPhone = spec!!.isPhone
             }
         }
-        for (id in allowed) {
-            if (!peers.containsKey(id)) {
-                peers[id] = Peer(id)
-                if (Settings.linkWanted && networkAvailable()) peers[id]?.redial()
+        for (spec in allowedList) {
+            if (!peers.containsKey(spec.id)) {
+                val created = Peer(spec.id, spec.isPhone)
+                peers[spec.id] = created
+                if (Settings.linkWanted && networkAvailable()) created.redial()
             }
         }
         onChange()
     }
 
-    /** One computer came back from the per-device switch; do not disturb its siblings. */
     fun reconnectPeer(id: String) {
         if (closed || !Settings.linkWanted || !networkAvailable()) return
         val peer = peers[id] ?: return
@@ -113,7 +123,8 @@ internal class CompanionLinks(
                     usingPhysicalLan = peer.link.physicallyBoundNetwork != null,
                     boundToNewDefault = peer.link.physicallyBoundNetwork == newNetwork,
                     newDefaultIsVpn = isVpn,
-                )) {
+                )
+            ) {
                 peer.link.disconnect()
             } else if (!peer.link.hasOpenSocket && networkAvailable()) {
                 peer.redial()
@@ -126,6 +137,8 @@ internal class CompanionLinks(
         for (peer in peers.values) {
             if (addressChanged && peer.link.isBoundTo(network)) {
                 peer.link.disconnect()
+            } else if (peer.isPhoneResponder()) {
+                if (!peer.link.hasOpenSocket) peer.redial(network)
             } else if (peer.state == LinkState.Connected && peer.path == "Relay") {
                 if (!peer.tryHintHandoff(network)) peer.discover(network)
             } else if (peer.state != LinkState.Connected && !peer.link.hasOpenSocket) {
@@ -147,6 +160,10 @@ internal class CompanionLinks(
     fun onTetherChanged() {
         if (closed || !Settings.linkWanted) return
         for (peer in peers.values) {
+            if (peer.isPhoneResponder()) {
+                if (!peer.link.hasOpenSocket) peer.redial()
+                continue
+            }
             if (peer.state == LinkState.Connected && peer.path == "Relay") {
                 peer.tryHintHandoff()
             } else if (peer.state == LinkState.Connected && peer.path == "LAN" && peer.link.boundNetwork == null) {
@@ -181,8 +198,7 @@ internal class CompanionLinks(
         onChange()
     }
 
-    private inner class Peer(val id: String) {
-        /** False while the user has this computer paused; every transport gate reads it. */
+    private inner class Peer(val id: String, @Volatile var isPhone: Boolean) {
         var enabled = true
         var state: LinkState = LinkState.Idle
         var path = ""
@@ -193,6 +209,26 @@ internal class CompanionLinks(
         private val candidates = ArrayDeque<RelayEndpoint>()
         private val retry = Runnable { redial() }
 
+        fun isPhoneResponder(): Boolean = isPhone && !PhoneMeshPolicy.isPhoneInitiator(localId, id)
+
+        fun adoptDirectSocket(socket: Socket, live: WireSession): Boolean {
+            val route = runCatching {
+                LanDiscoveryPolicy.routeLabel(InetSocketAddress(socket.inetAddress, socket.port))
+            }.getOrDefault("LAN")
+            val ok = link.adoptAcceptedSession(socket, live, viaRelay = false)
+            if (ok) {
+                main.post {
+                    if (!closed && peers[id] === this@Peer) {
+                        path = route
+                        candidates.clear()
+                        main.removeCallbacks(retry)
+                        onChange()
+                    }
+                }
+            }
+            return ok
+        }
+
         val link: Link by lazy { Link(
             privateKey, localId, localName,
             object : Link.Events {
@@ -202,15 +238,21 @@ internal class CompanionLinks(
 
                 override fun pairingRequested(): Boolean = false
 
+                override fun localLanHint(): String = if (isPhoneResponder()) this@CompanionLinks.localLanHint() else ""
+
                 override fun onPeer(deviceId: String) {
-                    // The exact stored public-key hash was checked by authorizePeer.
-                    // A secondary session must never change the main transport pointer.
                     if (deviceId != id) Log.w(EXTRA_TAG, "unexpected peer identity")
                 }
 
                 override fun onPeerName(name: String) {
                     PairedDesktops.rename(context.filesDir, id, name)
                     main.post { if (!closed && peers[id] === this@Peer) onChange() }
+                }
+
+                override fun onPeerKind(peerIsPhone: Boolean) {
+                    isPhone = peerIsPhone
+                    PairedDesktops.setIsPhone(context.filesDir, id, peerIsPhone)
+                    main.post { if (!closed && peers[id] === this@Peer) onPeerKind(id, peerIsPhone) }
                 }
 
                 override fun onPeerForgotten() {
@@ -228,14 +270,14 @@ internal class CompanionLinks(
                         if (next == LinkState.Connected) {
                             retryMs = 5_000L
                             main.removeCallbacks(retry)
-                            if (path == "Relay" && !tryHintHandoff()) lanNetwork()?.let(::discover)
+                            if (!isPhoneResponder() && path == "Relay" && !tryHintHandoff()) {
+                                lanNetwork()?.let(::discover)
+                            }
                             onPeerConnected(id, link)
                         } else if (next == LinkState.Idle && Settings.linkWanted && enabled &&
                             networkAvailable()
                         ) {
-                            // A lost LAN path falls through to Relay immediately; a failed
-                            // relay candidate tries the next endpoint without a discovery loop.
-                            if (path == "LAN" || path == "Tailscale") tryRelay()
+                            if (!isPhoneResponder() && (path == "LAN" || path == "Tailscale")) tryRelay()
                             else if (candidates.isNotEmpty()) dialNextRelay()
                             else scheduleRetry()
                         }
@@ -260,7 +302,9 @@ internal class CompanionLinks(
                 override fun onNotificationRemove(remove: NotifRemove) = onRemoveNotification(remove)
                 override fun onNotificationMuteApp(mute: NotifMuteApp) = onMuteNotificationApp(mute)
                 override fun onTaskNotify(task: TaskNotify) = onTaskNotify(id, task)
-                override fun onWallpaperHash(hash: ByteArray) = onWallpaper(link, hash)
+                override fun onWallpaperHash(hash: ByteArray) {
+                    if (!isPhone) onWallpaper(link, hash)
+                }
                 override fun onCapabilityManifest(manifest: CapabilityManifest) = onCapabilityManifest(id, manifest)
                 override fun onPluginControl(control: PluginControl) = onPluginControl(id, link, control)
                 override fun onPeerRoster(roster: PeerRoster) = onPeerRoster(id, roster)
@@ -268,7 +312,7 @@ internal class CompanionLinks(
                     val normalized = hint.trim().takeIf { it.isNotEmpty() }
                     if (normalized != null) PairedDesktops.rememberLanHint(context.filesDir, id, normalized)
                     relayLanHint = normalized
-                    if (normalized != null) {
+                    if (normalized != null && !isPhoneResponder()) {
                         main.post {
                             if (!closed && peers[id] === this@Peer && state == LinkState.Connected && path == "Relay") {
                                 tryHintHandoff()
@@ -287,7 +331,7 @@ internal class CompanionLinks(
             onFound = { address ->
                 val network = discovery.resolvedNetwork
                 main.post {
-                    if (closed || peers[id] !== this@Peer) return@post
+                    if (closed || peers[id] !== this@Peer || isPhoneResponder()) return@post
                     if (state == LinkState.Connected) {
                         if (path == "Relay") handoff(address, network)
                     } else {
@@ -299,33 +343,51 @@ internal class CompanionLinks(
                     onChange()
                 }
             },
-            onEmpty = {
-                main.post {
-                    if (closed || peers[id] !== this@Peer) return@post
-                    if (state != LinkState.Connected && !link.hasOpenSocket) tryRelay()
+            onEmpty = { main.post {
+                if (!closed && peers[id] === this@Peer && enabled && state != LinkState.Connected) {
+                    val ts = LanDiscoveryPolicy.tailscaleTarget(relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id))
+                    if (ts != null) {
+                        path = "Tailscale"
+                        candidates.clear()
+                        link.connect(ts, null)
+                    } else {
+                        tryRelay()
+                    }
                 }
-            },
+            } },
             expectedPeerId = { id },
         ) }
 
         fun discover(network: Network) {
-            if (!closed && Settings.linkWanted && enabled) discovery.burst(network)
+            if (!closed && enabled && !isPhoneResponder()) discovery.burst(network, FAST_LAN_BURST_MS)
         }
 
-        fun tryHintHandoff(preferredLan: Network? = null): Boolean {
+        fun tryHintHandoff(network: Network? = lanNetwork()): Boolean {
+            if (closed || !enabled || isPhoneResponder()) return false
             val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id) ?: return false
-            val target = resolveHintTarget(hint, preferredLan ?: lanNetwork()) ?: return false
+            val target = resolveHintTarget(hint, network) ?: return false
             handoff(target.first, target.second)
             return true
         }
 
-        fun redial(preferredLan: Network? = null) {
-            if (closed || peers[id] !== this || !Settings.linkWanted || !enabled) return
-            if (link.hasOpenSocket) return
+        fun redial(preferredLan: Network? = lanNetwork()) {
+            if (closed || !Settings.linkWanted || !enabled) return
             main.removeCallbacks(retry)
-            val lan = preferredLan ?: lanNetwork()
-            if (lan != null) {
-                discover(lan)
+            if (isPhoneResponder()) {
+                if (networkAvailable() && !link.hasOpenSocket) tryRelay()
+                return
+            }
+            if (preferredLan != null) {
+                val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id)
+                val direct = resolveHintTarget(hint, preferredLan)
+                if (direct != null) {
+                    path = LanDiscoveryPolicy.routeLabel(direct.first)
+                    candidates.clear()
+                    link.connect(direct.first, direct.second)
+                    return
+                }
+                path = "LAN"
+                discovery.burst(preferredLan, FAST_LAN_BURST_MS)
                 return
             }
             val tether = resolveHintTarget(relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id), null)
@@ -353,14 +415,18 @@ internal class CompanionLinks(
                 return
             }
             path = "Relay"
+            val rendezvous = if (isPhone) PhoneMeshPolicy.phonePairRendezvous(localId, id) else id
+            val initiator = !isPhoneResponder()
             link.connectVia(
                 InetSocketAddress.createUnresolved(endpoint.host, endpoint.port),
-                id, endpoint.fallbackIpv4,
+                rendezvous,
+                endpoint.fallbackIpv4,
+                initiator = initiator,
             )
         }
 
         private fun handoff(address: InetSocketAddress, network: Network?) {
-            if (closed || !enabled) return
+            if (closed || !enabled || isPhoneResponder()) return
             if (link.hasActiveFileTransfers) {
                 pendingHandoff = address to network
                 return

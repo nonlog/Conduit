@@ -1,0 +1,102 @@
+package com.conduit.sync
+
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+
+internal object PhoneMeshPolicy {
+    const val PHONE_LAN_PORT = 41114
+    private const val P2P_DOMAIN = "conduit-p2p-v1:"
+    private const val TEXT_WINDOW_MS = 3000L
+    private const val IMAGE_WINDOW_MS = 5000L
+    private val rng = SecureRandom()
+    private val HEX = "0123456789abcdef".toCharArray()
+
+    fun isPhoneInitiator(localId: String, peerId: String): Boolean {
+        require(localId.isNotEmpty() && peerId.isNotEmpty() && localId != peerId)
+        return localId > peerId
+    }
+
+    fun phonePairRendezvous(idA: String, idB: String): String {
+        require(idA.length == ID_LEN && idB.length == ID_LEN && idA != idB)
+        val lo = if (idA < idB) idA else idB
+        val hi = if (idA < idB) idB else idA
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest((P2P_DOMAIN + lo + ":" + hi).toByteArray(Charsets.UTF_8))
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    fun generatePairingCode(): String =
+        rng.nextInt(1000000).toString().padStart(PairingCode.LENGTH, '0')
+
+    fun qrPayload(code: String): String = "conduit" + "://pair?code=" + PairingCode.normalize(code)
+
+    fun shouldAutoEnrollPhone(
+        peerId: String,
+        localId: String,
+        existingIds: Set<String>,
+        forgottenIds: Set<String>,
+        maxPeers: Int,
+    ): Boolean = peerId.length == ID_LEN && peerId != localId &&
+        peerId !in existingIds && peerId !in forgottenIds && existingIds.size < maxPeers
+
+    fun shouldRelayClip(originIsPhone: Boolean, targetIsPhone: Boolean): Boolean =
+        !(originIsPhone && targetIsPhone)
+
+    fun shouldSuppressIncomingText(
+        normalised: String,
+        lastRemoteText: String,
+        lastRemoteAtMs: Long,
+        lastLocalText: String,
+        lastLocalAtMs: Long,
+        nowMs: Long,
+        windowMs: Long = TEXT_WINDOW_MS,
+    ): Boolean = normalised.isEmpty() ||
+        (normalised == lastRemoteText && (nowMs - lastRemoteAtMs) in 0L..windowMs) ||
+        (normalised == lastLocalText && (nowMs - lastLocalAtMs) in 0L..windowMs)
+
+    fun imageDigestHex(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val out = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val v = b.toInt() and 0xff
+            out.append(HEX[v ushr 4]).append(HEX[v and 0x0f])
+        }
+        return out.toString()
+    }
+
+    fun shouldSuppressRecentImage(
+        hash: String,
+        lastRemoteHash: String,
+        lastRemoteAtMs: Long,
+        lastLocalHash: String,
+        lastLocalAtMs: Long,
+        nowMs: Long,
+        windowMs: Long = IMAGE_WINDOW_MS,
+    ): Boolean = hash.isNotEmpty() && (
+        (hash == lastRemoteHash && (nowMs - lastRemoteAtMs) in 0L..windowMs) ||
+            (hash == lastLocalHash && (nowMs - lastLocalAtMs) in 0L..windowMs)
+        )
+
+    fun formatLanHints(addresses: List<InetAddress>, port: Int): String {
+        if (port !in 1..65535) return ""
+        val lan = LinkedHashSet<String>()
+        val tailscale = LinkedHashSet<String>()
+        for (addr in addresses) {
+            val v4 = addr as? Inet4Address ?: continue
+            if (v4.isAnyLocalAddress || v4.isLoopbackAddress || v4.isMulticastAddress) continue
+            val b = v4.address
+            val b0 = b[0].toInt() and 0xff
+            val b1 = b[1].toInt() and 0xff
+            if ((b0 == 198 && (b1 == 18 || b1 == 19)) || (b0 == 169 && b1 == 254)) continue
+            val host = v4.hostAddress ?: continue
+            val entry = host + ":" + port
+            if (LanDiscoveryPolicy.isTailscaleIpv4(v4)) tailscale.add(entry)
+            else if (v4.isSiteLocalAddress) lan.add(entry)
+        }
+        return (lan + tailscale).take(8).joinToString(",")
+    }
+}

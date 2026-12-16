@@ -446,7 +446,7 @@ internal fun ExpressiveComputersCard(
                     tint = c.primary,
                 )
                 Text(
-                    "Computers",
+                    if (devices.any { it.isPhone }) "Devices" else "Computers",
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f),
                 )
@@ -475,7 +475,7 @@ private fun ExpressiveComputerRow(
     val view = LocalView.current
     val paused = !device.enabled || device.state == LinkState.Paused
     val connected = device.state == LinkState.Connected
-    val name = device.name.ifBlank { "Computer" }
+    val name = device.name.ifBlank { if (device.isPhone) "Phone" else "Computer" }
     val routeClean = cleanRouteLabel(device.path)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -498,7 +498,7 @@ private fun ExpressiveComputerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            FlClashShapeBadge(R.drawable.ic_desktop, active = connected)
+            FlClashShapeBadge(if (device.isPhone) R.drawable.ic_smartphone else R.drawable.ic_desktop, active = connected)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     name,

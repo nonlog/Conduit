@@ -16,6 +16,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.GetContent
 import androidx.activity.result.contract.ActivityResultContracts.GetMultipleContents
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -65,12 +67,14 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -83,6 +87,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import android.provider.Settings as AndroidSettings
@@ -143,6 +149,7 @@ object LinkStatus {
 
     /** True only during the explicit two-minute same-LAN pairing window. */
     var pairing by mutableStateOf(false)
+    var phonePairHostCode by mutableStateOf<String?>(null)
 
     /** "LAN", "Relay" or "Direct": which route the current attempt is taking. */
     var path by mutableStateOf<String?>(null)
@@ -158,6 +165,7 @@ data class ConnectedDevice(
     val notificationsEnabled: Boolean = true,
     val clipboardEnabled: Boolean = true,
     val capturesEnabled: Boolean = true,
+    val isPhone: Boolean = false,
 )
 
 data class RelayPhone(
@@ -245,6 +253,7 @@ class MainActivity : ComponentActivity() {
                         notificationsEnabled = peer.notificationsEnabled,
                         clipboardEnabled = peer.clipboardEnabled,
                         capturesEnabled = peer.capturesEnabled,
+                        isPhone = peer.isPhone,
                     )
                 }
         }
@@ -334,6 +343,9 @@ class MainActivity : ComponentActivity() {
                     onPair = ::sendPair,
                     onScanPairQr = ::scanPairingQr,
                     onCancelPair = { send(ACTION_CANCEL_PAIR) },
+                    phonePairHostCode = LinkStatus.phonePairHostCode,
+                    onHostPhonePair = { send(ACTION_HOST_PHONE_PAIR) },
+                    onCancelPhonePairHost = { send(ACTION_CANCEL_PHONE_PAIR_HOST) },
                     onForget = { send(ACTION_FORGET) },
                     devices = LinkStatus.devices,
                     selectedDeviceId = LinkStatus.selectedDeviceId,
@@ -569,7 +581,7 @@ class MainActivity : ComponentActivity() {
     private fun send(action: String) {
         val intent = Intent(this, SyncService::class.java).setAction(action)
         when (action) {
-            ACTION_DISCONNECT, ACTION_CANCEL_PAIR, ACTION_FORGET -> startService(intent)
+            ACTION_DISCONNECT, ACTION_CANCEL_PAIR, ACTION_CANCEL_PHONE_PAIR_HOST, ACTION_FORGET -> startService(intent)
             else -> startForegroundService(intent)
         }
     }
@@ -729,6 +741,9 @@ internal fun ConduitApp(
     offlineQueue: List<OfflineItem> = emptyList(),
     onRemoveQueued: (String) -> Unit = {},
     onClearQueued: () -> Unit = {},
+    phonePairHostCode: String? = null,
+    onHostPhonePair: () -> Unit = {},
+    onCancelPhonePairHost: () -> Unit = {},
 ) {
     val selected = resolveActiveDevice(devices, selectedDeviceId, pairedDeviceId)
     val effectivePeer = selected?.name?.ifBlank { "Desktop" } ?: peerName
@@ -778,6 +793,15 @@ internal fun ConduitApp(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedButton(
+                    onClick = {
+                        showPairDialog = false
+                        onHostPhonePair()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(tr("Pair another phone"))
+                }
                 TextButton(
                     onClick = {
                         showPairDialog = false
@@ -802,6 +826,54 @@ internal fun ConduitApp(
         },
         dismissButton = {
             TextButton(onClick = { showPairDialog = false }) { Text("Cancel") }
+        },
+    )
+
+
+    MotionAlertDialog(
+        visible = phonePairHostCode != null,
+        onDismissRequest = onCancelPhonePairHost,
+        title = { Text(tr("Pair phone directly")) },
+        text = {
+            val activeCode = phonePairHostCode.orEmpty()
+            val qrBitmap = remember(activeCode) {
+                if (activeCode.length == PairingCode.LENGTH) renderPairingQrBitmap(PhoneMeshPolicy.qrPayload(activeCode), 520) else null
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (qrBitmap != null) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color.White,
+                    ) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = tr("Scan QR code"),
+                            modifier = Modifier.padding(14.dp).size(196.dp),
+                        )
+                    }
+                }
+                if (activeCode.length == PairingCode.LENGTH) {
+                    Text(
+                        activeCode.substring(0, 3) + " " + activeCode.substring(3),
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 4.sp,
+                    )
+                }
+                Text(
+                    tr("Scan this QR code or enter the six-digit code on the other phone. Direct phone sync works over LAN, Tailscale, or Relay without a PC."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onCancelPhonePairHost) { Text(tr("Cancel")) }
         },
     )
 
@@ -3225,3 +3297,14 @@ private fun RelayServersSheet(
         }
     }
 }
+
+private fun renderPairingQrBitmap(payload: String, sizePx: Int): Bitmap? =
+    runCatching {
+        val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, sizePx, sizePx)
+        val pixels = IntArray(sizePx * sizePx) { i ->
+            val x = i % sizePx
+            val y = i / sizePx
+            if (matrix.get(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        }
+        Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    }.getOrNull()
