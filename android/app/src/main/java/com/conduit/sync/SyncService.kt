@@ -46,6 +46,7 @@ import java.util.concurrent.Executors
 private const val TAG = "conduit.svc"
 private const val LINK_CHANNEL = "link"
 private const val TRANSFER_CHANNEL = "transfers"
+private const val TRANSFER_RESULT_CHANNEL = "transfer_results"
 private const val LINK_NOTIFICATION_ID = 1
 private const val UPLOAD_NOTIFICATION_ID = 2
 private const val DOWNLOAD_NOTIFICATION_ID = 3
@@ -1266,8 +1267,9 @@ class SyncService : Service() {
                     override fun onTransfer(transfer: FileTransfer) {
                         main.post {
                             if (destroyed) return@post
-                            FileTransfers.update(transfer)
-                            if (FileTransfers.entries.any { it == transfer }) showTransferNotification(transfer)
+                            val enriched = enrichTransfer(knownPeer, transfer)
+                            FileTransfers.update(enriched)
+                            if (FileTransfers.entries.any { it == enriched }) showTransferNotification(enriched)
                         }
                     }
 
@@ -1574,11 +1576,12 @@ class SyncService : Service() {
                 onIncomingImage = { id, png, photo, screenshot ->
                     onRemoteImage(png, photo, screenshot, id)
                 },
-                onTransferEvent = { transfer ->
+                onTransferEvent = { peerId, transfer ->
                     main.post {
                         if (!destroyed) {
-                            FileTransfers.update(transfer)
-                            if (FileTransfers.entries.any { it == transfer }) showTransferNotification(transfer)
+                            val enriched = enrichTransfer(peerId, transfer)
+                            FileTransfers.update(enriched)
+                            if (FileTransfers.entries.any { it == enriched }) showTransferNotification(enriched)
                         }
                     }
                 },
@@ -3574,6 +3577,26 @@ class SyncService : Service() {
             .build()
     }
 
+    private fun resolveTransferPeerName(primaryPeerId: String?, targetPeerId: String): String {
+        if (targetPeerId.isNotBlank()) {
+            LinkStatus.relayPhones.firstOrNull { it.id == targetPeerId }?.name?.takeIf(String::isNotBlank)?.let { return it }
+            PairedDesktops.list(filesDir).firstOrNull { it.id == targetPeerId }?.name?.takeIf(String::isNotBlank)?.let { return it }
+        }
+        if (!primaryPeerId.isNullOrBlank()) {
+            LinkStatus.devices.firstOrNull { it.id == primaryPeerId }?.name?.takeIf(String::isNotBlank)?.let { return it }
+            PairedDesktops.list(filesDir).firstOrNull { it.id == primaryPeerId }?.name?.takeIf(String::isNotBlank)?.let { return it }
+            if (primaryPeerId == knownPeer) {
+                knownPeerName?.takeIf(String::isNotBlank)?.let { return it }
+            }
+        }
+        return knownPeerName?.takeIf(String::isNotBlank) ?: LinkStatus.peerName?.takeIf(String::isNotBlank).orEmpty()
+    }
+
+    private fun enrichTransfer(primaryPeerId: String?, transfer: FileTransfer): FileTransfer {
+        val resolved = transfer.peerName.ifBlank { resolveTransferPeerName(primaryPeerId, transfer.targetPeerId) }
+        return if (resolved == transfer.peerName) transfer else transfer.copy(peerName = resolved)
+    }
+
     private fun showTransferNotification(transfer: FileTransfer) {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -3581,15 +3604,24 @@ class SyncService : Service() {
             return
         }
         val manager = getSystemService(NotificationManager::class.java)
+        val lang = resolveConduitLang(Settings.language)
         manager.createNotificationChannel(
             NotificationChannel(
                 TRANSFER_CHANNEL,
-                "File transfers",
+                tr(lang, "File transfer progress"),
                 NotificationManager.IMPORTANCE_LOW,
             ),
         )
+        manager.createNotificationChannel(
+            NotificationChannel(
+                TRANSFER_RESULT_CHANNEL,
+                tr(lang, "Transfer completed"),
+                NotificationManager.IMPORTANCE_HIGH,
+            ),
+        )
         val receiving = transfer.direction == FileTransferDirection.ToPhone
-        val peer = knownPeerName ?: LinkStatus.peerName ?: "desktop"
+        val peer = transfer.peerName.ifBlank { knownPeerName ?: LinkStatus.peerName.orEmpty() }
+        val copy = formatTransferNotification(transfer, peer, lang)
         val openHome =
             PendingIntent.getActivity(
                 this,
@@ -3597,28 +3629,44 @@ class SyncService : Service() {
                 Intent(this, MainActivity::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+        val progressTag = "file:${transfer.direction}:${transfer.id}"
+        val progressId = transferNotificationId(transfer.direction)
+        if (copy.isTerminal) {
+            manager.cancel(progressTag, progressId)
+            val resultNotification =
+                Notification
+                    .Builder(this, TRANSFER_RESULT_CHANNEL)
+                    .setSmallIcon(if (receiving) R.drawable.ic_stat_download else R.drawable.ic_stat_upload)
+                    .setContentTitle(copy.title)
+                    .setContentText(copy.body)
+                    .setSubText(copy.subText)
+                    .setContentIntent(openHome)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(false)
+                    .setAutoCancel(true)
+                    .build()
+            manager.notify(
+                "file-result:${transfer.direction}:${transfer.id}",
+                transferResultNotificationId(transfer.direction, transfer.id),
+                resultNotification,
+            )
+            return
+        }
         val builder =
             Notification
                 .Builder(this, TRANSFER_CHANNEL)
                 .setSmallIcon(if (receiving) R.drawable.ic_stat_download else R.drawable.ic_stat_upload)
-                .setContentTitle("${transfer.phase.label} · ${if (receiving) "from" else "to"} $peer")
-                .setContentText(transfer.name)
+                .setContentTitle(copy.title)
+                .setContentText(copy.body)
                 .setContentIntent(openHome)
-                .setSubText(
-                    transfer.error.ifBlank {
-                        "${formatBytes(transfer.transferred)} / ${formatBytes(transfer.total)}"
-                    },
-                ).setOnlyAlertOnce(true)
-                .setOngoing(!transfer.phase.terminal)
-        if (!transfer.phase.terminal) {
-            builder.setProgress(
-                100,
-                transfer.percent,
-                transfer.phase == TransferPhase.Queued || transfer.phase == TransferPhase.WaitingConfirmation,
-            )
-        } else {
-            builder.setAutoCancel(true).setTimeoutAfter(5_000L)
-        }
+                .setSubText(copy.subText)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setProgress(
+                    100,
+                    transfer.percent,
+                    transfer.phase == TransferPhase.Queued || transfer.phase == TransferPhase.WaitingConfirmation,
+                )
         if (transfer.canCancel) {
             val cancel =
                 PendingIntent.getService(
@@ -3631,9 +3679,9 @@ class SyncService : Service() {
                     },
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
-            builder.addAction(Notification.Action.Builder(null, "Cancel", cancel).build())
+            builder.addAction(Notification.Action.Builder(null, copy.cancelLabel, cancel).build())
         }
-        manager.notify("file:${transfer.direction}:${transfer.id}", transferNotificationId(transfer.direction), builder.build())
+        manager.notify(progressTag, progressId, builder.build())
     }
 
     private fun hideTransferNotification(direction: FileTransferDirection) {

@@ -149,6 +149,28 @@ class Phase5CapabilitiesAndPluginsTest {
                 sinceSec = since,
             ),
         )
+        assertFalse(
+            "Trashed screenshots must never trigger capture sync",
+            Screenshots.isNewScreenshot(
+                relativePath = "Pictures/Screenshots/",
+                displayName = ".trashed-1797468594-Screenshot_2026-12-17.jpg",
+                dateAddedSec = since + 5,
+                dateTakenMs = (since + 5) * 1000L,
+                sinceSec = since,
+                isTrashed = 1,
+            ),
+        )
+        assertFalse(
+            "Trashed camera photos must never trigger capture sync",
+            Photos.isNewCameraPhoto(
+                relativePath = "DCIM/Camera/",
+                dateAddedSec = since + 5,
+                dateTakenMs = (since + 5) * 1000L,
+                sinceSec = since,
+                displayName = ".trashed-1797468594-IMG_20261217.jpg",
+                isTrashed = 1,
+            ),
+        )
     }
 
     @Test

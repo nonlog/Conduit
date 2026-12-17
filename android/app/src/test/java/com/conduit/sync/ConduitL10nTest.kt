@@ -22,6 +22,9 @@ class ConduitL10nTest {
         assertEquals("电脑 · 局域网", tr(ConduitLang.Zh, "Computer · LAN"))
         assertEquals("手机 · 经由 Studio-PC", tr(ConduitLang.Zh, "Phone · via Studio-PC"))
         assertEquals("正在发送文件到 Studio-PC", tr(ConduitLang.Zh, "Sending file to Studio-PC"))
+        assertEquals("已发送链接到 Studio-PC", tr(ConduitLang.Zh, "Sent link to Studio-PC"))
+        assertEquals("已发送文本到 Studio-PC", tr(ConduitLang.Zh, "Sent text to Studio-PC"))
+        assertEquals("已加入离线队列（文本 → Studio-PC）", tr(ConduitLang.Zh, "Queued text for Studio-PC"))
         assertEquals("已加入离线队列（3 个文件 → Studio-PC）", tr(ConduitLang.Zh, "Queued 3 files for Studio-PC"))
         assertEquals("3 个文件", tr(ConduitLang.Zh, "3 files"))
     }

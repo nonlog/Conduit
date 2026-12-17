@@ -391,6 +391,7 @@ class Link(
                 !phase.terminal && phase != TransferPhase.Cancelling && (!upload.offered || upload.owner.transferProtocol),
                 canPause = !phase.terminal && phase != TransferPhase.Cancelling && phase != TransferPhase.WaitingConfirmation && upload.offered && upload.owner.transferProtocolVersion >= 2,
                 verified = phase == TransferPhase.Completed && upload.sha256.size == 32,
+                targetPeerId = upload.targetPeerId,
             ),
         )
     }
@@ -487,7 +488,9 @@ class Link(
                         return@bulk false
                     }
                     if (payload.bytes.size !in 1..MAX_IMAGE) {
-                        events.onSendRejected("$what is empty or too large")
+                        if (shouldReportCaptureRejection(emptyIsNoop)) {
+                            events.onSendRejected("$what is empty or too large")
+                        }
                         return@bulk false
                     }
                     if (!usable(owner)) return@bulk false
@@ -505,7 +508,9 @@ class Link(
                     false
                 }
             }
-        if (!accepted) events.onSendRejected("$what: transfer queue is full; try again")
+        if (!accepted && shouldReportCaptureRejection(emptyIsNoop)) {
+            events.onSendRejected("$what: transfer queue is full; try again")
+        }
     }
 
     fun sendWallpaperPreview(
@@ -550,6 +555,7 @@ class Link(
                         TransferPhase.Failed,
                         "Desktop is offline",
                         false,
+                        targetPeerId = targetPeerId,
                     ),
                 )
                 return@synchronized id

@@ -1380,10 +1380,10 @@ pub fn ensure_daemon() -> Result<(), String> {
         .map_err(|e| format!("Launching daemon: {e}"))
 }
 
-pub fn send_file_to_with_error(
+pub fn send_file_to_with_result(
     path: &Path,
     peer_id: Option<&str>,
-    on_error: impl FnOnce(String) + Send + 'static,
+    on_result: impl FnOnce(Result<String, String>) + Send + 'static,
 ) -> Result<(), String> {
     let metadata = fs::metadata(path).map_err(|e| format!("File unavailable: {e}"))?;
     if !metadata.is_file() && !metadata.is_dir() {
@@ -1392,6 +1392,11 @@ pub fn send_file_to_with_error(
     if metadata.is_file() && metadata.len() == 0 {
         return Err("Select a nonempty file".into());
     }
+    let display_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "file".to_owned());
     let path = fs::canonicalize(path).map_err(|e| format!("Resolving file: {e}"))?;
     let mut invocation = command()?;
     invocation.arg("send");
@@ -1405,22 +1410,25 @@ pub fn send_file_to_with_error(
         .spawn()
         .map_err(|e| format!("Queueing file: {e}"))?;
     // The queue lives in the daemon; the UI remains responsive during transfers,
-    // while any offline-target or transfer rejection is surfaced back asynchronously.
+    // while completion or transfer rejection is surfaced back asynchronously.
     std::thread::spawn(move || {
-        if let Ok(output) = child.wait_with_output()
-            && !output.status.success()
-        {
-            let raw = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let message = if raw.is_empty() {
-                format!("Send failed ({})", output.status)
+        if let Ok(output) = child.wait_with_output() {
+            if output.status.success() {
+                on_result(Ok(format!("Sent {display_name}")));
             } else {
-                raw.trim_start_matches("Error: ").to_owned()
-            };
-            on_error(message);
+                let raw = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let message = if raw.is_empty() {
+                    format!("Send failed ({})", output.status)
+                } else {
+                    raw.trim_start_matches("Error: ").to_owned()
+                };
+                on_result(Err(message));
+            }
         }
     });
     Ok(())
 }
+
 
 fn is_valid_recorded_shared_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 4096 || url.chars().any(char::is_control) {

@@ -59,6 +59,7 @@ const CAPTURE_TAG: &str = "photo";
 /// Explorer/CLI permits one outbound file at a time, so one fixed tag is both sufficient and
 /// desirable: every progress event updates the same Action Center row instead of creating a stack.
 const TRANSFER_TAG: &str = "file-send";
+const TRANSFER_RESULT_TAG: &str = "file-send-result";
 
 /// How many contact avatars are kept on disk.
 ///
@@ -216,17 +217,21 @@ pub enum Cmd {
     /// The helper process only streams the request/result and never has to initialize WinRT.
     TransferStart {
         name: String,
+        peer: String,
         total: u64,
     },
     TransferProgress {
         name: String,
+        peer: String,
         transferred: u64,
         total: u64,
         waiting_for_phone: bool,
     },
     TransferResult {
         name: String,
+        peer: String,
         success: bool,
+        error: String,
     },
     /// A deliberate http/https page share from the phone. The shell handles protocol activation;
     /// no Chrome internals, profile database or extra resident callback is involved.
@@ -724,16 +729,20 @@ fn pump(
             Cmd::Photo { path } => show_capture(notifier, &path, &mut staged, false),
             Cmd::Screenshot { path } => show_capture(notifier, &path, &mut staged, true),
             Cmd::File { path } => show_file(notifier, &path),
-            Cmd::TransferStart { name, total } => show_transfer(notifier, &name, total),
+            Cmd::TransferStart { name, peer, total } => show_transfer(notifier, &name, &peer, total),
             Cmd::TransferProgress {
                 name,
+                peer,
                 transferred,
                 total,
                 waiting_for_phone,
-            } => update_transfer(notifier, &name, transferred, total, waiting_for_phone),
-            Cmd::TransferResult { name, success } => {
-                update_transfer_result(notifier, &name, success)
-            }
+            } => update_transfer(notifier, &name, &peer, transferred, total, waiting_for_phone),
+            Cmd::TransferResult {
+                name,
+                peer,
+                success,
+                error,
+            } => show_transfer_result(notifier, &name, &peer, success, &error),
             Cmd::SharedUrl { url, title, source } => {
                 show_shared_url(notifier, &url, &title, &source)
             }
@@ -1291,69 +1300,81 @@ fn transfer_data(
     Ok(data)
 }
 
-fn transfer_result_data(name: &str, success: bool) -> Result<NotificationData> {
-    let data = NotificationData::new()?;
-    let values = data.Values()?;
-    values.Insert(&HSTRING::from("transferName"), &HSTRING::from(name))?;
-    values.Insert(
-        &HSTRING::from("transferTitle"),
-        &HSTRING::from(if success {
-            "Sent to phone"
-        } else {
-            "Couldn’t send to phone"
-        }),
-    )?;
-    values.Insert(&HSTRING::from("transferValue"), &HSTRING::from("1"))?;
-    values.Insert(
-        &HSTRING::from("transferPercent"),
-        &HSTRING::from(if success { "100%" } else { "Failed" }),
-    )?;
-    values.Insert(
-        &HSTRING::from("transferStatus"),
-        &HSTRING::from(if success { "Complete" } else { "Failed" }),
-    )?;
-    data.SetSequenceNumber(0)?;
-    Ok(data)
+fn transfer_target_label(peer: &str) -> &str {
+    let trimmed = peer.trim();
+    if trimmed.is_empty() {
+        "phone"
+    } else {
+        trimmed
+    }
 }
 
-fn show_transfer(notifier: &ToastNotifier, name: &str, total: u64) -> Result<()> {
+fn transfer_result_xml(name: &str, peer: &str, success: bool, error: &str) -> String {
+    let target = transfer_target_label(peer);
+    let heading = if success {
+        format!("Sent to {target}")
+    } else {
+        format!("Couldn’t send to {target}")
+    };
+    let detail = if !success && !error.trim().is_empty() {
+        format!("<text>{}</text>", escape(error.trim()))
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<toast>
+             <visual>
+               <binding template="ToastGeneric">
+                 <text>{heading}</text>
+                 <text>{name}</text>
+                 {detail}
+                 <text placement="attribution">Conduit</text>
+               </binding>
+             </visual>
+           </toast>"#,
+        heading = escape(&heading),
+        name = escape(name),
+        detail = detail,
+    )
+}
+
+fn show_transfer(notifier: &ToastNotifier, name: &str, peer: &str, total: u64) -> Result<()> {
     let xml = XmlDocument::new()?;
     xml.LoadXml(&HSTRING::from(transfer_xml()))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     toast.SetTag(&HSTRING::from(TRANSFER_TAG))?;
     toast.SetGroup(&HSTRING::from(GROUP))?;
-    toast.SetData(&transfer_data(
-        name,
-        0,
-        total,
-        "Sending to phone",
-        "Preparing",
-    )?)?;
+    let title = format!("Sending to {}", transfer_target_label(peer));
+    toast.SetData(&transfer_data(name, 0, total, &title, "Preparing")?)?;
     toast.SetSuppressPopup(false)?;
     notifier.Show(&toast)?;
-    debug!(name, total, "outbound transfer toast shown");
+    debug!(name, peer, total, "outbound transfer toast shown");
     Ok(())
 }
 
 fn update_transfer(
     notifier: &ToastNotifier,
     name: &str,
+    peer: &str,
     transferred: u64,
     total: u64,
     waiting_for_phone: bool,
 ) -> Result<()> {
+    let target = transfer_target_label(peer);
+    let title = format!("Sending to {target}");
     let status = if waiting_for_phone {
-        "Waiting for phone"
+        format!("Waiting for {target}")
     } else {
-        "Sending"
+        "Sending".to_owned()
     };
     let outcome = notifier.UpdateWithTagAndGroup(
-        &transfer_data(name, transferred, total, "Sending to phone", status)?,
+        &transfer_data(name, transferred, total, &title, &status)?,
         &HSTRING::from(TRANSFER_TAG),
         &HSTRING::from(GROUP),
     )?;
     debug!(
         name,
+        peer,
         transferred,
         total,
         ?outcome,
@@ -1362,13 +1383,30 @@ fn update_transfer(
     Ok(())
 }
 
-fn update_transfer_result(notifier: &ToastNotifier, name: &str, success: bool) -> Result<()> {
-    let outcome = notifier.UpdateWithTagAndGroup(
-        &transfer_result_data(name, success)?,
-        &HSTRING::from(TRANSFER_TAG),
-        &HSTRING::from(GROUP),
-    )?;
-    debug!(name, success, ?outcome, "outbound transfer toast completed");
+fn show_transfer_result(
+    notifier: &ToastNotifier,
+    name: &str,
+    peer: &str,
+    success: bool,
+    error: &str,
+) -> Result<()> {
+    if let Ok(history) = ToastNotificationManager::History() {
+        let _ = history.RemoveGroupedTagWithId(
+            &HSTRING::from(TRANSFER_TAG),
+            &HSTRING::from(GROUP),
+            &HSTRING::from(AUMID),
+        );
+    }
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(transfer_result_xml(
+        name, peer, success, error,
+    )))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    toast.SetTag(&HSTRING::from(TRANSFER_RESULT_TAG))?;
+    toast.SetGroup(&HSTRING::from(GROUP))?;
+    toast.SetSuppressPopup(false)?;
+    notifier.Show(&toast)?;
+    debug!(name, peer, success, "outbound transfer result toast shown");
     Ok(())
 }
 
@@ -1506,6 +1544,33 @@ mod tests {
         assert!(markup.contains("Send with Conduit"));
         assert!(markup.contains("{transferValue}"));
         assert_eq!(TRANSFER_TAG, "file-send");
+        assert_eq!(TRANSFER_RESULT_TAG, "file-send-result");
+        Ok(())
+    }
+
+    #[test]
+    fn outbound_transfer_result_markup_shows_sent_and_failure_copy() -> Result<()> {
+        let sent_xml = XmlDocument::new()?;
+        sent_xml.LoadXml(&HSTRING::from(transfer_result_xml(
+            "report.pdf",
+            "OnePlus 12",
+            true,
+            "",
+        )))?;
+        let sent = sent_xml.GetXml()?.to_string();
+        assert!(sent.contains("Sent to OnePlus 12"));
+        assert!(sent.contains("report.pdf"));
+
+        let failed_xml = XmlDocument::new()?;
+        failed_xml.LoadXml(&HSTRING::from(transfer_result_xml(
+            "clip.mp4",
+            "",
+            false,
+            "Connection lost",
+        )))?;
+        let failed = failed_xml.GetXml()?.to_string();
+        assert!(failed.contains("Couldn’t send to phone"));
+        assert!(failed.contains("Connection lost"));
         Ok(())
     }
 

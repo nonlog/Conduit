@@ -29,7 +29,7 @@ internal class CompanionLinks(
     private val onChange: () -> Unit,
     private val onIncomingText: (String, String) -> Unit,
     private val onIncomingImage: (String, ByteArray, Boolean, Boolean) -> Unit,
-    private val onTransferEvent: (FileTransfer) -> Unit,
+    private val onTransferEvent: (String, FileTransfer) -> Unit,
     private val onError: (String) -> Unit,
     private val onAction: (NotifAction) -> Unit,
     private val onForgotten: (String) -> Unit,
@@ -288,7 +288,7 @@ internal class CompanionLinks(
                 override fun onText(text: String) = onIncomingText(id, text)
                 override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean) =
                     onIncomingImage(id, png, photo, screenshot)
-                override fun onTransfer(transfer: FileTransfer) = onTransferEvent(transfer)
+                override fun onTransfer(transfer: FileTransfer) = onTransferEvent(id, transfer)
                 override fun onSendRejected(reason: String) = onError(reason)
                 override fun onTransfersIdle() {
                     main.post {

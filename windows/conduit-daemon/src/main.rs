@@ -2828,7 +2828,9 @@ async fn serve(
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
+                    peer: peer_hello.device_name.trim().to_owned(),
                     success: false,
+                    error: reason.to_owned(),
                 });
             }
         }
@@ -3007,8 +3009,9 @@ async fn serve(
                             active.last_progress = std::time::Instant::now();
                             active.request.progress.send_replace(control::TransferProgress { transferred: frame.bytes, total: frame.total });
                             if let Some(toasts) = toasts {
-                                if frame.kind == pb::Kind::FileOffer { toasts.post(toast::Cmd::TransferStart { name, total: frame.total }); }
-                                else { toasts.post(toast::Cmd::TransferProgress { name, transferred: frame.bytes, total: frame.total, waiting_for_phone: waiting }); }
+                                let peer = peer_hello.device_name.trim().to_owned();
+                                if frame.kind == pb::Kind::FileOffer { toasts.post(toast::Cmd::TransferStart { name, peer, total: frame.total }); }
+                                else { toasts.post(toast::Cmd::TransferProgress { name, peer, transferred: frame.bytes, total: frame.total, waiting_for_phone: waiting }); }
                             }
                         }
                     }
@@ -3020,6 +3023,20 @@ async fn serve(
                             metrics.frames_out.fetch_add(1, Ordering::Relaxed);
                         }
                         transfers.update(owner, &active.request.id, active.sent, "failed", &reason);
+                        if let Some(toasts) = toasts {
+                            toasts.post(toast::Cmd::TransferResult {
+                                name: active
+                                    .request
+                                    .path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                peer: peer_hello.device_name.trim().to_owned(),
+                                success: false,
+                                error: reason.clone(),
+                            });
+                        }
                         active.request.finish(Err(reason));
                         sending = None;
                     }
@@ -3728,7 +3745,9 @@ async fn serve(
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned(),
+                        peer: peer_hello.device_name.trim().to_owned(),
                         success: result.success,
+                        error: if result.success { String::new() } else { reason.clone() },
                     });
                 }
                 active

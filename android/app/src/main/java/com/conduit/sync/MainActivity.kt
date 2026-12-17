@@ -402,7 +402,10 @@ class MainActivity : ComponentActivity() {
         }.isSuccess
         android.widget.Toast.makeText(
             this,
-            if (ok) "Sending to ${phone.name} via ${phone.viaDesktopName}" else "Cannot read selected file",
+            tr(
+                resolveConduitLang(Settings.language),
+                if (ok) "Sending to ${phone.name} via ${phone.viaDesktopName}" else "Cannot read selected file",
+            ),
             android.widget.Toast.LENGTH_SHORT,
         ).show()
     }

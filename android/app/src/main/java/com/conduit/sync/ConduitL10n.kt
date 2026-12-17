@@ -178,6 +178,9 @@ private val EXACT_ZH: Map<String, String> = mapOf(
     "Sent" to "已发送",
     "Received" to "已接收",
     "Clear history" to "清空历史",
+    "File transfer progress" to "文件传输进度",
+    "Transfer completed" to "传输完成提醒",
+    "Cannot read selected file" to "无法读取所选文件",
 )
 
 private fun dynamicZh(s: String): String? {
@@ -204,6 +207,28 @@ private fun dynamicZh(s: String): String? {
             "正在发送到 " + parts[0] + "（经由 " + parts[1] + "）"
         } else {
             "正在发送到 " + target
+        }
+    }
+    if (s.startsWith("Sent to ")) {
+        val target = s.removePrefix("Sent to ")
+        return "已发送到 " + target
+    }
+    if (s.startsWith("Sent ") && s.contains(" to ")) {
+        val body = s.removePrefix("Sent ")
+        val idx = body.lastIndexOf(" to ")
+        if (idx > 0) {
+            val what = body.substring(0, idx)
+            val target = body.substring(idx + 4)
+            val whatZh =
+                when {
+                    what == "file" -> "文件"
+                    what == "files" -> "文件"
+                    what == "text" -> "文本"
+                    what == "link" -> "链接"
+                    what.endsWith(" files") -> what.removeSuffix(" files") + " 个文件"
+                    else -> what
+                }
+            return "已发送" + whatZh + "到 " + target
         }
     }
     if (s.startsWith("Sending ") && s.contains(" to ")) {
@@ -233,6 +258,7 @@ private fun dynamicZh(s: String): String? {
             val whatZh =
                 when {
                     what == "file" -> "文件"
+                    what == "text" -> "文本"
                     what == "link" -> "链接"
                     what.endsWith(" files") -> what.removeSuffix(" files") + " 个文件"
                     else -> what

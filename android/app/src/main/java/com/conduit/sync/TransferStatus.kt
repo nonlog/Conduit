@@ -25,6 +25,8 @@ data class FileTransfer(
     val verified: Boolean = false,
     val contentUri: String? = null,
     val mimeType: String? = null,
+    val targetPeerId: String = "",
+    val peerName: String = "",
 ) {
     val fraction: Float
         get() = if (total <= 0L) 0f else (transferred.toDouble() / total.toDouble())

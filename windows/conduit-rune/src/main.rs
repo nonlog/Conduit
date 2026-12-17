@@ -755,12 +755,15 @@ impl Ui {
             else {
                 return Ok(());
             };
-            bridge::send_file_to_with_error(&path, peer_id.as_deref(), move |error| {
+            bridge::send_file_to_with_result(&path, peer_id.as_deref(), move |outcome| {
                 let next = bridge::snapshot();
                 if let Some(handle) = handle {
                     handle.update(move |ui, _| {
                         ui.sync(next);
-                        ui.show_notice(&error, NoticeKind::Error);
+                        match outcome {
+                            Ok(message) => ui.show_notice(&message, NoticeKind::Success),
+                            Err(error) => ui.show_notice(&error, NoticeKind::Error),
+                        };
                     });
                 }
             })
@@ -789,12 +792,15 @@ impl Ui {
             let Some(path) = rfd::FileDialog::new().set_title("Send a file").pick_file() else {
                 return Ok(());
             };
-            bridge::send_file_to_with_error(&path, peer_id.as_deref(), move |error| {
+            bridge::send_file_to_with_result(&path, peer_id.as_deref(), move |outcome| {
                 let next = bridge::snapshot();
                 if let Some(handle) = handle {
                     handle.update(move |ui, _| {
                         ui.sync(next);
-                        ui.show_notice(&error, NoticeKind::Error);
+                        match outcome {
+                            Ok(message) => ui.show_notice(&message, NoticeKind::Success),
+                            Err(error) => ui.show_notice(&error, NoticeKind::Error),
+                        };
                     });
                 }
             })
@@ -1019,12 +1025,15 @@ impl Ui {
             let mut failures = Vec::new();
             for path in files {
                 let handle = HANDLE.get().cloned();
-                if let Err(error) = bridge::send_file_to_with_error(&path, None, move |error| {
+                if let Err(error) = bridge::send_file_to_with_result(&path, None, move |outcome| {
                     let next = bridge::snapshot();
                     if let Some(handle) = handle {
                         handle.update(move |ui, _| {
                             ui.sync(next);
-                            ui.show_notice(&error, NoticeKind::Error);
+                            match outcome {
+                                Ok(message) => ui.show_notice(&message, NoticeKind::Success),
+                                Err(error) => ui.show_notice(&error, NoticeKind::Error),
+                            };
                         });
                     }
                 }) {

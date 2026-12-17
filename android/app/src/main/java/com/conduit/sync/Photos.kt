@@ -1,6 +1,7 @@
 package com.conduit.sync
 
 import android.Manifest
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
@@ -54,19 +55,51 @@ class Photos(private val context: Context, private val links: () -> List<Link>) 
      * scanner's several writes per file cost one transfer instead of several.
      */
     private var lastId = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var scanScheduled = false
 
-    private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+    private val dispatchScan = Runnable {
+        scanScheduled = false
+        if (!active) return@Runnable
+        val recipients = links()
+        if (recipients.isEmpty()) return@Runnable
+        val payload = lazy(LazyThreadSafetyMode.SYNCHRONIZED) { next() }
+        recipients.forEach { link ->
+            link.sendImage("photo", photo = true, emptyIsNoop = true) { payload.value }
+        }
+    }
+
+    private fun handleMediaChange(flags: Int) {
+        if (!active) return
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            shouldIgnoreMediaStoreChange(
+                flags = flags,
+                notifyDelete = ContentResolver.NOTIFY_DELETE,
+                notifyInsert = ContentResolver.NOTIFY_INSERT,
+                notifyUpdate = ContentResolver.NOTIFY_UPDATE,
+            )
+        ) {
+            return
+        }
+        if (links().isEmpty()) return
+        if (!scanScheduled) {
+            scanScheduled = true
+            mainHandler.postDelayed(dispatchScan, BURST_COALESCE_MS)
+        }
+    }
+
+    private val observer = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            // Deliberately nothing here. The query, the decode and the encode are all far
-            // too heavy for a callback, and `sendImage` already runs its lambda on the
-            // thread dedicated to outbound frames. The notified URI is ignored on purpose:
-            // it is not always the item, so the newest row is looked up either way.
-            val recipients = links()
-            if (recipients.isEmpty()) return
-            val payload = lazy(LazyThreadSafetyMode.SYNCHRONIZED) { next() }
-            recipients.forEach { link ->
-                link.sendImage("photo", photo = true, emptyIsNoop = true) { payload.value }
-            }
+            handleMediaChange(flags = 0)
+        }
+
+        override fun onChange(selfChange: Boolean, uri: Uri?, flags: Int) {
+            handleMediaChange(flags)
+        }
+
+        override fun onChange(selfChange: Boolean, uris: Collection<Uri>, flags: Int) {
+            handleMediaChange(flags)
         }
     }
 
@@ -94,6 +127,8 @@ class Photos(private val context: Context, private val links: () -> List<Link>) 
     fun stop() {
         if (!active) return
         context.contentResolver.unregisterContentObserver(observer)
+        mainHandler.removeCallbacks(dispatchScan)
+        scanScheduled = false
         active = false
     }
 
@@ -107,21 +142,41 @@ class Photos(private val context: Context, private val links: () -> List<Link>) 
     }
 
     private fun newest(): Pair<Long, Uri>? = runCatching {
-        context.contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+        val hasTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val projection = if (hasTrashed) {
             arrayOf(
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.RELATIVE_PATH,
                 MediaStore.Images.Media.DATE_ADDED,
                 MediaStore.Images.Media.DATE_TAKEN,
-            ),
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.IS_PENDING,
+                MediaStore.Images.Media.IS_TRASHED,
+            )
+        } else {
+            arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.DATE_TAKEN,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.IS_PENDING,
+            )
+        }
+        val selection =
             // Only real camera captures under DCIM/Camera/. Subfolders like DCIM/MyAlbums/
-            // (user albums or extracted archives) and images without a fresh DATE_TAKEN
-            // must never trigger photo sync. Screenshots are handled separately by [Screenshots].
+            // (user albums or extracted archives), pending/trashed rows, and images without
+            // a fresh DATE_TAKEN must never trigger photo sync.
             "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND " +
                 "${MediaStore.Images.Media.DATE_ADDED} > ? AND " +
                 "${MediaStore.Images.Media.DATE_TAKEN} IS NOT NULL AND " +
-                "${MediaStore.Images.Media.DATE_TAKEN} >= ?",
+                "${MediaStore.Images.Media.DATE_TAKEN} >= ? AND " +
+                "${MediaStore.Images.Media.IS_PENDING} = 0" +
+                if (hasTrashed) " AND ${MediaStore.Images.Media.IS_TRASHED} = 0" else ""
+        context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
             arrayOf(
                 CAMERA_PATH_PREFIX,
                 since.toString(),
@@ -136,7 +191,10 @@ class Photos(private val context: Context, private val links: () -> List<Link>) 
                 val relPath = cursor.getString(1).orEmpty()
                 val dateAdded = cursor.getLong(2)
                 val dateTaken = if (cursor.isNull(3)) null else cursor.getLong(3)
-                if (!isNewCameraPhoto(relPath, dateAdded, dateTaken, since)) continue
+                val displayName = cursor.getString(4).orEmpty()
+                val isPending = cursor.getInt(5)
+                val isTrashed = if (hasTrashed) cursor.getInt(6) else 0
+                if (!isNewCameraPhoto(relPath, dateAdded, dateTaken, since, displayName, isTrashed, isPending)) continue
                 return@use id to ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
             }
             null
@@ -165,20 +223,28 @@ class Photos(private val context: Context, private val links: () -> List<Link>) 
     companion object {
         internal const val CAMERA_PATH_PREFIX = "DCIM/Camera/%"
         internal const val CAPTURE_CLOCK_SKEW_SECS = 15L
+        private const val BURST_COALESCE_MS = 150L
 
         /**
          * Pure predicate: true only for newly captured camera photos in `DCIM/Camera/`
-         * with a fresh `DATE_TAKEN` timestamp. Rejects extracted archive images in
-         * `DCIM/MyAlbums/...`, screenshots, and old copied photos.
+         * with a fresh `DATE_TAKEN` timestamp. Rejects trashed/pending/hidden files,
+         * extracted archive images in `DCIM/MyAlbums/...`, screenshots, and old copied photos.
          */
         internal fun isNewCameraPhoto(
             relativePath: String?,
             dateAddedSec: Long,
             dateTakenMs: Long?,
             sinceSec: Long,
+            displayName: String? = null,
+            isTrashed: Int = 0,
+            isPending: Int = 0,
         ): Boolean {
+            if (isTrashed != 0 || isPending != 0) return false
             val norm = relativePath?.replace('\\', '/').orEmpty()
             if (!norm.startsWith("DCIM/Camera/", ignoreCase = true)) return false
+            if (norm.contains("/.")) return false
+            val name = displayName.orEmpty()
+            if (name.startsWith(".")) return false
             if (dateAddedSec <= sinceSec) return false
             val taken = dateTakenMs ?: return false
             if (taken <= 0L) return false

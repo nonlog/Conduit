@@ -14,4 +14,18 @@ class CaptureFeedbackTest {
     @Test fun explicitRequestDoesNotSilentlyDiscardMissingContent() {
         assertTrue(shouldReportMissingCapture(emptyIsNoop = false, loadFailed = false))
     }
+    @Test fun passiveObserverSuppressesQueueFullAndOversizeRejections() {
+        assertFalse(shouldReportCaptureRejection(emptyIsNoop = true))
+        assertTrue(shouldReportCaptureRejection(emptyIsNoop = false))
+    }
+    @Test fun mediaStoreDeleteCallbacksAreIgnored() {
+        val insert = 1 shl 2
+        val update = 1 shl 3
+        val delete = 1 shl 4
+        assertTrue(shouldIgnoreMediaStoreChange(delete, delete, insert, update))
+        assertTrue(shouldIgnoreMediaStoreChange(delete or update, delete, insert, update))
+        assertFalse(shouldIgnoreMediaStoreChange(insert, delete, insert, update))
+        assertFalse(shouldIgnoreMediaStoreChange(update, delete, insert, update))
+        assertFalse(shouldIgnoreMediaStoreChange(0, delete, insert, update))
+    }
 }

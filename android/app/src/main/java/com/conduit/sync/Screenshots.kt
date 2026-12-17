@@ -1,9 +1,11 @@
 package com.conduit.sync
 
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -12,7 +14,6 @@ import android.util.Log
 private const val TAG = "conduit.screenshot"
 private const val PATH = "Pictures/Screenshots/%"
 private const val DCIM_PATH = "DCIM/Screenshots/%"
-private const val NAME_PREFIX = "Screenshot_"
 
 class Screenshots(
     private val context: Context,
@@ -23,25 +24,61 @@ class Screenshots(
     private var since = 0L
     private var active = false
     private var lastId = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var scanScheduled = false
 
-    private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+    private val dispatchScan = Runnable {
+        scanScheduled = false
+        if (!active) return@Runnable
+        val desktops = links()
+        val phones = phoneLinks()
+        if (desktops.isEmpty() && phones.isEmpty()) return@Runnable
+        val payload = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            next()?.also { onPayloadReady(it.bytes) }
+        }
+        desktops.forEach { link ->
+            link.sendImage("screenshot", photo = true, screenshot = true, emptyIsNoop = true) {
+                payload.value
+            }
+        }
+        phones.forEach { link ->
+            link.sendImage("screenshot", photo = false, screenshot = false, emptyIsNoop = true) {
+                payload.value
+            }
+        }
+    }
+
+    private fun handleMediaChange(flags: Int) {
+        if (!active) return
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            shouldIgnoreMediaStoreChange(
+                flags = flags,
+                notifyDelete = ContentResolver.NOTIFY_DELETE,
+                notifyInsert = ContentResolver.NOTIFY_INSERT,
+                notifyUpdate = ContentResolver.NOTIFY_UPDATE,
+            )
+        ) {
+            return
+        }
+        if (links().isEmpty() && phoneLinks().isEmpty()) return
+        if (!scanScheduled) {
+            scanScheduled = true
+            mainHandler.postDelayed(dispatchScan, BURST_COALESCE_MS)
+        }
+    }
+
+    private val observer = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            val desktops = links()
-            val phones = phoneLinks()
-            if (desktops.isEmpty() && phones.isEmpty()) return
-            val payload = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-                next()?.also { onPayloadReady(it.bytes) }
-            }
-            desktops.forEach { link ->
-                link.sendImage("screenshot", photo = true, screenshot = true, emptyIsNoop = true) {
-                    payload.value
-                }
-            }
-            phones.forEach { link ->
-                link.sendImage("screenshot", photo = false, screenshot = false, emptyIsNoop = true) {
-                    payload.value
-                }
-            }
+            handleMediaChange(flags = 0)
+        }
+
+        override fun onChange(selfChange: Boolean, uri: Uri?, flags: Int) {
+            handleMediaChange(flags)
+        }
+
+        override fun onChange(selfChange: Boolean, uris: Collection<Uri>, flags: Int) {
+            handleMediaChange(flags)
         }
     }
 
@@ -64,6 +101,8 @@ class Screenshots(
     fun stop() {
         if (!active) return
         context.contentResolver.unregisterContentObserver(observer)
+        mainHandler.removeCallbacks(dispatchScan)
+        scanScheduled = false
         active = false
     }
 
@@ -76,18 +115,37 @@ class Screenshots(
     }
 
     private fun nextRow(): Pair<Long, Uri>? = runCatching {
-        context.contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+        val hasTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val projection = if (hasTrashed) {
             arrayOf(
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.DISPLAY_NAME,
                 MediaStore.Images.Media.RELATIVE_PATH,
                 MediaStore.Images.Media.DATE_ADDED,
                 MediaStore.Images.Media.DATE_TAKEN,
-            ),
+                MediaStore.Images.Media.IS_PENDING,
+                MediaStore.Images.Media.IS_TRASHED,
+            )
+        } else {
+            arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.DATE_TAKEN,
+                MediaStore.Images.Media.IS_PENDING,
+            )
+        }
+        val selection =
             "(" + MediaStore.Images.Media.RELATIVE_PATH + " LIKE ? OR " + MediaStore.Images.Media.RELATIVE_PATH + " LIKE ?) AND " +
                 MediaStore.Images.Media.DATE_ADDED + " > ? AND " +
-                MediaStore.Images.Media._ID + " > ?",
+                MediaStore.Images.Media._ID + " > ? AND " +
+                MediaStore.Images.Media.IS_PENDING + " = 0" +
+                if (hasTrashed) " AND " + MediaStore.Images.Media.IS_TRASHED + " = 0" else ""
+        context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
             arrayOf(PATH, DCIM_PATH, since.toString(), lastId.toString()),
             MediaStore.Images.Media._ID + " ASC",
         )?.use { cursor ->
@@ -97,7 +155,9 @@ class Screenshots(
                 val relPath = cursor.getString(2).orEmpty()
                 val dateAdded = cursor.getLong(3)
                 val dateTaken = if (cursor.isNull(4)) null else cursor.getLong(4)
-                if (!isNewScreenshot(relPath, name, dateAdded, dateTaken, since)) continue
+                val isPending = cursor.getInt(5)
+                val isTrashed = if (hasTrashed) cursor.getInt(6) else 0
+                if (!isNewScreenshot(relPath, name, dateAdded, dateTaken, since, isTrashed, isPending)) continue
                 return@use id to ContentUris.withAppendedId(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                     id,
@@ -108,13 +168,18 @@ class Screenshots(
     }.onFailure { Log.w(TAG, "could not query screenshots", it) }.getOrNull()
 
     internal companion object {
+        private const val BURST_COALESCE_MS = 150L
+
         fun isNewScreenshot(
             relativePath: String,
             displayName: String,
             dateAddedSec: Long,
             dateTakenMs: Long?,
             sinceSec: Long,
+            isTrashed: Int = 0,
+            isPending: Int = 0,
         ): Boolean {
+            if (isTrashed != 0 || isPending != 0) return false
             val normalizedPath = relativePath.replace('\\', '/')
             val inScreenshotDir =
                 normalizedPath.startsWith("Pictures/Screenshots/", ignoreCase = true) ||
@@ -122,7 +187,8 @@ class Screenshots(
                     normalizedPath.equals("Pictures/Screenshots", ignoreCase = true) ||
                     normalizedPath.equals("DCIM/Screenshots", ignoreCase = true)
             if (!inScreenshotDir) return false
-            if (displayName.startsWith(".pending-")) return false
+            if (normalizedPath.contains("/.")) return false
+            if (displayName.startsWith(".")) return false
             if (dateAddedSec <= sinceSec) return false
             if (dateTakenMs != null && dateTakenMs > 0L && (dateTakenMs / 1000L) < sinceSec - 60L) {
                 return false

@@ -318,7 +318,7 @@ class ShareActivity : ComponentActivity() {
                     TAG,
                     "sharing web page instead of ${uris.size} auxiliary URI(s); type=${intent.type}",
                 )
-                toast(if (targetConnected) "Sending link to $peer" else "Queued link for $peer")
+                toast(if (targetConnected) "Sent link to $peer" else "Queued link for $peer")
             }
             uris.isNotEmpty() -> {
                 val sending = boundedShare(uris)
@@ -366,7 +366,7 @@ class ShareActivity : ComponentActivity() {
                         .putExtra(Intent.EXTRA_TEXT, text)
                         .putExtra(Intent.EXTRA_TITLE, title),
                 )
-                toast("Sending to $peer")
+                toast(if (targetConnected) "Sent text to $peer" else "Queued text for $peer")
             }
             else -> {
                 Log.w(TAG, "share intent ${intent.action} carried nothing we can send")
