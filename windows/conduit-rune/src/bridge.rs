@@ -1429,7 +1429,6 @@ pub fn send_file_to_with_result(
     Ok(())
 }
 
-
 fn is_valid_recorded_shared_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 4096 || url.chars().any(char::is_control) {
         return false;

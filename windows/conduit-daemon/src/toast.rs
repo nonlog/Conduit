@@ -729,14 +729,23 @@ fn pump(
             Cmd::Photo { path } => show_capture(notifier, &path, &mut staged, false),
             Cmd::Screenshot { path } => show_capture(notifier, &path, &mut staged, true),
             Cmd::File { path } => show_file(notifier, &path),
-            Cmd::TransferStart { name, peer, total } => show_transfer(notifier, &name, &peer, total),
+            Cmd::TransferStart { name, peer, total } => {
+                show_transfer(notifier, &name, &peer, total)
+            }
             Cmd::TransferProgress {
                 name,
                 peer,
                 transferred,
                 total,
                 waiting_for_phone,
-            } => update_transfer(notifier, &name, &peer, transferred, total, waiting_for_phone),
+            } => update_transfer(
+                notifier,
+                &name,
+                &peer,
+                transferred,
+                total,
+                waiting_for_phone,
+            ),
             Cmd::TransferResult {
                 name,
                 peer,
