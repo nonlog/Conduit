@@ -91,6 +91,9 @@ async fn relay_connect(endpoint: &str, relay_proxy: Option<&str>) -> Result<toki
             .with_context(|| format!("dialling relay {endpoint}"))?,
     };
     stream.set_nodelay(true)?;
+    // Keep kernel send buffers bounded on WAN relay paths so bulk file chunks cannot build
+    // multi-megabyte head-of-line queues that stall interactive clipboard sync.
+    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(64 * 1024);
     // A parked connection can sit here for hours before a partner arrives. The relay enables
     // keepalive on its half, but that is not enough: if the relay/NAT path dies silently, the
     // server may reap its waiter while Windows keeps the local socket in ESTABLISHED. Without

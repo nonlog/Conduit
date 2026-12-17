@@ -9,6 +9,8 @@
 use anyhow::{anyhow, Result};
 use clipboard_win::monitor::{Monitor, Shutdown};
 use clipboard_win::{formats, Getter as _, Setter as _};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,11 +70,25 @@ fn to_crlf(s: &str) -> String {
 }
 
 /// How long a remote write's `WM_CLIPBOARDUPDATE` echo is suppressed.
-const REMOTE_ECHO_WINDOW: Duration = Duration::from_secs(3);
+const REMOTE_ECHO_WINDOW: Duration = Duration::from_secs(6);
 
 /// Duplicate `WM_CLIPBOARDUPDATE` bursts from a single `Ctrl+C` (e.g. multi-format writes)
 /// are suppressed within this window, while an intentional re-copy afterwards is sent again.
 const LOCAL_BURST_WINDOW: Duration = Duration::from_millis(1500);
+
+/// How long an image hash is remembered across peers so slow-relay or 3-device mesh echoes loop 0 times.
+const RECENT_IMAGE_WINDOW: Duration = Duration::from_secs(30);
+
+/// How long a text item is remembered across peers to suppress rapid multi-path relay echoes.
+const RECENT_TEXT_WINDOW: Duration = Duration::from_secs(5);
+
+const RECENT_CACHE_CAP: usize = 8;
+
+pub fn image_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
 
 /// Bounded backoff delays when another clipboard monitor (Ditto, PowerToys, Chromium) holds
 /// `OpenClipboard` at the moment `WM_CLIPBOARDUPDATE` arrives. Fast path is 0 ms.
@@ -89,7 +105,7 @@ enum Seen {
     #[default]
     Nothing,
     Text(String),
-    Image(usize),
+    Image([u8; 32]),
     Files(Vec<PathBuf>),
 }
 
@@ -99,6 +115,8 @@ enum Seen {
 struct EchoGuard {
     remote_write: Option<(Seen, Instant)>,
     last_local: Option<(Seen, Instant)>,
+    recent_images: VecDeque<([u8; 32], Instant)>,
+    recent_texts: VecDeque<(String, Instant)>,
 }
 
 impl EchoGuard {
@@ -120,6 +138,63 @@ impl EchoGuard {
         self.remote_write = Some((seen, now));
     }
 
+    fn refresh_remote_write(&mut self, seen: Seen, now: Instant) {
+        self.remote_write = Some((seen, now));
+    }
+
+    fn prune_recent(&mut self, now: Instant) {
+        while self
+            .recent_images
+            .front()
+            .is_some_and(|pair| now.saturating_duration_since(pair.1) > RECENT_IMAGE_WINDOW)
+        {
+            self.recent_images.pop_front();
+        }
+        while self
+            .recent_texts
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) > RECENT_TEXT_WINDOW)
+        {
+            self.recent_texts.pop_front();
+        }
+    }
+
+    fn record_image_digest(&mut self, digest: [u8; 32], now: Instant) {
+        self.prune_recent(now);
+        self.recent_images.retain(|(d, _)| *d != digest);
+        self.recent_images.push_back((digest, now));
+        while self.recent_images.len() > RECENT_CACHE_CAP {
+            self.recent_images.pop_front();
+        }
+    }
+
+    fn record_if_fresh_remote_image(&mut self, digest: [u8; 32], now: Instant) -> bool {
+        self.prune_recent(now);
+        if self.recent_images.iter().any(|(d, _)| *d == digest) {
+            return false;
+        }
+        self.record_image_digest(digest, now);
+        true
+    }
+
+    fn record_text_recent(&mut self, text: &str, now: Instant) {
+        self.prune_recent(now);
+        self.recent_texts.retain(|(t, _)| t != text);
+        self.recent_texts.push_back((text.to_owned(), now));
+        while self.recent_texts.len() > RECENT_CACHE_CAP {
+            self.recent_texts.pop_front();
+        }
+    }
+
+    fn record_if_fresh_remote_text(&mut self, text: &str, now: Instant) -> bool {
+        self.prune_recent(now);
+        if self.recent_texts.iter().any(|pair| pair.0 == text) {
+            return false;
+        }
+        self.record_text_recent(text, now);
+        true
+    }
+
     /// Clears a pending remote-write echo record when the OS clipboard write failed,
     /// so a retry or explicit Copy click is never blocked by a failed attempt.
     fn clear_remote_write(&mut self, seen: &Seen) {
@@ -136,7 +211,9 @@ impl EchoGuard {
     fn should_emit_local(&mut self, seen: &Seen, now: Instant) -> bool {
         if let Some((remote, at)) = &self.remote_write {
             if *remote == *seen && now.saturating_duration_since(*at) <= REMOTE_ECHO_WINDOW {
-                self.remote_write = None;
+                if !matches!(seen, Seen::Image(..)) {
+                    self.remote_write = None;
+                }
                 return false;
             }
         }
@@ -146,6 +223,11 @@ impl EchoGuard {
             }
         }
         self.last_local = Some((seen.clone(), now));
+        match seen {
+            Seen::Image(digest) => self.record_image_digest(*digest, now),
+            Seen::Text(text) => self.record_text_recent(text, now),
+            _ => {}
+        }
         true
     }
 }
@@ -229,6 +311,27 @@ impl Bridge {
         });
     }
 
+    /// Returns `false` if this exact image was already received, relayed, or sent recently.
+    pub fn record_if_fresh_remote_image(&self, bytes: &[u8]) -> bool {
+        let digest = image_digest(bytes);
+        let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+        guard.record_if_fresh_remote_image(digest, Instant::now())
+    }
+
+    /// Remembers a derived/transcoded image digest so peers echoing it back are suppressed.
+    pub fn record_image_digest(&self, bytes: &[u8]) {
+        let digest = image_digest(bytes);
+        let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+        guard.record_image_digest(digest, Instant::now());
+    }
+
+    /// Returns `false` if this exact text was already received, relayed, or sent recently.
+    pub fn record_if_fresh_remote_text(&self, text: &str) -> bool {
+        let normalised = to_lf(text);
+        let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+        guard.record_if_fresh_remote_text(&normalised, Instant::now())
+    }
+
     /// Puts remote text on the local clipboard with bounded backoff on `OpenClipboard` contention.
     pub fn apply(&self, text: &str) -> Result<()> {
         let normalised = to_lf(text);
@@ -298,17 +401,23 @@ impl Bridge {
     /// Blocking and slow enough to matter — a 10 MiB screenshot is a decode plus an
     /// encode — so callers hand this to `spawn_blocking` rather than run it on a worker.
     pub fn apply_image(&self, png: &[u8]) -> Result<()> {
-        let seen = Seen::Image(png.len());
+        let digest = image_digest(png);
+        let seen = Seen::Image(digest);
         {
             let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
             if !guard.begin_remote_write(seen.clone(), Instant::now()) {
                 debug!("duplicate remote image within burst window, skipped");
                 return Ok(());
             }
+            guard.record_image_digest(digest, Instant::now());
         }
         let dib = image::png_to_dib(png)?;
         let png_format =
             png_format().ok_or_else(|| anyhow!("could not register the PNG format"))?;
+        {
+            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
+            guard.refresh_remote_write(seen.clone(), Instant::now());
+        }
 
         // One open session for both formats. Two `set_clipboard` calls would each empty
         // the clipboard first, so the second would delete the first — and an app that
@@ -325,9 +434,11 @@ impl Bridge {
                 .map_err(|e| anyhow!("writing CF_DIB to the clipboard failed: {e}"))
         })
         .and_then(|inner| inner);
+        let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
         if result.is_err() {
-            let mut guard = self.guard.lock().expect("clipboard mutex poisoned");
             guard.clear_remote_write(&seen);
+        } else {
+            guard.refresh_remote_write(seen, Instant::now());
         }
         result
     }
@@ -540,7 +651,7 @@ fn pump(
                     warn!(bytes = png.len(), "image too large to sync, skipped");
                     continue;
                 }
-                Seen::Image(png.len())
+                Seen::Image(image_digest(png))
             }
             Clip::Files(paths) => Seen::Files(paths.clone()),
         };
@@ -583,9 +694,11 @@ mod tests {
         // Both arms of `Seen` are compared with the same `==`, so a bridge that
         // stored the wrong arm would suppress a real clip. Length collision between
         // the two variants must not read as equal.
-        assert_ne!(Seen::Text("abcd".into()), Seen::Image(4));
-        assert_eq!(Seen::Image(4), Seen::Image(4));
-        assert_ne!(Seen::Image(4), Seen::Image(5));
+        let a = image_digest(b"abcd");
+        let b = image_digest(b"abcde");
+        assert_ne!(Seen::Text("abcd".into()), Seen::Image(a));
+        assert_eq!(Seen::Image(a), Seen::Image(a));
+        assert_ne!(Seen::Image(a), Seen::Image(b));
         assert_ne!(Seen::Nothing, Seen::Text(String::new()));
     }
 
@@ -638,6 +751,28 @@ mod tests {
         // Explicit write records echo suppression without skipping within burst window.
         guard.record_explicit_write(otp.clone(), t0 + Duration::from_millis(50));
         assert!(!guard.should_emit_local(&otp, t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn echo_guard_suppresses_repeated_image_updates_and_cross_peer_loops() {
+        let mut guard = EchoGuard::default();
+        let t0 = Instant::now();
+        let img = image_digest(b"png-bytes-1");
+        let other = image_digest(b"png-bytes-2");
+        let seen = Seen::Image(img);
+
+        assert!(guard.begin_remote_write(seen.clone(), t0));
+        // Multi-format PNG + CF_DIB writes can trigger multiple OS clipboard updates.
+        assert!(!guard.should_emit_local(&seen, t0 + Duration::from_millis(50)));
+        assert!(!guard.should_emit_local(&seen, t0 + Duration::from_millis(200)));
+        // A genuinely different local image still broadcasts immediately.
+        assert!(guard.should_emit_local(&Seen::Image(other), t0 + Duration::from_millis(250)));
+
+        // Both locally emitted and recently received image digests are deduplicated for 30s.
+        assert!(!guard.record_if_fresh_remote_image(other, t0 + Duration::from_secs(10)));
+        assert!(guard.record_if_fresh_remote_image(img, t0 + Duration::from_secs(1)));
+        assert!(!guard.record_if_fresh_remote_image(img, t0 + Duration::from_secs(15)));
+        assert!(guard.record_if_fresh_remote_image(img, t0 + Duration::from_secs(35)));
     }
 
     #[test]

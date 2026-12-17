@@ -10,7 +10,7 @@ internal object PhoneMeshPolicy {
     const val PHONE_LAN_PORT = 41114
     private const val P2P_DOMAIN = "conduit-p2p-v1:"
     private const val TEXT_WINDOW_MS = 3000L
-    private const val IMAGE_WINDOW_MS = 5000L
+    internal const val IMAGE_WINDOW_MS = 30_000L
     private val rng = SecureRandom()
     private val HEX = "0123456789abcdef".toCharArray()
 
@@ -42,8 +42,12 @@ internal object PhoneMeshPolicy {
     ): Boolean = peerId.length == ID_LEN && peerId != localId &&
         peerId !in existingIds && peerId !in forgottenIds && existingIds.size < maxPeers
 
+    // Phones send local copies directly to all connected peers, and desktops already hub-relay
+    // between their connected phones. Allowing phone-origin -> desktop or desktop-origin -> phone
+    // relaying on phones creates a 3-node cycle (PC -> Phone A -> Phone B -> PC), so phones only
+    // bridge desktop-to-desktop (PC1 -> Phone -> PC2).
     fun shouldRelayClip(originIsPhone: Boolean, targetIsPhone: Boolean): Boolean =
-        !(originIsPhone && targetIsPhone)
+        !originIsPhone && !targetIsPhone
 
     fun shouldSuppressIncomingText(
         normalised: String,
@@ -80,6 +84,50 @@ internal object PhoneMeshPolicy {
         (hash == lastRemoteHash && (nowMs - lastRemoteAtMs) in 0L..windowMs) ||
             (hash == lastLocalHash && (nowMs - lastLocalAtMs) in 0L..windowMs)
         )
+
+    // Bounded multi-entry image hash cache so alternating/re-encoded images never loop.
+    class RecentImageCache(
+        private val capacity: Int = 8,
+        private val windowMs: Long = IMAGE_WINDOW_MS,
+    ) {
+        private val entries = LinkedHashMap<String, Long>()
+
+        @Synchronized
+        fun seenRecently(hash: String, nowMs: Long): Boolean {
+            if (hash.isEmpty()) return false
+            prune(nowMs)
+            val at = entries[hash] ?: return false
+            return (nowMs - at) in 0L..windowMs
+        }
+
+        @Synchronized
+        fun record(hash: String, nowMs: Long) {
+            if (hash.isEmpty()) return
+            prune(nowMs)
+            entries.remove(hash)
+            entries[hash] = nowMs
+            while (entries.size > capacity) {
+                val first = entries.keys.iterator().next()
+                entries.remove(first)
+            }
+        }
+
+        @Synchronized
+        fun recordIfFresh(hash: String, nowMs: Long): Boolean {
+            if (hash.isEmpty()) return false
+            if (seenRecently(hash, nowMs)) return false
+            record(hash, nowMs)
+            return true
+        }
+
+        private fun prune(nowMs: Long) {
+            val it = entries.entries.iterator()
+            while (it.hasNext()) {
+                val delta = nowMs - it.next().value
+                if (delta !in 0L..windowMs) it.remove()
+            }
+        }
+    }
 
     fun formatLanHints(addresses: List<InetAddress>, port: Int): String {
         if (port !in 1..65535) return ""

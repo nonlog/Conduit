@@ -389,6 +389,7 @@ class SyncService : Service() {
     @Volatile private var lastLocalImageAtMs = 0L
     @Volatile private var lastRemoteImageHash = ""
     @Volatile private var lastRemoteImageAtMs = 0L
+    private val recentImages = PhoneMeshPolicy.RecentImageCache()
     @Volatile private var pairingRemoteIsPhone = false
     @Volatile private var lastPairedPhoneId: String? = null
     @Volatile private var phonePairHostCode: String? = null
@@ -400,8 +401,10 @@ class SyncService : Service() {
     private fun recordLocalImageHash(bytes: ByteArray) {
         val hash = PhoneMeshPolicy.imageDigestHex(bytes)
         if (hash.isNotEmpty()) {
+            val now = SystemClock.elapsedRealtime()
             lastLocalImageHash = hash
-            lastLocalImageAtMs = SystemClock.elapsedRealtime()
+            lastLocalImageAtMs = now
+            recentImages.record(hash, now)
         }
     }
 
@@ -526,6 +529,7 @@ class SyncService : Service() {
      */
     private val desktopRosters = LinkedHashMap<String, List<RelayPhone>>()
     private var failedCrossSubnetHint: String? = null
+    private var lanHintAttemptWasCrossSubnet = false
 
     private fun updateDesktopRoster(desktopId: String, roster: PeerRoster) {
         val viaName = desktopNameFor(desktopId)?.ifBlank { "PC" } ?: "PC"
@@ -817,6 +821,7 @@ class SyncService : Service() {
                     if (destroyed) return@post
                     val wasKnownLan = readyLanAddresses.remove(net) != null
                     relayLanRecheckDone = false
+                    failedCrossSubnetHint = null
                     if (deferredLanHandoff?.network == net) deferredLanHandoff = null
                     networkUp = connectivity.activeNetwork != null || physicalLanNetwork() != null
                     Log.i(TAG, "physical LAN lost: $net")
@@ -881,6 +886,7 @@ class SyncService : Service() {
             readyLanAddresses[net] = addresses
             networkUp = true
             relayLanRecheckDone = false
+            failedCrossSubnetHint = null
             Log.i(TAG, "physical LAN addressing ready: $net")
             if (shouldReconnectBoundLanAfterAddressChange(
                     previousAddresses,
@@ -1130,7 +1136,12 @@ class SyncService : Service() {
                                         return@post
                                     }
                                     val failedHintNet = lanHintAttemptNetwork
+                                    val failedCrossSubnet = lanHintAttemptWasCrossSubnet
                                     lanHintAttemptNetwork = null
+                                    lanHintAttemptWasCrossSubnet = false
+                                    if (failedCrossSubnet && !wasLinked) {
+                                        failedCrossSubnetHint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
+                                    }
                                     if (failedHintNet != null && !wasLinked && networkUp && Settings.linkWanted && !pairingActive() && isPhysicalLanNetwork(failedHintNet)) {
                                         Log.i(TAG, "remembered LAN hint unreachable; running quick mDNS check")
                                         LinkStatus.state = LinkState.Discovering
@@ -1637,7 +1648,7 @@ class SyncService : Service() {
                 },
                 onPeerRoster = { peerId, roster -> main.post { if (!destroyed) updateDesktopRoster(peerId, roster) } },
                 onPeerKind = { peerId, isPhone -> PairedDesktops.setIsPhone(filesDir, peerId, isPhone) },
-                resolveHintTarget = { hint, net -> resolveDirectHintTarget(hint, net) },
+                resolveHintTarget = { hint, net, skipCross -> resolveDirectHintTarget(hint, net, skipCross) },
             )
         companions.reconcile(knownPeer)
 
@@ -2393,14 +2404,20 @@ class SyncService : Service() {
         return LanDiscoveryPolicy.routedTetherTarget(hint, nonLanAddresses())
     }
 
-    private fun resolveDirectHintTarget(hint: String?, preferredLan: Network?): Pair<InetSocketAddress, Network?>? {
+    private fun resolveDirectHintTarget(
+        hint: String?,
+        preferredLan: Network?,
+        skipCrossSubnet: Boolean = false,
+    ): Pair<InetSocketAddress, Network?>? {
         if (hint.isNullOrBlank()) return null
         val lan = physicalLanNetwork(preferredLan)
         if (lan != null) {
             val subnets = lanSubnets(lan)
             LanDiscoveryPolicy.hintTarget(hint, subnets)?.let { return it to lan }
             resolveLocalTetherTarget(hint)?.let { return it to null }
-            LanDiscoveryPolicy.crossSubnetLanTarget(hint, subnets)?.let { return it to lan }
+            if (!skipCrossSubnet) {
+                LanDiscoveryPolicy.crossSubnetLanTarget(hint, subnets)?.let { return it to lan }
+            }
         } else {
             resolveLocalTetherTarget(hint)?.let { return it to null }
         }
@@ -2529,6 +2546,7 @@ class SyncService : Service() {
             if (hinted != null) {
                 Log.i(TAG, "network up on LAN $lan; dialling remembered hint $hinted immediately")
                 lanHintAttemptNetwork = lan
+                lanHintAttemptWasCrossSubnet = false
                 link.connect(hinted, lan)
             } else {
                 val tetherTarget = resolveLocalTetherTarget(rememberedHint)
@@ -2537,20 +2555,24 @@ class SyncService : Service() {
                 if (tetherTarget != null) {
                     Log.i(TAG, "local hotspot/tether route available alongside Wi-Fi; dialling $tetherTarget")
                     lanHintAttemptNetwork = lan
+                    lanHintAttemptWasCrossSubnet = false
                     link.connect(tetherTarget, null)
                 } else if (crossTarget != null) {
                     Log.i(TAG, "routed cross-subnet LAN hint available on Wi-Fi; dialling $crossTarget")
                     lanHintAttemptNetwork = lan
+                    lanHintAttemptWasCrossSubnet = true
                     link.connect(crossTarget, lan)
                 } else if (tsTarget != null) {
                     Log.i(TAG, "Tailscale route available; dialling $tsTarget")
                     LinkStatus.path = "Tailscale"
                     publishPeerConnections()
                     lanHintAttemptNetwork = null
+                    lanHintAttemptWasCrossSubnet = false
                     link.connect(tsTarget, null)
                 } else {
                     Log.i(TAG, "network up on a LAN, running fast mDNS burst on $lan")
                     lanHintAttemptNetwork = null
+                    lanHintAttemptWasCrossSubnet = false
                     discovery.burst(lan, FAST_LAN_BURST_MS)
                 }
             }
@@ -3336,10 +3358,22 @@ class SyncService : Service() {
         }
         // Reading happens on the sender thread: opening the URI is a binder call into
         // whichever app owns it, and this listener is on the main thread.
-        History.record(Direction.Sent, "Image", image = true)
+        // OEM clipboard managers (ColorOS/HyperOS) can re-wrap our own received PNG under a
+        // system content:// URI, bypassing the ImageProvider authority check, so verify the
+        // content hash against recent remote/local images before sending.
         val payload =
             lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-                Images.fromClipboard(this, clip)?.also { recordLocalImageHash(it.bytes) }
+                val loaded = Images.fromClipboard(this, clip) ?: return@lazy null
+                val hash = PhoneMeshPolicy.imageDigestHex(loaded.bytes)
+                val now = SystemClock.elapsedRealtime()
+                if (!recentImages.recordIfFresh(hash, now)) {
+                    Log.d(TAG, "duplicate or echoed local clipboard image dropped")
+                    return@lazy null
+                }
+                lastLocalImageHash = hash
+                lastLocalImageAtMs = now
+                History.record(Direction.Sent, "Image", image = true)
+                loaded
             }
         clipboardLinks().forEach { (_, destination) ->
             destination.sendImage("clip image", emptyIsNoop = true) { payload.value }
@@ -3362,7 +3396,8 @@ class SyncService : Service() {
         if (!isClipboardEnabledFor(origin)) return
         val hash = PhoneMeshPolicy.imageDigestHex(png)
         val now = SystemClock.elapsedRealtime()
-        if (PhoneMeshPolicy.shouldSuppressRecentImage(
+        if (recentImages.seenRecently(hash, now) ||
+            PhoneMeshPolicy.shouldSuppressRecentImage(
                 hash,
                 lastRemoteImageHash,
                 lastRemoteImageAtMs,
@@ -3374,6 +3409,7 @@ class SyncService : Service() {
             Log.d(TAG, "duplicate or echoed remote image dropped")
             return
         }
+        recentImages.record(hash, now)
         lastRemoteImageHash = hash
         lastRemoteImageAtMs = now
         Log.i(TAG, "clip image in: ${png.size} B")

@@ -94,10 +94,10 @@ class PhoneMeshPolicyTest {
     }
 
     @Test
-    fun relayMatrixPreventsPhoneToPhoneForwarding() {
+    fun relayMatrixPreventsThreeNodeClipboardCycles() {
         assertTrue(PhoneMeshPolicy.shouldRelayClip(originIsPhone = false, targetIsPhone = false))
-        assertTrue(PhoneMeshPolicy.shouldRelayClip(originIsPhone = false, targetIsPhone = true))
-        assertTrue(PhoneMeshPolicy.shouldRelayClip(originIsPhone = true, targetIsPhone = false))
+        assertFalse(PhoneMeshPolicy.shouldRelayClip(originIsPhone = false, targetIsPhone = true))
+        assertFalse(PhoneMeshPolicy.shouldRelayClip(originIsPhone = true, targetIsPhone = false))
         assertFalse(PhoneMeshPolicy.shouldRelayClip(originIsPhone = true, targetIsPhone = true))
     }
 
@@ -143,9 +143,16 @@ class PhoneMeshPolicyTest {
                 lastRemoteAtMs = 0L,
                 lastLocalHash = digest,
                 lastLocalAtMs = 10_000L,
-                nowMs = 16_000L,
+                nowMs = 42_000L,
             ),
         )
+        val cache = PhoneMeshPolicy.RecentImageCache(capacity = 4, windowMs = 30_000L)
+        val transcoded = PhoneMeshPolicy.imageDigestHex(byteArrayOf(5, 6, 7, 8))
+        assertTrue(cache.recordIfFresh(digest, 1_000L))
+        assertTrue(cache.recordIfFresh(transcoded, 2_000L))
+        assertTrue(cache.seenRecently(digest, 15_000L))
+        assertFalse(cache.recordIfFresh(transcoded, 20_000L))
+        assertTrue(cache.recordIfFresh(digest, 35_000L))
     }
 
     @Test

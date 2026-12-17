@@ -116,4 +116,25 @@ class TransferSchedulerTest {
         assertTrue(scheduler.removeQueuedBulk(cancelled))
         assertTrue(scheduler.bulk { false })
     }
+
+    @Test fun clipboardImagePreemptsActiveFileTransferWithoutBlockingUrgentText() {
+        val scheduler = TransferScheduler()
+        val trace = mutableListOf<String>()
+        var fileChunks = 0
+        var clipChunks = 0
+        scheduler.bulk {
+            fileChunks++
+            trace += "file-$fileChunks"
+            fileChunks < 3
+        }
+        assertTrue(scheduler.step()) // file-1
+        scheduler.bulk(priority = true) {
+            clipChunks++
+            trace += "clip-img-$clipChunks"
+            clipChunks < 2
+        }
+        scheduler.control(priority = true) { trace += "clip-text" }
+        while (scheduler.step()) { }
+        assertEquals(listOf("file-1", "clip-text", "clip-img-1", "clip-img-2", "file-2", "file-3"), trace)
+    }
 }

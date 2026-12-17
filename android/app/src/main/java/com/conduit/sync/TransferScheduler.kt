@@ -12,6 +12,8 @@ internal class TransferScheduler(
     private val lock = Object()
     private val controls = ArrayDeque<() -> Unit>()
     private val urgent = ArrayDeque<() -> Unit>()
+    private val priorityBulk = ArrayDeque<() -> Boolean>()
+    private var activePriorityBulk: (() -> Boolean)? = null
     private val bulk = ArrayDeque<() -> Boolean>()
     private var active: (() -> Boolean)? = null
     private var bulkPaused = false
@@ -30,14 +32,23 @@ internal class TransferScheduler(
         true
     }
 
-    fun bulk(task: () -> Boolean): Boolean = synchronized(lock) {
-        if (stopped || bulk.size + (if (active == null) 0 else 1) >= bulkCapacity) return@synchronized false
-        bulk.addLast(task)
+    fun bulk(task: () -> Boolean): Boolean = bulk(priority = false, task = task)
+
+    fun bulk(priority: Boolean, task: () -> Boolean): Boolean = synchronized(lock) {
+        if (priority) {
+            if (stopped || priorityBulk.size + (if (activePriorityBulk == null) 0 else 1) >= bulkCapacity) return@synchronized false
+            priorityBulk.addLast(task)
+        } else {
+            if (stopped || bulk.size + (if (active == null) 0 else 1) >= bulkCapacity) return@synchronized false
+            bulk.addLast(task)
+        }
         lock.notifyAll()
         true
     }
 
-    fun removeQueuedBulk(task: () -> Boolean) = synchronized(lock) { bulk.remove(task) }
+    fun removeQueuedBulk(task: () -> Boolean) = synchronized(lock) {
+        priorityBulk.remove(task) || bulk.remove(task)
+    }
 
     /** Keep the FIFO head admitted while waiting for its receiver's publication.
      * Controls still run; the writer sleeps instead of sending the next offer or spinning. */
@@ -54,11 +65,19 @@ internal class TransferScheduler(
         if (maintenance) onMaintenance()
         var control: (() -> Unit)? = null
         var transfer: (() -> Boolean)? = null
+        var isPriorityTransfer = false
         synchronized(lock) {
+            val hasPriorityBulk = activePriorityBulk != null || priorityBulk.isNotEmpty()
+            val hasNormalBulk = !bulkPaused && (active != null || bulk.isNotEmpty())
             if (urgent.isNotEmpty()) control = urgent.removeFirst()
-            else if (controls.isNotEmpty() && (bulkPaused || controlBurst < 16 || (active == null && bulk.isEmpty()))) {
+            else if (controls.isNotEmpty() && (controlBurst < 16 || (!hasPriorityBulk && !hasNormalBulk))) {
                 control = controls.removeFirst()
                 controlBurst++
+            } else if (hasPriorityBulk) {
+                if (activePriorityBulk == null && priorityBulk.isNotEmpty()) activePriorityBulk = priorityBulk.removeFirst()
+                transfer = activePriorityBulk
+                isPriorityTransfer = true
+                controlBurst = 0
             } else if (!bulkPaused) {
                 if (active == null && bulk.isNotEmpty()) active = bulk.removeFirst()
                 transfer = active
@@ -68,7 +87,12 @@ internal class TransferScheduler(
         control?.let { it(); return true }
         val task = transfer ?: return maintenance
         if (!task()) synchronized(lock) {
-            if (active === task) { active = null; bulkPaused = false }
+            if (isPriorityTransfer) {
+                if (activePriorityBulk === task) activePriorityBulk = null
+            } else if (active === task) {
+                active = null
+                bulkPaused = false
+            }
         }
         return true
     }
@@ -77,10 +101,12 @@ internal class TransferScheduler(
         while (true) {
             synchronized(lock) {
                 while (!stopped && !maintenancePending && urgent.isEmpty() && controls.isEmpty() &&
+                    activePriorityBulk == null && priorityBulk.isEmpty() &&
                     (bulkPaused || (active == null && bulk.isEmpty()))) {
                     lock.wait()
                 }
-                if (stopped && !maintenancePending && urgent.isEmpty() && controls.isEmpty() && active == null && bulk.isEmpty()) return
+                if (stopped && !maintenancePending && urgent.isEmpty() && controls.isEmpty() &&
+                    activePriorityBulk == null && priorityBulk.isEmpty() && active == null && bulk.isEmpty()) return
             }
             try { step() } catch (error: Exception) { onTaskFailure(error) }
         }

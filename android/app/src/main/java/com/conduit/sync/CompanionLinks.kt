@@ -42,7 +42,7 @@ internal class CompanionLinks(
     private val onPluginControl: (String, Link, PluginControl) -> Unit = { _, _, _ -> },
     private val onPeerRoster: (String, PeerRoster) -> Unit = { _, _ -> },
     private val onPeerKind: (String, Boolean) -> Unit = { _, _ -> },
-    private val resolveHintTarget: (String?, Network?) -> Pair<InetSocketAddress, Network?>? = { _, _ -> null },
+    private val resolveHintTarget: (String?, Network?, Boolean) -> Pair<InetSocketAddress, Network?>? = { _, _, _ -> null },
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val peers = LinkedHashMap<String, Peer>()
@@ -135,6 +135,7 @@ internal class CompanionLinks(
     fun onPhysicalLanReady(network: Network, addressChanged: Boolean) {
         if (closed || !Settings.linkWanted) return
         for (peer in peers.values) {
+            peer.failedCrossSubnetHint = null
             if (addressChanged && peer.link.isBoundTo(network)) {
                 peer.link.disconnect()
             } else if (peer.isPhoneResponder()) {
@@ -168,7 +169,7 @@ internal class CompanionLinks(
                 peer.tryHintHandoff()
             } else if (peer.state == LinkState.Connected && peer.path == "LAN" && peer.link.boundNetwork == null) {
                 val hint = peer.relayLanHint ?: PairedDesktops.lanHint(context.filesDir, peer.id)
-                if (hint != null && resolveHintTarget(hint, null) == null) peer.link.disconnect()
+                if (hint != null && resolveHintTarget(hint, null, false) == null) peer.link.disconnect()
             } else if (peer.state != LinkState.Connected && !peer.link.hasOpenSocket) {
                 peer.redial()
             }
@@ -205,6 +206,8 @@ internal class CompanionLinks(
         var networkClass = "other"
         var retryMs = 5_000L
         var pendingHandoff: Pair<InetSocketAddress, Network?>? = null
+        var failedCrossSubnetHint: String? = null
+        private var connectedOnce = false
         @Volatile var relayLanHint: String? = null
         private val candidates = ArrayDeque<RelayEndpoint>()
         private val retry = Runnable { redial() }
@@ -268,6 +271,7 @@ internal class CompanionLinks(
                             generation != link.sessionGeneration) return@post
                         state = next
                         if (next == LinkState.Connected) {
+                            connectedOnce = true
                             retryMs = 5_000L
                             main.removeCallbacks(retry)
                             if (!isPhoneResponder() && path == "Relay" && !tryHintHandoff()) {
@@ -277,8 +281,24 @@ internal class CompanionLinks(
                         } else if (next == LinkState.Idle && Settings.linkWanted && enabled &&
                             networkAvailable()
                         ) {
-                            if (!isPhoneResponder() && (path == "LAN" || path == "Tailscale")) tryRelay()
-                            else if (candidates.isNotEmpty()) dialNextRelay()
+                            val wasConnected = connectedOnce
+                            connectedOnce = false
+                            if (!isPhoneResponder() && path == "LAN") {
+                                val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id)
+                                if (!wasConnected && hint != null) {
+                                    failedCrossSubnetHint = hint
+                                }
+                                val ts = LanDiscoveryPolicy.tailscaleTarget(hint)
+                                if (!wasConnected && ts != null) {
+                                    path = "Tailscale"
+                                    candidates.clear()
+                                    link.connect(ts, null)
+                                } else {
+                                    tryRelay()
+                                }
+                            } else if (!isPhoneResponder() && path == "Tailscale") {
+                                tryRelay()
+                            } else if (candidates.isNotEmpty()) dialNextRelay()
                             else scheduleRetry()
                         }
                         onChange()
@@ -365,7 +385,7 @@ internal class CompanionLinks(
         fun tryHintHandoff(network: Network? = lanNetwork()): Boolean {
             if (closed || !enabled || isPhoneResponder()) return false
             val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id) ?: return false
-            val target = resolveHintTarget(hint, network) ?: return false
+            val target = resolveHintTarget(hint, network, hint == failedCrossSubnetHint) ?: return false
             handoff(target.first, target.second)
             return true
         }
@@ -379,10 +399,11 @@ internal class CompanionLinks(
             }
             if (preferredLan != null) {
                 val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id)
-                val direct = resolveHintTarget(hint, preferredLan)
+                val direct = resolveHintTarget(hint, preferredLan, hint != null && hint == failedCrossSubnetHint)
                 if (direct != null) {
                     path = LanDiscoveryPolicy.routeLabel(direct.first)
                     candidates.clear()
+                    connectedOnce = false
                     link.connect(direct.first, direct.second)
                     return
                 }
@@ -390,7 +411,8 @@ internal class CompanionLinks(
                 discovery.burst(preferredLan, FAST_LAN_BURST_MS)
                 return
             }
-            val tether = resolveHintTarget(relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id), null)
+            val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id)
+            val tether = resolveHintTarget(hint, null, hint != null && hint == failedCrossSubnetHint)
             if (tether != null) {
                 path = LanDiscoveryPolicy.routeLabel(tether.first)
                 candidates.clear()

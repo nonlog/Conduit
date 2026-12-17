@@ -474,7 +474,7 @@ class Link(
         var size = 0L
         var started = 0L
         val accepted =
-            sender.bulk {
+            sender.bulk(priority = !photo && !screenshot) {
                 if (!usable(owner)) return@bulk false
                 if (outgoing == null) {
                     val result = runCatching { load() }
@@ -887,7 +887,7 @@ class Link(
                 .setMime("text/plain")
                 .setTimestampMs(System.currentTimeMillis())
                 .build()
-        send(Kind.CLIP_TEXT, clip.toByteArray(), "clip", reportOffline = reportOffline)
+        send(Kind.CLIP_TEXT, clip.toByteArray(), "clip", reportOffline = reportOffline, priority = true)
     }
 
     fun sendSharedUrl(
@@ -991,12 +991,14 @@ class Link(
         payload: ByteArray,
         what: String,
         reportOffline: Boolean = true,
-    ) = send(kind, what, reportOffline) { payload }
+        priority: Boolean = false,
+    ) = send(kind, what, reportOffline, priority) { payload }
 
     fun send(
         kind: Kind,
         what: String,
         reportOffline: Boolean = true,
+        priority: Boolean = false,
         build: () -> ByteArray,
     ) {
         val owner = current?.takeIf { it.authenticated && usable(it) }
@@ -1004,7 +1006,7 @@ class Link(
             if (reportOffline) events.onSendRejected("$what: desktop is offline")
             return
         }
-        control(owner) { live ->
+        control(owner, priority = priority, critical = false) { live ->
             val payload =
                 runCatching { build() }.getOrElse {
                     if (reportOffline) events.onSendRejected("$what could not be prepared")
@@ -1103,6 +1105,12 @@ class Link(
                 }
                 sock.tcpNoDelay = true
                 sock.keepAlive = true
+                // Bound kernel send buffer so bulk FILE_CHUNK frames cannot build multi-megabyte
+                // TCP head-of-line queues that stall interactive clipboard frames on slow links.
+                runCatching {
+                    sock.sendBufferSize =
+                        if (rendezvous != null || irohPeerId != null) RELAY_SEND_BUFFER_BYTES else DIRECT_SEND_BUFFER_BYTES
+                }
                 sock.soTimeout = initialReadDeadlineMs(rendezvous)
                 val connectTimeout =
                     when {
@@ -1594,5 +1602,7 @@ class Link(
 
     companion object {
         private const val TRANSFER_TIMEOUT_MS = 120_000L
+        private const val RELAY_SEND_BUFFER_BYTES = 64 * 1024
+        private const val DIRECT_SEND_BUFFER_BYTES = 256 * 1024
     }
 }

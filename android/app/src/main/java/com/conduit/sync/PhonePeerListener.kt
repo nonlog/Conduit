@@ -146,6 +146,7 @@ internal class PhonePeerListener(
         try {
             sock.tcpNoDelay = true
             sock.keepAlive = true
+            runCatching { sock.sendBufferSize = 256 * 1024 }
             sock.soTimeout = HANDSHAKE_TIMEOUT_MS
             val live = WireSession.handshake(
                 sock.getInputStream(),

@@ -1985,6 +1985,7 @@ async fn run() -> Result<()> {
                 candidates.spawn(async move {
                     stream.set_nodelay(true)?;
                     set_keepalive(&stream)?;
+                    let _ = socket2::SockRef::from(&stream).set_send_buffer_size(256 * 1024);
                     let local_addr = stream.local_addr()?;
                     let lan_hint =
                         tokio::task::spawn_blocking(move || resolved_lan_hint(local_addr, PORT))
@@ -2552,7 +2553,7 @@ async fn serve(
     let mut outgoing_image: Option<image::Outgoing> = None;
     let mut next_image: Option<image::Outgoing> = None;
     let image_jobs = image::processor(bridge.clone(), toasts.cloned());
-    let mut file_turn = true;
+    // Clipboard images preempt file chunks directly; no 1:1 bulk turn flag needed.
     let mut roster_rx = roster_tx.subscribe();
     let mut initial_roster_pending = phone;
     let mut heartbeat = Heartbeat::new(idle_ping, PONG_DEADLINE);
@@ -2859,7 +2860,7 @@ async fn serve(
                     heartbeat.ping_sent(tokio::time::Instant::now());
                     continue;
             },
-            local = clips.recv(), if !heartbeat.awaiting_pong() && data_ready => {
+            local = clips.recv(), if !heartbeat.awaiting_pong() && control_ready => {
                 let (origin_peer_id, local) = match local {
                     Ok(event) if event.origin_peer_id.as_deref() == Some(remote_id.as_str()) => {
                         continue;
@@ -2986,8 +2987,7 @@ async fn serve(
             }
             frame = async { sending.as_mut().unwrap().frames.recv().await },
                 if sending.as_ref().is_some_and(|s| s.waiting.is_none() && !transfers.is_paused(owner, &s.request.id)) && !heartbeat.awaiting_pong() && data_ready
-                    && (file_turn || outgoing_image.is_none()) => {
-                file_turn = false;
+                    && outgoing_image.is_none() => {
                 let active = sending.as_mut().unwrap();
                 match frame {
                     Some(Ok(frame)) => {
@@ -3043,9 +3043,7 @@ async fn serve(
                 }
                 continue;
             }
-            _ = std::future::ready(()), if outgoing_image.is_some() && !heartbeat.awaiting_pong() && data_ready
-                && (!file_turn || sending.as_ref().is_none_or(|s| s.waiting.is_some() || s.frames.is_empty())) => {
-                file_turn = true;
+            _ = std::future::ready(()), if outgoing_image.is_some() && !heartbeat.awaiting_pong() && data_ready => {
                 let image = outgoing_image.as_mut().unwrap();
                 if let Some((kind, payload)) = image.next_frame() {
                     session.send(&mut stream, kind, &payload).await?;
@@ -3325,6 +3323,10 @@ async fn serve(
                     warn!("malformed clipboard text dropped");
                     continue;
                 };
+                if !bridge.record_if_fresh_remote_text(&clip.text) {
+                    tracing::debug!(bytes = clip.text.len(), "duplicate or echoed remote clip text dropped");
+                    continue;
+                }
                 info!(bytes = clip.text.len(), mime = %clip.mime, "clip text in");
                 let relayed_text = clip.text.clone();
                 let peer_label = desktop_status.peer_name_for(&remote_id);
@@ -3383,8 +3385,12 @@ async fn serve(
                         let photo = assembly.is_photo();
                         let screenshot = assembly.is_screenshot();
                         incoming = None;
-                        info!(bytes = raw_bytes.len(), photo, screenshot, "image complete");
                         let relay_to_peers = should_relay_incoming_image(photo, screenshot);
+                        if relay_to_peers && !bridge.record_if_fresh_remote_image(&raw_bytes) {
+                            tracing::debug!(bytes = raw_bytes.len(), photo, screenshot, "duplicate or echoed remote image dropped");
+                            continue;
+                        }
+                        info!(bytes = raw_bytes.len(), photo, screenshot, "image complete");
                         if relay_to_peers {
                             let peer_label = desktop_status.peer_name_for(&remote_id);
                             let label = if screenshot { Some("Screenshot") } else { None };
@@ -3403,9 +3409,18 @@ async fn serve(
                             let origin = remote_id.clone();
                             tokio::task::spawn_blocking(move || match image::to_png(&relay_bytes) {
                                 Ok(png) => {
+                                    let png_bytes = png.into_owned();
+                                    if png_bytes != relay_bytes {
+                                        if !bridge_relay.record_if_fresh_remote_image(&png_bytes) {
+                                            tracing::debug!(bytes = png_bytes.len(), "duplicate transcoded remote image dropped");
+                                            return;
+                                        }
+                                    } else {
+                                        bridge_relay.record_image_digest(&png_bytes);
+                                    }
                                     bridge_relay.relay_from_peer(
                                         &origin,
-                                        clip::Clip::Image(Arc::new(png.into_owned())),
+                                        clip::Clip::Image(Arc::new(png_bytes)),
                                     );
                                 }
                                 Err(e) => {

@@ -1,10 +1,13 @@
 package com.conduit.sync
 
+import android.os.Looper
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** Pure address selection: the desktop LAN listener currently accepts IPv4 only. */
 internal object LanDiscoveryPolicy {
@@ -123,15 +126,43 @@ internal object LanDiscoveryPolicy {
      * Direct Tailscale (100.64.0.0/10) target when the desktop advertised its Tailscale IP and
      * the Android kernel routes it through a local 100.64.0.0/10 Tailscale address.
      */
+    private val routeProbeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "conduit-route-probe").apply { isDaemon = true }
+    }
+
+    private fun localTailscaleIpv4s(): List<Inet4Address> =
+        runCatching {
+            val out = ArrayList<Inet4Address>()
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                for (ia in nif.interfaceAddresses) {
+                    val addr = ia.address as? Inet4Address ?: continue
+                    if (isTailscaleIpv4(addr)) out.add(addr)
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+
     fun tailscaleTarget(
         hint: String?,
         routeLocalAddress: (Inet4Address, Int) -> Inet4Address? = ::udpRouteLocalIpv4,
+        localTailscaleAddresses: () -> List<Inet4Address> = ::localTailscaleIpv4s,
     ): InetSocketAddress? {
+        var fallbackLocals: List<Inet4Address>? = null
         for (candidate in parseHintCandidates(hint)) {
             val target = candidate.address as? Inet4Address ?: continue
             if (!isTailscaleIpv4(target)) continue
-            val local = routeLocalAddress(target, candidate.port) ?: continue
-            if (isTailscaleIpv4(local) && local != target) {
+            val local = routeLocalAddress(target, candidate.port)
+            if (local != null) {
+                if (isTailscaleIpv4(local) && local != target) {
+                    return candidate
+                }
+                continue
+            }
+            val locals = fallbackLocals ?: localTailscaleAddresses().also { fallbackLocals = it }
+            if (locals.any { it != target }) {
                 return candidate
             }
         }
@@ -193,13 +224,29 @@ internal object LanDiscoveryPolicy {
             out
         }.getOrDefault(emptyList())
 
-    fun udpRouteLocalIpv4(target: Inet4Address, port: Int): Inet4Address? =
+    private fun probeUdpRouteLocalIpv4(target: Inet4Address, port: Int): Inet4Address? =
         runCatching {
             DatagramSocket().use { socket ->
                 socket.connect(target, port)
                 socket.localAddress as? Inet4Address
             }
         }.getOrNull()
+
+    /*
+     * Zero-packet kernel route lookup. Android enforces StrictMode NetworkOnMainThreadException
+     * even on UDP DatagramSocket.connect(), so main-thread callers hop to a single daemon worker.
+     */
+    fun udpRouteLocalIpv4(target: Inet4Address, port: Int): Inet4Address? {
+        val onMain = runCatching {
+            val main = Looper.getMainLooper()
+            main != null && Looper.myLooper() === main
+        }.getOrDefault(false)
+        if (!onMain) return probeUdpRouteLocalIpv4(target, port)
+        return runCatching {
+            routeProbeExecutor.submit<Inet4Address?> { probeUdpRouteLocalIpv4(target, port) }
+                .get(150L, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+    }
 
     /**
      * SELinux on Android 11+ (`targetSdk >= 30`) blocks `NETLINK_ROUTE` (`getifaddrs`), which makes
