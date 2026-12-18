@@ -811,6 +811,8 @@ impl Ui {
         let success = match action {
             "select" => "Active device switched",
             "connect" => "Computer connection enabled",
+            "notifications-on" => "Notifications enabled",
+            "notifications-off" => "Notifications muted",
             _ => "Computer disconnected",
         };
         self.operation_direct(success, move || {
@@ -4962,6 +4964,9 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
         {
             detail = detail.child(muted("Online via phone", paint));
         }
+        if is_phone && peer.notifications_muted {
+            detail = detail.child(muted("Notifications off", paint));
+        }
         let identity = col()
             .grow(1.0)
             .min_w(0.0)
@@ -4969,6 +4974,23 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
             .child(name_row)
             .child(detail);
         let mut actions = row().gap(6.0).center_y();
+        if !is_renaming && is_phone {
+            let notif_id = id.clone();
+            let muted = peer.notifications_muted;
+            let (notif_label, notif_icon, notif_action) = if muted {
+                ("Sync notifications", &icons::BELL_OFF, "notifications-on")
+            } else {
+                ("Mute notifications", &icons::BELL, "notifications-off")
+            };
+            actions = actions.child(icon_button(
+                format!("notif-peer-{id}"),
+                notif_label,
+                notif_icon,
+                paint,
+                muted,
+                move |ui| ui.peer_command(notif_action, notif_id.clone()),
+            ));
+        }
         if !is_renaming && is_phone && reachable {
             let ring_id = id.clone();
             let ringing = ui.is_peer_ringing(&id);
@@ -4982,7 +5004,7 @@ fn other_computers(ui: &Ui, paint: Paint) -> El {
                 if ringing {
                     &icons::SQUARE
                 } else {
-                    &icons::BELL
+                    &icons::VOLUME_2
                 },
                 paint,
                 ringing,
@@ -8893,7 +8915,48 @@ mod tests {
             assert!(rt.find("rename-peer-qa-office").is_none());
             assert!(rt.find("send-peer-qa-studio").is_some());
             assert!(rt.find("toggle-peer-qa-office").is_some());
+            // Desktop rows never show a phone notification toggle.
+            assert!(rt.find("notif-peer-qa-studio").is_none());
+            assert!(rt.find("notif-peer-qa-office").is_none());
         }
+    }
+
+    #[test]
+    fn phone_rows_show_per_device_notification_toggle_and_muted_badge() {
+        let mut ui = Ui::init();
+        ui.snap.connection.linked = true;
+        ui.snap.pairing.paired = true;
+        ui.snap.peers = vec![
+            bridge::PeerDevice {
+                id: "phone-a".into(),
+                name: "OnePlus 12".into(),
+                kind: "phone".into(),
+                state: "connected".into(),
+                route: "lan".into(),
+                enabled: true,
+                selected: true,
+                notifications_muted: false,
+                ..Default::default()
+            },
+            bridge::PeerDevice {
+                id: "phone-b".into(),
+                name: "Marble".into(),
+                kind: "phone".into(),
+                state: "connected".into(),
+                route: "lan".into(),
+                enabled: true,
+                selected: false,
+                notifications_muted: true,
+                ..Default::default()
+            },
+        ];
+        let mut rt = Runtime::new(ui, view, (1020.0, 605.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("notif-peer-phone-a").is_some());
+        assert!(rt.find("notif-peer-phone-b").is_some());
+        assert!(rt.find("ring-peer-phone-a").is_some());
+        assert!(rt.find("ring-peer-phone-b").is_some());
     }
 
     #[test]

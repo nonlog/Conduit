@@ -592,13 +592,13 @@ async fn run() -> Result<()> {
         }
         if command == "peer" {
             let action_arg = args.next().context(
-                "usage: conduit-daemon peer <connect|disconnect|select|forget|rename> <id> [name]",
+                "usage: conduit-daemon peer <connect|disconnect|select|forget|rename|notifications-on|notifications-off> <id> [name]",
             )?;
             let action_str = action_arg.to_string_lossy().into_owned();
             let id = args
                 .next()
                 .map(|value| value.to_string_lossy().into_owned())
-                .context("usage: conduit-daemon peer <connect|disconnect|select|forget|rename> <id> [name]")?;
+                .context("usage: conduit-daemon peer <connect|disconnect|select|forget|rename|notifications-on|notifications-off> <id> [name]")?;
             let extra: Vec<String> = args.map(|v| v.to_string_lossy().into_owned()).collect();
             pairing::peers(&config_dir()?)
                 .iter()
@@ -610,13 +610,19 @@ async fn run() -> Result<()> {
                 "select" if extra.is_empty() => control::PairAction::PeerSelect(id.clone()),
                 "forget" if extra.is_empty() => control::PairAction::PeerForget(id.clone()),
                 "rename" if !extra.is_empty() => control::PairAction::PeerRename(id.clone(), extra.join(" ")),
-                _ => bail!("usage: conduit-daemon peer <connect|disconnect|select|forget|rename> <id> [name]"),
+                "notifications-on" if extra.is_empty() => {
+                    control::PairAction::PeerNotifications(id.clone(), true)
+                }
+                "notifications-off" if extra.is_empty() => {
+                    control::PairAction::PeerNotifications(id.clone(), false)
+                }
+                _ => bail!("usage: conduit-daemon peer <connect|disconnect|select|forget|rename|notifications-on|notifications-off> <id> [name]"),
             };
             let offline = action.clone();
             match control::pair(action).await {
                 Ok(()) => println!("Peer updated: {id}"),
                 Err(error) => {
-                    // Selection and forgetting are pure trust-file edits; they work with no daemon.
+                    // Selection, renaming, forgetting and notification preferences are pure trust-file edits; they work with no daemon.
                     let dir = config_dir()?;
                     match offline {
                         control::PairAction::PeerSelect(_) => pairing::choose_peer(&dir, &id)?,
@@ -631,6 +637,13 @@ async fn run() -> Result<()> {
                             pairing::rename_peer(&dir, &id, name)?;
                             let _ = explorer::sync_for_peers(&pairing::peers(&dir));
                             println!("Renamed {id}; no daemon is currently running.");
+                            return Ok(());
+                        }
+                        control::PairAction::PeerNotifications(_, enabled) => {
+                            pairing::set_peer_notifications(&dir, &id, enabled)?;
+                            println!(
+                                "Updated notifications for {id}; no daemon is currently running."
+                            );
                             return Ok(());
                         }
                         _ => bail!("{error:#}"),
@@ -1687,6 +1700,10 @@ async fn run() -> Result<()> {
                 continue;
             }
             Some(request) = pair_rx.recv() => {
+                let mutates_admission = !matches!(
+                    request.action,
+                    control::PairAction::PeerNotifications(_, _)
+                );
                 let result = match request.action {
                     control::PairAction::Disconnect => {
                         let outcome = desktop_status.transfers.set_link_enabled(false, || {
@@ -1883,6 +1900,11 @@ async fn run() -> Result<()> {
                         .map_err(|e| format!("{e:#}")),
                     control::PairAction::PeerRename(id, name) => pairing::rename_peer(&dir, &id, &name).map(|_| ())
                         .map_err(|e| format!("{e:#}")),
+                    control::PairAction::PeerNotifications(id, enabled) => {
+                        pairing::set_peer_notifications(&dir, &id, enabled)
+                            .map(|_| ())
+                            .map_err(|e| format!("{e:#}"))
+                    }
                     control::PairAction::PeerForget(id) => {
                         if desktop_status.transfers.has_active_for(&id) {
                             Err(format!("A transfer with {id} is active. Cancel it or wait for completion."))
@@ -1895,7 +1917,7 @@ async fn run() -> Result<()> {
                         }
                     }
                 };
-                if result.is_ok() {
+                if result.is_ok() && mutates_admission {
                     admission_generation.invalidate();
                     candidates.abort_all();
                 }
@@ -3484,6 +3506,13 @@ async fn serve(
             // not be able to end a session that is also carrying the clipboard.
             pb::Kind::NotifNew if !phone => warn!("notification from a non-phone peer dropped"),
             pb::Kind::NotifNew => {
+                if !desktop_status.peer_notifications_enabled(&remote_id) {
+                    tracing::debug!(
+                        peer = %remote_id,
+                        "notification dropped (notifications muted for peer)"
+                    );
+                    continue;
+                }
                 let Ok(notif) = pb::NotifNew::decode(&envelope.payload[..]) else {
                     warn!("malformed notification dropped");
                     continue;
@@ -3551,6 +3580,9 @@ async fn serve(
                 warn!("notification update from a non-phone peer dropped")
             }
             pb::Kind::NotifUpdate => {
+                if !desktop_status.peer_notifications_enabled(&remote_id) {
+                    continue;
+                }
                 let Ok(notif) = pb::NotifUpdate::decode(&envelope.payload[..]) else {
                     warn!("malformed notification update dropped");
                     continue;
@@ -4774,6 +4806,7 @@ mod peer_tests {
             kind,
             enabled,
             source: pairing::PeerSource::Direct,
+            notifications_enabled: true,
         }
     }
 

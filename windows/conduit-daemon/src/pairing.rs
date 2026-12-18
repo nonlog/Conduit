@@ -120,6 +120,7 @@ pub struct PairedPeer {
     pub kind: PeerKind,
     pub enabled: bool,
     pub source: PeerSource,
+    pub notifications_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -440,6 +441,7 @@ pub fn confirm(
                     kind,
                     enabled: true,
                     source: PeerSource::Direct,
+                    notifications_enabled: true,
                 });
             }
         }
@@ -494,6 +496,7 @@ fn migrate_legacy_locked(dir: &Path) -> Result<Vec<PairedPeer>> {
         kind: PeerKind::Phone,
         enabled: true,
         source: PeerSource::Direct,
+        notifications_enabled: true,
     };
     write_peers_locked(dir, std::slice::from_ref(&peer))?;
     if selected_peer(dir).is_none() {
@@ -506,7 +509,7 @@ fn parse_peers(body: &str) -> Vec<PairedPeer> {
     let mut peers: Vec<PairedPeer> = Vec::new();
     for line in body.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 5 {
+        if fields.len() != 5 && fields.len() != 6 {
             continue;
         }
         let id = fields[0];
@@ -519,6 +522,11 @@ fn parse_peers(body: &str) -> Vec<PairedPeer> {
         let enabled = match fields[3] {
             "1" => true,
             "0" => false,
+            _ => continue,
+        };
+        let notifications_enabled = match fields.get(5).copied() {
+            None | Some("1") => true,
+            Some("0") => false,
             _ => continue,
         };
         let Ok(raw_name) = URL_SAFE_NO_PAD.decode(fields[1]) else {
@@ -536,6 +544,7 @@ fn parse_peers(body: &str) -> Vec<PairedPeer> {
             kind,
             enabled,
             source,
+            notifications_enabled,
         });
     }
     peers
@@ -546,12 +555,13 @@ fn encode_peers(peers: &[PairedPeer]) -> String {
         .iter()
         .map(|peer| {
             format!(
-                "{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
                 peer.id,
                 URL_SAFE_NO_PAD.encode(peer.name.as_bytes()),
                 peer.kind.as_str(),
                 if peer.enabled { 1 } else { 0 },
                 peer.source.as_str(),
+                if peer.notifications_enabled { 1 } else { 0 },
             )
         })
         .collect()
@@ -666,6 +676,20 @@ pub fn set_peer_enabled(dir: &Path, id: &str, enabled: bool) -> Result<bool> {
     Ok(true)
 }
 
+pub fn set_peer_notifications(dir: &Path, id: &str, enabled: bool) -> Result<bool> {
+    let _guard = lock_registry();
+    let mut peers = peers_locked(dir);
+    let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) else {
+        bail!("no such paired device");
+    };
+    if peer.notifications_enabled == enabled {
+        return Ok(false);
+    }
+    peer.notifications_enabled = enabled;
+    write_peers_locked(dir, &peers)?;
+    Ok(true)
+}
+
 pub fn enable_all_peers(dir: &Path) -> Result<usize> {
     let _guard = lock_registry();
     let mut peers = peers_locked(dir);
@@ -768,6 +792,7 @@ pub fn apply_phone_roster(
                 kind: PeerKind::Desktop,
                 enabled: true,
                 source: PeerSource::Phone,
+                notifications_enabled: true,
             });
         }
     }
@@ -1362,6 +1387,7 @@ mod tests {
                 kind: PeerKind::Desktop,
                 enabled: true,
                 source: PeerSource::Phone,
+                notifications_enabled: true,
             }],
         )
         .unwrap();
@@ -1406,6 +1432,7 @@ mod tests {
                 kind: PeerKind::Desktop,
                 enabled: false,
                 source: PeerSource::Phone,
+                notifications_enabled: true,
             }],
         )
         .unwrap();
@@ -1510,6 +1537,7 @@ mod tests {
                 },
                 enabled: index % 3 != 0,
                 source: PeerSource::Direct,
+                notifications_enabled: index % 2 == 0,
             });
         }
         write_peers(&dir, &all).unwrap();
@@ -1518,6 +1546,8 @@ mod tests {
         assert_eq!(read_back[1].name, "Peer 1 with a tab");
         assert_eq!(read_back[0].kind, PeerKind::Phone);
         assert!(!read_back[3].enabled);
+        assert!(read_back[0].notifications_enabled);
+        assert!(!read_back[1].notifications_enabled);
         assert_eq!(peer_id(&dir), Some(read_back[0].id.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1535,6 +1565,7 @@ mod tests {
                     kind: PeerKind::Phone,
                     enabled: true,
                     source: PeerSource::Direct,
+                    notifications_enabled: true,
                 },
                 PairedPeer {
                     id: desktop.clone(),
@@ -1542,6 +1573,7 @@ mod tests {
                     kind: PeerKind::Desktop,
                     enabled: true,
                     source: PeerSource::Phone,
+                    notifications_enabled: true,
                 },
             ],
         )
@@ -1579,6 +1611,7 @@ mod tests {
                     kind: PeerKind::Phone,
                     enabled: true,
                     source: PeerSource::Direct,
+                    notifications_enabled: true,
                 },
                 PairedPeer {
                     id: desktop.clone(),
@@ -1586,6 +1619,7 @@ mod tests {
                     kind: PeerKind::Desktop,
                     enabled: true,
                     source: PeerSource::Direct,
+                    notifications_enabled: true,
                 },
             ],
         )
@@ -1612,6 +1646,7 @@ mod tests {
                     kind: PeerKind::Phone,
                     enabled: true,
                     source: PeerSource::Direct,
+                    notifications_enabled: true,
                 },
                 PairedPeer {
                     id: dropped.clone(),
@@ -1619,6 +1654,7 @@ mod tests {
                     kind: PeerKind::Desktop,
                     enabled: true,
                     source: PeerSource::Phone,
+                    notifications_enabled: true,
                 },
                 PairedPeer {
                     id: kept.clone(),
@@ -1626,6 +1662,7 @@ mod tests {
                     kind: PeerKind::Desktop,
                     enabled: false,
                     source: PeerSource::Direct,
+                    notifications_enabled: false,
                 },
             ],
         )
@@ -1676,6 +1713,31 @@ mod tests {
     }
 
     #[test]
+    fn peer_notifications_preference_round_trips_and_defaults_on_legacy_rows() {
+        let dir = temp("notif-pref");
+        let (_, phone, desktop) = ids();
+        let legacy = format!(
+            "{phone}\t{}\tphone\t1\tdirect\n{desktop}\t{}\tdesktop\t1\tphone\n",
+            URL_SAFE_NO_PAD.encode(b"Phone"),
+            URL_SAFE_NO_PAD.encode(b"Studio"),
+        );
+        std::fs::write(dir.join(PEERS_FILE), legacy).unwrap();
+        let loaded = peers(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded[0].notifications_enabled);
+        assert!(loaded[1].notifications_enabled);
+        assert!(set_peer_notifications(&dir, &phone, false).unwrap());
+        assert!(!set_peer_notifications(&dir, &phone, false).unwrap());
+        assert!(set_peer_notifications(&dir, &"Q".repeat(ID_LEN), false).is_err());
+        let after_mute = peers(&dir);
+        assert!(!after_mute[0].notifications_enabled);
+        assert!(after_mute[1].notifications_enabled);
+        assert!(set_peer_notifications(&dir, &phone, true).unwrap());
+        assert!(peers(&dir)[0].notifications_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn enabling_and_forgetting_peers_updates_the_derived_phone_files() {
         let dir = temp("controls");
         let (_, phone, desktop) = ids();
@@ -1686,6 +1748,7 @@ mod tests {
                 kind: PeerKind::Phone,
                 enabled: true,
                 source: PeerSource::Direct,
+                notifications_enabled: true,
             },
             PairedPeer {
                 id: desktop.clone(),
@@ -1693,6 +1756,7 @@ mod tests {
                 kind: PeerKind::Desktop,
                 enabled: false,
                 source: PeerSource::Phone,
+                notifications_enabled: true,
             },
         ];
         write_peers(&dir, &peers).unwrap();

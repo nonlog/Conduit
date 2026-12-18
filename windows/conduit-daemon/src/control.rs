@@ -36,6 +36,7 @@ const PEER_DISCONNECT_COMMAND: &str = "\0peer-disconnect\0";
 const PEER_SELECT_COMMAND: &str = "\0peer-select\0";
 const PEER_FORGET_COMMAND: &str = "\0peer-forget\0";
 const PEER_RENAME_COMMAND: &str = "\0peer-rename\0";
+const PEER_NOTIFICATIONS_COMMAND: &str = "\0peer-notifications\0";
 const CLIPBOARD_CLEAR_COMMAND: &str = "\0clipboard-clear\0";
 const CLIPBOARD_REMOVE_COMMAND: &str = "\0clipboard-remove\0";
 const SEND_TO_COMMAND: &str = "\0send-to\0";
@@ -107,6 +108,7 @@ pub enum PairAction {
     PeerSelect(String),
     PeerForget(String),
     PeerRename(String, String),
+    PeerNotifications(String, bool),
 }
 
 pub struct PairRequest {
@@ -801,6 +803,17 @@ fn trust_action(request: &str) -> Option<PairAction> {
                 return (!peer_id.is_empty() && !name.is_empty())
                     .then_some(PairAction::PeerRename(peer_id, name));
             }
+            if let Some(rest) = request.strip_prefix(PEER_NOTIFICATIONS_COMMAND) {
+                let (peer_id, flag) = rest.split_once(char::from(9))?;
+                let peer_id = peer_id.trim().to_owned();
+                let enabled = match flag.trim() {
+                    "1" => true,
+                    "0" => false,
+                    _ => return None,
+                };
+                return (!peer_id.is_empty())
+                    .then_some(PairAction::PeerNotifications(peer_id, enabled));
+            }
             None
         }
     }
@@ -1189,6 +1202,15 @@ pub async fn pair(action: PairAction) -> Result<()> {
             let sep = char::from(9);
             simple_command(&format!("{PEER_RENAME_COMMAND}{id}{sep}{clean}"), what).await
         }
+        PairAction::PeerNotifications(id, enabled) => {
+            let sep = char::from(9);
+            let flag = if enabled { "1" } else { "0" };
+            simple_command(
+                &format!("{PEER_NOTIFICATIONS_COMMAND}{id}{sep}{flag}"),
+                what,
+            )
+            .await
+        }
     }
 }
 
@@ -1368,6 +1390,7 @@ fn load_live_peers_tsv(dir: &Path) -> Vec<serde_json::Value> {
             let enabled = cols[6] == "1";
             let selected = cols[7] == "1";
             let phone_route = cols.get(8).copied().unwrap_or_default().to_owned();
+            let notifications_enabled = cols.get(9).copied() != Some("0");
             Some(serde_json::json!({
                 "id": id,
                 "name": name,
@@ -1379,6 +1402,7 @@ fn load_live_peers_tsv(dir: &Path) -> Vec<serde_json::Value> {
                 "enabled": enabled,
                 "selected": selected,
                 "phone_route": phone_route,
+                "notifications_enabled": notifications_enabled,
             }))
         })
         .collect()
@@ -1939,6 +1963,18 @@ mod tests {
             };
             assert_eq!((name, id.as_str()), (want, "studio"));
         }
+        assert_eq!(
+            trust_action(&format!("{PEER_NOTIFICATIONS_COMMAND}phone\t0")),
+            Some(PairAction::PeerNotifications("phone".into(), false))
+        );
+        assert_eq!(
+            trust_action(&format!("{PEER_NOTIFICATIONS_COMMAND}phone\t1")),
+            Some(PairAction::PeerNotifications("phone".into(), true))
+        );
+        assert_eq!(
+            trust_action(&format!("{PEER_NOTIFICATIONS_COMMAND}phone\tmaybe")),
+            None
+        );
         // A plain local path is still a legacy path-only send, never a command.
         assert_eq!(trust_action("C:\\Users\\me\\a.bin"), None);
         assert_eq!(trust_action(TRANSFER_CANCEL_COMMAND), None);

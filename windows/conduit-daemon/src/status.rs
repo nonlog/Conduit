@@ -29,6 +29,7 @@ struct PeerRow {
     relay: String,
     /// What the paired phone last reported for this peer's own route to the phone.
     phone_route: String,
+    notifications_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,6 +85,7 @@ impl StatusFile {
                         relay: previous.map_or_else(String::new, |row| row.relay.clone()),
                         phone_route: previous
                             .map_or_else(String::new, |row| row.phone_route.clone()),
+                        notifications_enabled: peer.notifications_enabled,
                     }
                 })
                 .collect();
@@ -269,6 +271,19 @@ impl StatusFile {
             .unwrap_or_else(|| "Device".to_owned())
     }
 
+    pub fn peer_notifications_enabled(&self, id: &str) -> bool {
+        self.current
+            .lock()
+            .ok()
+            .and_then(|snap| {
+                snap.peers
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.notifications_enabled)
+            })
+            .unwrap_or(true)
+    }
+
     fn update(&self, change: impl FnOnce(&mut Snapshot)) {
         if let Ok(mut current) = self.current.lock() {
             change(&mut current);
@@ -351,7 +366,7 @@ fn write_peers(path: &Path, snapshot: &Snapshot) -> Result<()> {
         .iter()
         .map(|row| {
             format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 row.id,
                 one_line(&row.name),
                 row.kind,
@@ -361,6 +376,7 @@ fn write_peers(path: &Path, snapshot: &Snapshot) -> Result<()> {
                 u8::from(row.enabled),
                 u8::from(row.selected),
                 row.phone_route,
+                u8::from(row.notifications_enabled),
             )
         })
         .collect();
@@ -408,6 +424,7 @@ mod tests {
             kind,
             enabled: true,
             source: pairing::PeerSource::Direct,
+            notifications_enabled: true,
         }
     }
 
@@ -448,12 +465,14 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[0],
-            "phone\tMy phone\tphone\tconnected\trelay\ttyo:41113\t1\t1\trelay"
+            "phone\tMy phone\tphone\tconnected\trelay\ttyo:41113\t1\t1\trelay\t1"
         );
         assert_eq!(
             lines[1],
-            "studio\tStudio\tdesktop\tconnected\tlan\t\t1\t0\t"
+            "studio\tStudio\tdesktop\tconnected\tlan\t\t1\t0\t\t1"
         );
+        assert!(status.peer_notifications_enabled("phone"));
+        assert!(status.peer_notifications_enabled("unknown"));
         // A roster updates only the reported route column, never the local transport state.
         status.phone_roster(&crate::wire::pb::PeerRoster {
             peers: vec![
@@ -476,8 +495,8 @@ mod tests {
             lines[1].starts_with("studio\tStudio\tdesktop\tconnected\tlan\t"),
             "{body}"
         );
-        assert!(lines[1].ends_with("\tlan"), "{body}");
-        assert!(lines[0].ends_with("\tpaused"), "{body}");
+        assert!(lines[1].ends_with("\tlan\t1"), "{body}");
+        assert!(lines[0].ends_with("\tpaused\t1"), "{body}");
         // A sibling the phone reports as offline keeps no reported route.
         status.phone_roster(&crate::wire::pb::PeerRoster {
             peers: vec![crate::wire::pb::PeerInfo {
@@ -487,17 +506,24 @@ mod tests {
             }],
         });
         assert!(
-            read_peers(&dir).lines().nth(1).unwrap().ends_with('\t'),
+            read_peers(&dir).lines().nth(1).unwrap().ends_with("\t\t1"),
             "{body}"
         );
+        // Muting notifications on one phone writes column 10 as 0 without disturbing the other peer.
+        let mut muted_phone = peer("phone", "My\tphone", pairing::PeerKind::Phone);
+        muted_phone.notifications_enabled = false;
+        let desktop_again = peer("studio", "Studio", pairing::PeerKind::Desktop);
+        status.set_peers(&[muted_phone, desktop_again], Some("phone"));
+        assert!(!status.peer_notifications_enabled("phone"));
+        assert!(status.peer_notifications_enabled("studio"));
         // The phone going away clears every reported phone route.
         status.disconnected("phone");
         let body = read_peers(&dir);
         let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines[0], "phone\tMy phone\tphone\toffline\t\t\t1\t1\t");
+        assert_eq!(lines[0], "phone\tMy phone\tphone\toffline\t\t\t1\t1\t\t0");
         assert_eq!(
             lines[1],
-            "studio\tStudio\tdesktop\tconnected\tlan\t\t1\t0\t"
+            "studio\tStudio\tdesktop\tconnected\tlan\t\t1\t0\t\t1"
         );
         // Disabling the link pauses every row until the user resumes it.
         status.set_link_enabled(false);

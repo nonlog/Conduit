@@ -114,6 +114,7 @@ pub struct PeerDevice {
     pub selected: bool,
     /// The route the paired phone last reported for this device.
     pub phone_route: String,
+    pub notifications_muted: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -1048,7 +1049,7 @@ fn parse_clipboard_history(raw: &str) -> Vec<ClipboardItem> {
 
 fn parse_peer(line: &str) -> Option<PeerDevice> {
     let cols: Vec<_> = line.split('\t').collect();
-    if cols.len() != 9 || cols[0].is_empty() || cols[0].len() > 128 {
+    if !(9..=10).contains(&cols.len()) || cols[0].is_empty() || cols[0].len() > 128 {
         return None;
     }
     if !["phone", "desktop"].contains(&cols[2]) {
@@ -1068,6 +1069,7 @@ fn parse_peer(line: &str) -> Option<PeerDevice> {
         enabled: cols[6] == "1",
         selected: cols[7] == "1",
         phone_route: cols[8].into(),
+        notifications_muted: cols.get(9).copied() == Some("0"),
     })
 }
 
@@ -1113,6 +1115,7 @@ fn synthetic_phone_peer(
         enabled: !paused,
         selected: true,
         phone_route: String::new(),
+        notifications_muted: false,
     }
 }
 
@@ -2365,15 +2368,17 @@ mod tests {
     #[test]
     fn peer_roster_rows_carry_each_devices_route_and_flags() {
         let body = "phone\tMy phone\tphone\tconnected\trelay\ttyo:41113\t1\t1\tlan\n\
-                    studio\tStudio\tdesktop\tconnecting\tlan\t\t1\t0\t\nmalformed";
+                    phone2\tBackup\tphone\tconnected\tlan\t\t1\t0\tlan\t0\n\
+                    studio\tStudio\tdesktop\tconnecting\tlan\t\t1\t0\t\t1\nmalformed";
         let peers = parse_peers(body);
-        assert_eq!(peers.len(), 2);
+        assert_eq!(peers.len(), 3);
         assert_eq!(peers[0].kind, "phone");
-        assert!(peers[0].enabled && peers[0].selected);
+        assert!(peers[0].enabled && peers[0].selected && !peers[0].notifications_muted);
         assert_eq!(peers[0].relay, "tyo:41113");
         assert_eq!(peers[0].phone_route, "lan");
-        assert_eq!(peers[1].state, "connecting");
-        assert!(!peers[1].selected && peers[1].route == "lan");
+        assert!(peers[1].notifications_muted);
+        assert_eq!(peers[2].state, "connecting");
+        assert!(!peers[2].selected && peers[2].route == "lan" && !peers[2].notifications_muted);
         // A roster is a bounded read, not an unbounded file parse.
         let many = "id\tname\tdesktop\tconnected\tlan\t\t1\t0\t\n".repeat(20);
         assert_eq!(parse_peers(&many).len(), 8);
