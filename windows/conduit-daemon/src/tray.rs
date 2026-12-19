@@ -53,7 +53,8 @@ pub struct Tray {
 }
 
 fn should_prewarm_control() -> bool {
-    std::env::var_os("GITHUB_ACTIONS").is_none() && std::env::var_os("CONDUIT_NO_WARM_UI").is_none()
+    std::env::var_os("GITHUB_ACTIONS").is_none()
+        && std::env::var_os("CONDUIT_WARM_UI").is_some_and(|value| value != "0")
 }
 
 impl Tray {

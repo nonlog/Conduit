@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-rune"
-version = "0.1.64"
+version = "0.1.65"
 dependencies = [
  "notify",
  "png",
@@ -2142,7 +2142,7 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=506f5421220de1ed5f5a9c69b608278d160fe711#506f5421220de1ed5f5a9c69b608278d160fe711"
+source = "git+https://github.com/nonlog/rune?rev=280c58b33ab56e331dec37715377c7d669484f40#280c58b33ab56e331dec37715377c7d669484f40"
 dependencies = [
  "arboard",
  "blake3",
@@ -2201,12 +2201,12 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
-source = "git+https://github.com/anomalyco/rune?rev=506f5421220de1ed5f5a9c69b608278d160fe711#506f5421220de1ed5f5a9c69b608278d160fe711"
+source = "git+https://github.com/nonlog/rune?rev=280c58b33ab56e331dec37715377c7d669484f40#280c58b33ab56e331dec37715377c7d669484f40"
 
 [[package]]
 name = "rune-staging"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=506f5421220de1ed5f5a9c69b608278d160fe711#506f5421220de1ed5f5a9c69b608278d160fe711"
+source = "git+https://github.com/nonlog/rune?rev=280c58b33ab56e331dec37715377c7d669484f40#280c58b33ab56e331dec37715377c7d669484f40"
 dependencies = [
  "wgpu",
 ]

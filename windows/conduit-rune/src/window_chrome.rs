@@ -25,8 +25,10 @@ pub fn hotkey_action_for(id: usize) -> Option<HotkeyAction> {
     }
 }
 
-pub fn should_hide_on_close(tray_resident: bool, force_exit: bool) -> bool {
-    tray_resident && !force_exit
+/// Closing the desktop window exits the GPU UI process so idle memory stays
+/// with the lightweight daemon; clicking the tray launches the UI on demand.
+pub fn should_hide_on_close(_tray_resident: bool, _force_exit: bool) -> bool {
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -465,8 +467,8 @@ mod tests {
     }
 
     #[test]
-    fn tray_residency_hides_on_close_until_explicit_exit() {
-        assert!(should_hide_on_close(true, false));
+    fn closing_the_window_exits_ui_even_when_tray_is_enabled() {
+        assert!(!should_hide_on_close(true, false));
         assert!(!should_hide_on_close(true, true));
         assert!(!should_hide_on_close(false, false));
     }

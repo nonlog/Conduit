@@ -1,6 +1,6 @@
 [package]
 name = "conduit-rune"
-version = "0.1.64"
+version = "0.1.65"
 edition = "2024"
 publish = false
 description = "Conduit"
@@ -13,7 +13,7 @@ resolver = "3"
 winres = "0.1.12"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "506f5421220de1ed5f5a9c69b608278d160fe711", default-features = false, features = ["embedded-fonts"] }
+rune = { git = "https://github.com/nonlog/rune", rev = "280c58b33ab56e331dec37715377c7d669484f40", default-features = false, features = ["embedded-fonts"] }
 notify = "8"
 url = "2"
 winreg = "0.55"

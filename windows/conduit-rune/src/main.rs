@@ -8471,8 +8471,8 @@ fn main() {
     // client area settles. Nudge its native size once to trigger a real resize
     // event and synchronize the surface + logical viewport without polling.
     .on_window(|window| {
-        window.resize_instant((1020.0, 604.0));
         setup_native_window(window);
+        window.resize_instant((1020.0, 604.0));
     })
     // Try again after the first GPU frame if the native HWND was not yet
     // available when Rune first invoked on_window().
