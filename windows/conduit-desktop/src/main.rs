@@ -432,9 +432,6 @@ mod app {
             let max_scroll = (content_h - viewport.h).max(0.0);
             self.model.max_scroll = max_scroll;
             self.model.clamp_scroll();
-            if max_scroll <= 0.0 {
-                self.stop_scroll_anim();
-            }
             if max_scroll > 1.0 {
                 self.scrollbar_track = Some(RectF::new(
                     w - 14.0,
@@ -474,6 +471,9 @@ mod app {
             self.last_tooltip_drawn = ctx.tooltip_drawn;
 
             self.renderer.end_frame()?;
+            if max_scroll <= 0.0 {
+                self.stop_scroll_anim();
+            }
 
             // Keep Windows IME candidate window aligned right below active TextBox caret.
             if let Some((cx, cy)) = self.caret_anchor {
