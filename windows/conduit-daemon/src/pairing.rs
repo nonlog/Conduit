@@ -319,6 +319,29 @@ pub fn remember_name(dir: &Path, id: &str, name: &str) -> Result<()> {
 /// The announced form factor decides which privileges the session gets, so a phone cannot claim
 /// the desktop role, and a desktop never pairs here at all: siblings enter only through the
 /// paired phone's roster, after which they reconnect on their own keys as [`Authorization::Trusted`].
+/// Fast pre-hello gate after Noise XX completes: returns false only when
+/// [`authorize_candidate`] is guaranteed to reject `remote_id` regardless of its
+/// `PairRequest` payload (pairing is closed, `remote_id` is not an enabled paired
+/// peer, and legacy relay migration does not apply). Refusing before sending our
+/// `PairRequest` prevents phones holding a stale desktop entry from briefly
+/// entering `Connected` and triggering a handoff loop.
+pub fn may_send_inbound_hello(dir: &Path, remote_id: &str, via: &str) -> bool {
+    if !valid_id(remote_id) {
+        return false;
+    }
+    if window_with_attempts(dir).is_some() {
+        return true;
+    }
+    let peers = peers(dir);
+    if let Some(known) = peers.iter().find(|peer| peer.id == remote_id) {
+        return known.enabled;
+    }
+    peers.is_empty()
+        && via == "relay"
+        && !dir.join(PAIRING_MODEL_FILE).exists()
+        && !dir.join(PEERS_MODEL_FILE).exists()
+}
+
 /// `initiator` is true when this side dialled, which is what fixes the id order of the proof.
 pub fn authorize_candidate(
     dir: &Path,

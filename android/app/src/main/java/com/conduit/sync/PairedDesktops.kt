@@ -392,7 +392,7 @@ object PairedDesktops {
     }
 
     @Synchronized
-    private fun forgetLanHint(dir: File, id: String) {
+    fun forgetLanHint(dir: File, id: String) {
         val file = File(dir, LAN_HINT_REGISTRY)
         if (!file.exists()) return
         val remaining = LinkedHashMap<String, String>()

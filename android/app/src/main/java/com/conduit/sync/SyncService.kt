@@ -1403,7 +1403,12 @@ class SyncService : Service() {
                             val codeMode = pairingRendezvous != null
                             return remotePairing && if (codeMode) viaRelay else !viaRelay
                         }
-                        return deviceId == knownPeer
+                        if (deviceId == knownPeer) return true
+                        if (!viaRelay) {
+                            knownPeer?.let { PairedDesktops.forgetLanHint(filesDir, it) }
+                            relayLanHint = null
+                        }
+                        return false
                     }
 
                     override fun pairingRequested(): Boolean = pairingActive()

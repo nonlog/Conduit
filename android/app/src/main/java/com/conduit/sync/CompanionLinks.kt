@@ -208,6 +208,8 @@ internal class CompanionLinks(
         var pendingHandoff: Pair<InetSocketAddress, Network?>? = null
         var failedCrossSubnetHint: String? = null
         private var connectedOnce = false
+        private var connectedAtMs = 0L
+        private var shortFlaps = 0
         @Volatile var relayLanHint: String? = null
         private val candidates = ArrayDeque<RelayEndpoint>()
         private val retry = Runnable { redial() }
@@ -237,7 +239,17 @@ internal class CompanionLinks(
             object : Link.Events {
                 override fun authorizePeer(
                     deviceId: String, viaRelay: Boolean, remotePairing: Boolean,
-                ): Boolean = deviceId == id
+                ): Boolean {
+                    if (deviceId == id) return true
+                    if (!viaRelay) {
+                        // Direct LAN/Tailscale dial reached a different Conduit device (e.g. a
+                        // previously cloned PC that rotated its identity at this IP). Forget the
+                        // stale hint immediately so we stop hammering the wrong computer.
+                        relayLanHint = null
+                        PairedDesktops.forgetLanHint(context.filesDir, id)
+                    }
+                    return false
+                }
 
                 override fun pairingRequested(): Boolean = false
 
@@ -272,7 +284,7 @@ internal class CompanionLinks(
                         state = next
                         if (next == LinkState.Connected) {
                             connectedOnce = true
-                            retryMs = 5_000L
+                            connectedAtMs = System.currentTimeMillis()
                             main.removeCallbacks(retry)
                             if (!isPhoneResponder() && path == "Relay" && !tryHintHandoff()) {
                                 lanNetwork()?.let(::discover)
@@ -283,7 +295,16 @@ internal class CompanionLinks(
                         ) {
                             val wasConnected = connectedOnce
                             connectedOnce = false
-                            if (!isPhoneResponder() && path == "LAN") {
+                            val stayedUpMs = if (wasConnected) System.currentTimeMillis() - connectedAtMs else 0L
+                            if (wasConnected && stayedUpMs >= 5_000L) {
+                                retryMs = 5_000L
+                                shortFlaps = 0
+                            } else if (wasConnected) {
+                                shortFlaps++
+                            }
+                            if (shortFlaps >= 3) {
+                                scheduleRetry()
+                            } else if (!isPhoneResponder() && path == "LAN") {
                                 val hint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id)
                                 if (!wasConnected && hint != null) {
                                     failedCrossSubnetHint = hint

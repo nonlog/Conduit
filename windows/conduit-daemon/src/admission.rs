@@ -9,6 +9,7 @@
 use crate::wire::{self, pb, Session};
 use anyhow::{bail, Result};
 use prost::Message as _;
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -19,6 +20,7 @@ pub struct Negotiated {
     pub session: Session,
     pub remote_id: String,
     pub hello: pb::PairRequest,
+    pub buffered: VecDequepb::Envelope,
 }
 
 /// One generation for the currently admitted connection/pairing policy. Once a
@@ -54,9 +56,27 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&str) -> pb::PairRequest,
 {
+    negotiate_with_checked(stream, private_key, initiator, |remote_id| {
+        Ok(hello_for(remote_id))
+    })
+    .await
+}
+
+/// Like [`negotiate_with`], but allows the caller to reject an unauthorized
+/// Noise peer before sending this desktop's `PairRequest` hello.
+pub async fn negotiate_with_checked<S, F>(
+    stream: &mut S,
+    private_key: &[u8],
+    initiator: bool,
+    hello_for: F,
+) -> Result<Negotiated>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&str) -> Resultpb::PairRequest,
+{
     let mut session = Session::handshake(stream, private_key, initiator).await?;
     let remote_id = wire::device_id(&session.peer_static);
-    let hello = hello_for(&remote_id);
+    let hello = hello_for(&remote_id)?;
     session
         .send(stream, pb::Kind::PairRequest, &hello.encode_to_vec())
         .await?;
@@ -72,7 +92,34 @@ where
         session,
         remote_id,
         hello: peer,
+        buffered: VecDeque::new(),
     })
+}
+
+/// Confirms that a peer about to displace an already-connected session actually
+/// accepted this computer's Noise identity before we tear down the live link.
+///
+/// A phone carrying a stale LAN IP hint for a different desktop (for instance
+/// right after a cloned PC rotates its identity) completes Noise XX and sends
+/// its `PairRequest`, then rejects our `device_id` and closes the socket without
+/// entering its post-hello frame loop. Sending one `Ping` and waiting for either
+/// `Pong` or any valid post-hello frame distinguishes a genuine reconnect from a
+/// wrong-desktop dial without changing the wire protocol.
+pub async fn confirm_peer_accepted<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    negotiated: &mut Negotiated,
+    timeout: Duration,
+) -> Result<()> {
+    tokio::time::timeout(timeout, async {
+        negotiated.session.send(stream, pb::Kind::Ping, &[]).await?;
+        let envelope = negotiated.session.recv(stream).await?;
+        if envelope.kind() != pb::Kind::Pong {
+            negotiated.buffered.push_back(envelope);
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|| anyhow::anyhow!("peer did not confirm identity before session replacement"))?
 }
 
 /// Inbound form: this side answers, and the hello does not depend on the peer's id. Kept as the
@@ -230,5 +277,125 @@ mod tests {
             }
             client_task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn confirm_peer_accepted_rejects_peer_that_closes_after_hello() {
+        let desktop = key();
+        let phone = key();
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let client_task = tokio::spawn(async move {
+            let mut session = Session::handshake(&mut client, &phone.private, true)
+                .await
+                .unwrap();
+            let hello = pb::PairRequest {
+                device_id: wire::device_id(&phone.public),
+                device_kind: pb::DeviceKind::Phone as i32,
+                ..Default::default()
+            };
+            session
+                .send(&mut client, pb::Kind::PairRequest, &hello.encode_to_vec())
+                .await
+                .unwrap();
+            let _desktop_hello = session.recv(&mut client).await.unwrap();
+            drop(client);
+        });
+        let hello = pb::PairRequest {
+            device_id: wire::device_id(&desktop.public),
+            ..Default::default()
+        };
+        let mut candidate = negotiate(&mut server, &desktop.private, &hello)
+            .await
+            .unwrap();
+        assert!(
+            confirm_peer_accepted(&mut server, &mut candidate, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirm_peer_accepted_accepts_pong_and_preserves_first_data_frame() {
+        for reply_with_pong in [true, false] {
+            let desktop = key();
+            let phone = key();
+            let (mut server, mut client) = tokio::io::duplex(4096);
+            let client_task = tokio::spawn(async move {
+                let mut session = Session::handshake(&mut client, &phone.private, true)
+                    .await
+                    .unwrap();
+                let hello = pb::PairRequest {
+                    device_id: wire::device_id(&phone.public),
+                    device_kind: pb::DeviceKind::Phone as i32,
+                    ..Default::default()
+                };
+                session
+                    .send(&mut client, pb::Kind::PairRequest, &hello.encode_to_vec())
+                    .await
+                    .unwrap();
+                let desktop_hello = session.recv(&mut client).await.unwrap();
+                let ping = session.recv(&mut client).await.unwrap();
+                assert_eq!(ping.kind(), pb::Kind::Ping);
+                if reply_with_pong {
+                    session
+                        .send(&mut client, pb::Kind::Pong, &[])
+                        .await
+                        .unwrap();
+                } else {
+                    let clip = pb::ClipText {
+                        text: "hello".into(),
+                        ..Default::default()
+                    };
+                    session
+                        .send(&mut client, pb::Kind::ClipText, &clip.encode_to_vec())
+                        .await
+                        .unwrap();
+                }
+            });
+            let hello = pb::PairRequest {
+                device_id: wire::device_id(&desktop.public),
+                ..Default::default()
+            };
+            let mut candidate = negotiate(&mut server, &desktop.private, &hello)
+                .await
+                .unwrap();
+            confirm_peer_accepted(&mut server, &mut candidate, Duration::from_secs(1))
+                .await
+                .unwrap();
+            if reply_with_pong {
+                assert!(candidate.buffered.is_empty());
+            } else {
+                assert_eq!(candidate.buffered.len(), 1);
+                assert_eq!(candidate.buffered[0].kind(), pb::Kind::ClipText);
+            }
+            client_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn negotiate_with_checked_aborts_before_sending_hello_when_gate_rejects() {
+        let desktop = key();
+        let phone = key();
+        let (mut server, mut client) = tokio::io::duplex(4096);
+        let client_task = tokio::spawn(async move {
+            let mut session = Session::handshake(&mut client, &phone.private, true)
+                .await
+                .unwrap();
+            let hello = pb::PairRequest {
+                device_id: wire::device_id(&phone.public),
+                ..Default::default()
+            };
+            let _ = session
+                .send(&mut client, pb::Kind::PairRequest, &hello.encode_to_vec())
+                .await;
+            assert!(session.recv(&mut client).await.is_err());
+        });
+        let res =
+            negotiate_with_checked(&mut server, &desktop.private, false, || bail!("unpaired"))
+                .await;
+        assert!(res.is_err());
+        drop(server);
+        client_task.await.unwrap();
     }
 }

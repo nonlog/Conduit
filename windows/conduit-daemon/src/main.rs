@@ -2186,6 +2186,8 @@ async fn run() -> Result<()> {
                 let hello_dir = dir.clone();
                 let hello_id = device_id.clone();
                 let hello_iroh_id = local_iroh_id.clone();
+                let active_peer_ids: std::collections::HashSet<String> =
+                    active_sessions.keys().cloned().collect();
                 candidates.spawn(async move {
                     stream.set_nodelay(true)?;
                     set_keepalive(&stream)?;
@@ -2197,14 +2199,38 @@ async fn run() -> Result<()> {
                             .ok()
                             .flatten();
                     let hello_for = |remote_id: &str| {
-                        inbound_hello(&hello_dir, &hello_id, remote_id, lan_hint, &hello_iroh_id)
+                        if !pairing::may_send_inbound_hello(&hello_dir, remote_id, path) {
+                            bail!("peer is not paired and pairing is closed");
+                        }
+                        Ok(inbound_hello(
+                            &hello_dir,
+                            &hello_id,
+                            remote_id,
+                            lan_hint,
+                            &hello_iroh_id,
+                        ))
                     };
-                    let negotiated = tokio::time::timeout(
+                    let mut negotiated = tokio::time::timeout(
                         admission::TIMEOUT,
-                        admission::negotiate_with(&mut stream, &private_key, false, hello_for),
+                        admission::negotiate_with_checked(
+                            &mut stream,
+                            &private_key,
+                            false,
+                            hello_for,
+                        ),
                     )
                     .await
                     .context("candidate authentication timed out")??;
+                    if negotiated.hello.device_kind == pb::DeviceKind::Phone as i32
+                        && active_peer_ids.contains(&negotiated.remote_id)
+                    {
+                        admission::confirm_peer_accepted(
+                            &mut stream,
+                            &mut negotiated,
+                            Duration::from_secs(2),
+                        )
+                        .await?;
+                    }
                     Ok(CandidateSession {
                         stream,
                         peer,
@@ -2702,6 +2728,7 @@ async fn serve(
         mut session,
         remote_id,
         hello: peer_hello,
+        buffered: mut buffered_in,
     } = negotiated;
     metrics.frames_out.fetch_add(1, Ordering::Relaxed);
     metrics.frames_in.fetch_add(1, Ordering::Relaxed);
@@ -3054,7 +3081,10 @@ async fn serve(
         // but a `select!` branch body runs to completion once chosen, so the sends
         // below are never cancelled mid-frame. While a PONG is outstanding, local outbound
         // work pauses for at most ten seconds so it cannot hide the liveness deadline.
-        let envelope = tokio::select! {
+        let envelope = if let Some(buffered) = buffered_in.pop_front() {
+            buffered
+        } else {
+            tokio::select! {
             result = session.recv(&mut reader), if arriving.as_ref().is_none_or(|r| r.tx.capacity() > 0) && image_jobs.capacity() > 0 && control_ready => result?,
             _ = tokio::time::sleep_until(deadline) => {
                 if heartbeat.awaiting_pong() { bail!("peer silent past pong deadline"); }
@@ -3512,6 +3542,7 @@ async fn serve(
                 }
                 continue;
             }
+        }
         };
         metrics.frames_in.fetch_add(1, Ordering::Relaxed);
         heartbeat.observe(envelope.kind());

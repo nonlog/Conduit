@@ -1201,16 +1201,19 @@ class Link(
                 .takeIf { it.isNotBlank() }
                 ?.let(events::onPeerName)
             established = true
-            events.onState(LinkState.Connected, Identity.fingerprint(live.peerStatic))
-            if (!peerIsPhone) {
-                events.onWallpaperHash(peerHello.wallpaperHash.toByteArray())
-            }
+            // Persist fresh LAN/Iroh/Relay hints before firing Connected so any
+            // Relay -> LAN handoff scheduled by onState(Connected) dials the peer's
+            // current address rather than a stale pre-rekey LAN hint.
             events.onPeerLanHint(peerHello.lanHint)
             if (peerHello.irohEndpointId.isNotBlank()) {
                 events.onPeerIrohId(peerHello.irohEndpointId)
             }
             if (peerHello.relayEndpointsList.isNotEmpty()) {
                 events.onPeerRelayEndpoints(peerHello.relayEndpointsList)
+            }
+            events.onState(LinkState.Connected, Identity.fingerprint(live.peerStatic))
+            if (!peerIsPhone) {
+                events.onWallpaperHash(peerHello.wallpaperHash.toByteArray())
             }
         }
         var awaitingPong = false
