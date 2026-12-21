@@ -1676,7 +1676,8 @@ async fn run() -> Result<()> {
                 stop_sessions(&mut active_sessions, None).await;
                 stop_dialers(&mut dialers);
                 match pairing::repair_cloned_identity(&dir) {
-                    Ok(_repaired) => match wire::load_or_create_identity(&dir.join("identity.bin")) {
+                    Ok(_repaired) => match wire::load_or_create_identity(&dir.join("identity.bin"))
+                    {
                         Ok(fresh) => {
                             apply_rotated_identity!(fresh, $reason);
                             Ok(())
