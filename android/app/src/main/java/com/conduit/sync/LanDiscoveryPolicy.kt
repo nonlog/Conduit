@@ -19,6 +19,17 @@ internal object LanDiscoveryPolicy {
      * address is still checked, because a stale interface must cost at most one failed dial rather
      * than a wrong subnet or a synthetic VPN address.
      */
+    fun filterHint(hint: String?, excluded: Set<InetSocketAddress>): String? {
+        val raw = hint?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        if (excluded.isEmpty()) return raw
+        val kept = parseHintCandidates(raw)
+            .filterNot { it in excluded }
+            .map { it.address.hostAddress + ':' + it.port }
+            .toList()
+        return kept.takeIf { it.isNotEmpty() }?.joinToString(separator = ",")
+    }
+
     fun hintTarget(
         hint: String?,
         subnets: List<Subnet>,

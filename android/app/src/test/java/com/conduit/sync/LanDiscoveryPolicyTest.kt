@@ -188,4 +188,15 @@ class LanDiscoveryPolicyTest {
         )
         assertEquals(ip("100.64.10.2"), fallback?.address)
     }
+
+    @Test
+    fun filterHintDropsFailedDirectTargetAndKeepsAlternates() {
+        val failed = java.net.InetSocketAddress(ip("192.168.31.64"), 41112)
+        val hint = "192.168.31.64:41112,192.168.31.105:41112,100.105.40.13:41112"
+        assertEquals(
+            "192.168.31.105:41112,100.105.40.13:41112",
+            LanDiscoveryPolicy.filterHint(hint, setOf(failed)),
+        )
+        assertNull(LanDiscoveryPolicy.filterHint("192.168.31.64:41112", setOf(failed)))
+    }
 }
