@@ -2001,7 +2001,10 @@ mod tests {
             .expect("unpaired PC with existing identity must rotate automatically");
         assert_ne!(rotated.new_device_id, orig_id);
         let reloaded = crate::wire::load_or_create_identity(&dir.join("identity.bin")).unwrap();
-        assert_eq!(crate::wire::device_id(&reloaded.public), rotated.new_device_id);
+        assert_eq!(
+            crate::wire::device_id(&reloaded.public),
+            rotated.new_device_id
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("transfers.tsv")).unwrap(),
             "keep-history"
