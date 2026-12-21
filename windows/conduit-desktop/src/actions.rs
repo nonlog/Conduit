@@ -154,6 +154,9 @@ pub fn dispatch(
             }
         }
         Action::SelectPeer(id) => {
+            for peer in &mut model.snap.peers {
+                peer.selected = peer.id == id;
+            }
             model.set_notice_progress(ui::t("Switching target device..."));
             spawn_bridge_task(
                 hwnd_raw,
@@ -219,7 +222,7 @@ pub fn dispatch(
                             hwnd_raw,
                             tx.clone(),
                             Some(ui::t("Device unpaired")),
-                            move || bridge::daemon_command(&["unpair", &id]),
+                            move || bridge::daemon_command(&["pair", "forget", &id]),
                         );
                     }
                 }
@@ -249,14 +252,14 @@ pub fn dispatch(
         }
         Action::ToggleConnection => {
             let paused = model.snap.connection.paused;
-            let arg = if paused { "resume" } else { "pause" };
+            let arg = if paused { "connect" } else { "disconnect" };
             let msg = if paused {
                 ui::t("Connection resumed")
             } else {
                 ui::t("Connection paused")
             };
             spawn_bridge_task(hwnd_raw, tx.clone(), Some(msg), move || {
-                bridge::daemon_command(&[arg])
+                bridge::daemon_command(&["link", arg])
             });
         }
         Action::RingPhone(peer_id, stop) => {
@@ -407,8 +410,9 @@ pub fn dispatch(
             if !body.is_empty() {
                 model.replying_notification = None;
                 model.notif_reply_input.set_text("");
+                let payload = format!("{key}\n{body}");
                 spawn_bridge_task(hwnd_raw, tx.clone(), Some(ui::t("Reply sent")), move || {
-                    bridge::daemon_command(&["notification", "reply", &key, &body])
+                    bridge::plugin_invoke("telephony-sms", "reply_notif", &payload)
                 });
             }
         }
@@ -460,7 +464,7 @@ pub fn dispatch(
                 hwnd_raw,
                 tx.clone(),
                 Some(ui::t("Audio stream started")),
-                || bridge::plugin_invoke("audio", "start", ""),
+                || bridge::plugin_action("start", "audio-output"),
             );
         }
         Action::AudioStop => {
@@ -468,12 +472,15 @@ pub fn dispatch(
                 hwnd_raw,
                 tx.clone(),
                 Some(ui::t("Audio stream stopped")),
-                || bridge::plugin_invoke("audio", "stop", ""),
+                || bridge::plugin_action("stop", "audio-output"),
             );
         }
         Action::MediaCommand(cmd) => {
-            spawn_bridge_task(hwnd_raw, tx.clone(), None, move || {
-                bridge::plugin_invoke("input", "media", cmd)
+            spawn_bridge_task(hwnd_raw, tx.clone(), None, move || match cmd {
+                "vol_up" => bridge::plugin_invoke("remote-input", "volume", "up"),
+                "vol_down" => bridge::plugin_invoke("remote-input", "volume", "down"),
+                "mute" => bridge::plugin_invoke("remote-input", "volume", "mute"),
+                other => bridge::plugin_invoke("remote-input", "media", other),
             });
         }
         Action::SnapPhoto => {
@@ -481,7 +488,7 @@ pub fn dispatch(
                 hwnd_raw,
                 tx.clone(),
                 Some(ui::t("Requested phone camera snap")),
-                || bridge::plugin_invoke("camera", "snap", ""),
+                || bridge::plugin_invoke("virtual-webcam", "snap_photo", ""),
             );
         }
         Action::PhoneScreenshot => {
@@ -489,12 +496,12 @@ pub fn dispatch(
                 hwnd_raw,
                 tx.clone(),
                 Some(ui::t("Requested phone screenshot")),
-                || bridge::plugin_invoke("screen", "screenshot", ""),
+                || bridge::plugin_invoke("remote-input", "phone_key", "screenshot"),
             );
         }
         Action::ToggleTorch => {
             spawn_bridge_task(hwnd_raw, tx.clone(), None, || {
-                bridge::plugin_invoke("input", "torch", "toggle")
+                bridge::plugin_invoke("remote-input", "set_torch", "toggle")
             });
         }
         Action::SendPhoneType => {
@@ -505,7 +512,7 @@ pub fn dispatch(
                     hwnd_raw,
                     tx.clone(),
                     Some(ui::t("Sent text to phone")),
-                    move || bridge::plugin_invoke("input", "type", &text),
+                    move || bridge::plugin_invoke("remote-input", "type_text", &text),
                 );
             }
         }
@@ -516,7 +523,7 @@ pub fn dispatch(
                     hwnd_raw,
                     tx.clone(),
                     Some(ui::t("Dialing on phone...")),
-                    move || bridge::plugin_invoke("input", "dial", &num),
+                    move || bridge::plugin_invoke("telephony-sms", "dial", &num),
                 );
             }
         }
@@ -525,15 +532,15 @@ pub fn dispatch(
             let body = model.sms_body.value.trim().to_owned();
             if !num.is_empty() && !body.is_empty() {
                 model.sms_body.set_text("");
-                let payload = format!("{}	{}", num, body);
+                let payload = format!("{num}\n{body}");
                 spawn_bridge_task(hwnd_raw, tx.clone(), Some(ui::t("SMS sent")), move || {
-                    bridge::plugin_invoke("input", "sms", &payload)
+                    bridge::plugin_invoke("telephony-sms", "sms", &payload)
                 });
             }
         }
         Action::StorageList(path) => {
             spawn_bridge_task(hwnd_raw, tx.clone(), None, move || {
-                bridge::plugin_invoke("storage", "list", &path)
+                bridge::plugin_invoke("cloud-files", "list", &path)
             });
         }
         Action::StorageUp => {
@@ -543,7 +550,7 @@ pub fn dispatch(
                 _ => String::new(),
             };
             spawn_bridge_task(hwnd_raw, tx.clone(), None, move || {
-                bridge::plugin_invoke("storage", "list", &parent)
+                bridge::plugin_invoke("cloud-files", "list", &parent)
             });
         }
         Action::StoragePull(path) => {
@@ -551,7 +558,7 @@ pub fn dispatch(
                 hwnd_raw,
                 tx.clone(),
                 Some(ui::t("Downloading from phone...")),
-                move || bridge::plugin_invoke("storage", "pull", &path),
+                move || bridge::plugin_invoke("cloud-files", "pull", &path),
             );
         }
         Action::StorageCreateFolder => {
@@ -568,7 +575,7 @@ pub fn dispatch(
                     hwnd_raw,
                     tx.clone(),
                     Some(ui::t("Folder created")),
-                    move || bridge::plugin_invoke("storage", "mkdir", &target),
+                    move || bridge::plugin_invoke("cloud-files", "mkdir", &target),
                 );
             }
         }
@@ -613,7 +620,7 @@ pub fn dispatch(
         }
         Action::StopPairing => {
             spawn_bridge_task(hwnd_raw, tx.clone(), Some(ui::t("Pairing stopped")), || {
-                bridge::daemon_command(&["pair", "stop"])
+                bridge::daemon_command(&["pair", "cancel"])
             });
         }
         Action::StartRenamePeer(id, name) => {
@@ -731,13 +738,28 @@ pub fn dispatch(
         }
         Action::SaveSettings => {
             let next: Settings = model.build_settings_draft();
+            let prev_autostart = model.snap.settings.autostart;
+            let prev_explorer = model.snap.settings.explorer;
             window_chrome::set_tray_resident(next.tray_icon);
             model.settings_dirty = false;
             spawn_bridge_task(
                 hwnd_raw,
                 tx.clone(),
                 Some(ui::t("Settings saved")),
-                move || bridge::save_settings(next),
+                move || {
+                    let want_autostart = next.autostart;
+                    let want_explorer = next.explorer;
+                    bridge::save_settings(next)?;
+                    if want_autostart != prev_autostart {
+                        let action = if want_autostart { "install" } else { "remove" };
+                        bridge::daemon_command(&["autostart", action])?;
+                    }
+                    if want_explorer != prev_explorer {
+                        let action = if want_explorer { "install" } else { "remove" };
+                        bridge::daemon_command(&["explorer", action])?;
+                    }
+                    Ok(())
+                },
             );
         }
         Action::ResetSettings => {
@@ -768,12 +790,12 @@ pub fn dispatch(
         }
         Action::AnswerCall => {
             spawn_bridge_task(hwnd_raw, tx.clone(), Some(ui::t("Answered call")), || {
-                bridge::plugin_invoke("input", "call", "answer")
+                bridge::plugin_invoke("telephony-sms", "answer_call", "")
             });
         }
         Action::RejectCall => {
             spawn_bridge_task(hwnd_raw, tx.clone(), Some(ui::t("Declined call")), || {
-                bridge::plugin_invoke("input", "call", "reject")
+                bridge::plugin_invoke("telephony-sms", "decline_call", "")
             });
         }
     }

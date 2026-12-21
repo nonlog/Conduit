@@ -38,11 +38,12 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
                 ui::draw_row_divider(ctx.r, &ctx.paint, x + 48.0, ry, w - 64.0);
             }
             let icon = match plugin.id.as_str() {
-                "audio" => &icons::VOLUME_2,
+                "audio-output" | "audio" => &icons::VOLUME_2,
+                "virtual-webcam" | "camera" => &icons::CAMERA,
+                "telephony-sms" => &icons::PHONE,
+                "remote-input" | "input" => &icons::MOUSE_POINTER,
+                "cloud-files" | "storage" => &icons::FOLDER,
                 "screen" => &icons::CAST,
-                "camera" => &icons::CAMERA,
-                "input" => &icons::MOUSE_POINTER,
-                "storage" => &icons::FOLDER,
                 _ => &icons::BLOCKS,
             };
             let icon_col = if plugin.running {

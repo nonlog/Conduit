@@ -628,7 +628,11 @@ async fn run() -> Result<()> {
                         control::PairAction::PeerSelect(_) => pairing::choose_peer(&dir, &id)?,
                         control::PairAction::PeerForget(_) => {
                             if pairing::forget_peer(&dir, &id)? {
-                                let _ = explorer::sync_for_peers(&pairing::peers(&dir));
+                                let remaining = pairing::peers(&dir);
+                                let _ = explorer::sync_for_peers(&remaining);
+                                if remaining.is_empty() {
+                                    let _ = pairing::rotate_identity_if_unpaired(&dir);
+                                }
                                 println!("Forgot {id}; no daemon is currently running.");
                                 return Ok(());
                             }
@@ -815,6 +819,9 @@ async fn run() -> Result<()> {
                     let window = if running {
                         pairing::state(&dir)
                     } else {
+                        if pairing::peers(&dir).is_empty() && !pairing::state(&dir).pairing {
+                            let _ = pairing::rotate_identity_if_unpaired(&dir);
+                        }
                         let window = pairing::start(&dir)?;
                         pairing::State {
                             pairing: true,
@@ -859,6 +866,9 @@ async fn run() -> Result<()> {
                             None => {
                                 pairing::forget(&dir)?;
                             }
+                        }
+                        if pairing::peers(&dir).is_empty() {
+                            let _ = pairing::rotate_identity_if_unpaired(&dir);
                         }
                         println!("Paired devices updated; no daemon is currently running.");
                     }
@@ -1273,9 +1283,9 @@ async fn run() -> Result<()> {
             "detected Conduit data directory copied from another Windows PC; automatically re-keyed local identity while preserving history and settings"
         );
     }
-    let identity = wire::load_or_create_identity(&dir.join("identity.bin"))?;
-    let device_id = wire::device_id(&identity.public);
-    let fingerprint = wire::fingerprint(&identity.public);
+    let mut identity = wire::load_or_create_identity(&dir.join("identity.bin"))?;
+    let mut device_id = wire::device_id(&identity.public);
+    let mut fingerprint = wire::fingerprint(&identity.public);
     info!(id = %device_id, %fingerprint, "identity");
 
     let history = notification_history::History::new(&dir, user_config.retention_days())?;
@@ -1468,7 +1478,7 @@ async fn run() -> Result<()> {
     });
     // Bound, not dropped: this is what the phone's discovery burst finds. Advertised
     // only once the socket is accepting, so a resolve is never answered by a refusal.
-    let _advert = advert::Advert::start(PORT, &device_id, &fingerprint)?;
+    let mut advert = Some(advert::Advert::start(PORT, &device_id, &fingerprint)?);
 
     // A reconnect can replace a stale session, but a TCP accept cannot. Stage bounded
     // candidate handshakes independently so port probes, invalid peers and slow
@@ -1482,7 +1492,7 @@ async fn run() -> Result<()> {
     let mut iroh_proxy = user_config.resolved_http_proxy();
     let mut iroh_enabled = user_config.iroh_enabled();
     let mut iroh_relays = user_config.resolved_iroh_relays();
-    let local_iroh_id = conduit_iroh::derive_secret_key(&identity.private)
+    let mut local_iroh_id = conduit_iroh::derive_secret_key(&identity.private)
         .map(|k| conduit_iroh::endpoint_id_hex(&k.public()))
         .unwrap_or_default();
     info!(
@@ -1558,6 +1568,63 @@ async fn run() -> Result<()> {
                     ))
                 },
             );
+        }};
+    }
+    macro_rules! rotate_unpaired_identity {
+        ($reason:expr) => {{
+            match pairing::rotate_identity_if_unpaired(&dir) {
+                Ok(Some(repaired)) => {
+                    match wire::load_or_create_identity(&dir.join("identity.bin")) {
+                        Ok(fresh) => {
+                            device_id = wire::device_id(&fresh.public);
+                            fingerprint = wire::fingerprint(&fresh.public);
+                            local_iroh_id = conduit_iroh::derive_secret_key(&fresh.private)
+                                .map(|k| conduit_iroh::endpoint_id_hex(&k.public()))
+                                .unwrap_or_default();
+                            identity = fresh;
+                            advert.take();
+                            match advert::Advert::start(PORT, &device_id, &fingerprint) {
+                                Ok(next_advert) => {
+                                    advert = Some(next_advert);
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "restarting mDNS advert after identity rotation failed");
+                                }
+                            }
+                            if link_enabled {
+                                for task in relay_tasks.drain(..) {
+                                    task.abort();
+                                    let _ = task.await;
+                                }
+                                let (tasks, rx) = start_relay_workers(
+                                    &relay_endpoints,
+                                    &device_id,
+                                    relay_proxy.clone(),
+                                    iroh_proxy.clone(),
+                                    &identity.private,
+                                    iroh_enabled,
+                                    &iroh_relays,
+                                );
+                                relay_tasks = tasks;
+                                relay_rx = rx;
+                            }
+                            info!(
+                                reason = $reason,
+                                new_id = %repaired.new_device_id,
+                                new_fingerprint = %repaired.new_fingerprint,
+                                "automatically rotated local Noise identity while unpaired"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(error = %e, reason = $reason, "reloading rotated Noise identity failed");
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(error = %e, reason = $reason, "automatic unpaired identity rotation failed");
+                }
+            }
         }};
     }
     refresh!();
@@ -1790,22 +1857,27 @@ async fn run() -> Result<()> {
                         };
                         match enable_res {
                             Err(e) => Err(e),
-                            Ok(()) => match pairing::start(&dir) {
-                                Ok(window) => {
-                                    stop_workers(&mut pairing_relay_tasks).await;
-                                    let (tasks, rx) = start_pairing_relay_workers(
-                                        &relay_endpoints,
-                                        &window.rendezvous,
-                                        relay_proxy.clone(),
-                                        window.expires_ms,
-                                    );
-                                    pairing_relay_tasks = tasks;
-                                    pairing_relay_rx = rx;
-                                    info!(code = %pairing::format_code(&window.code), "pairing Relay aliases parked");
-                                    Ok(())
+                            Ok(()) => {
+                                if pairing::peers(&dir).is_empty() && !pairing::state(&dir).pairing {
+                                    rotate_unpaired_identity!("pair-start-unpaired");
                                 }
-                                Err(e) => Err(format!("{e:#}")),
-                            },
+                                match pairing::start(&dir) {
+                                    Ok(window) => {
+                                        stop_workers(&mut pairing_relay_tasks).await;
+                                        let (tasks, rx) = start_pairing_relay_workers(
+                                            &relay_endpoints,
+                                            &window.rendezvous,
+                                            relay_proxy.clone(),
+                                            window.expires_ms,
+                                        );
+                                        pairing_relay_tasks = tasks;
+                                        pairing_relay_rx = rx;
+                                        info!(code = %pairing::format_code(&window.code), "pairing Relay aliases parked");
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(format!("{e:#}")),
+                                }
+                            }
                         }
                     }
                     control::PairAction::Cancel => {
@@ -1827,7 +1899,13 @@ async fn run() -> Result<()> {
                                 wait_for_session_end(&active_sessions, &id, FORGET_GRACE).await;
                                 stop_sessions(&mut active_sessions, Some(&id)).await;
                                 stop_dialers_for(&mut dialers, &id);
-                                pairing::forget_peer(&dir, &id).map(|_| ()).map_err(|e| format!("{e:#}"))
+                                let res = pairing::forget_peer(&dir, &id)
+                                    .map(|_| ())
+                                    .map_err(|e| format!("{e:#}"));
+                                if res.is_ok() && pairing::peers(&dir).is_empty() {
+                                    rotate_unpaired_identity!("last-peer-forgotten");
+                                }
+                                res
                             }
                         }
                         None if desktop_status.transfers.has_active() => {
@@ -1842,6 +1920,7 @@ async fn run() -> Result<()> {
                                 wait_for_all_sessions(&active_sessions, FORGET_GRACE).await;
                                 stop_sessions(&mut active_sessions, None).await;
                                 stop_dialers(&mut dialers);
+                                rotate_unpaired_identity!("all-peers-forgotten");
                             }
                             result
                         }
@@ -1919,9 +1998,13 @@ async fn run() -> Result<()> {
                         } else {
                             stop_sessions(&mut active_sessions, Some(&id)).await;
                             stop_dialers_for(&mut dialers, &id);
-                            pairing::forget_peer(&dir, &id)
+                            let res = pairing::forget_peer(&dir, &id)
                                 .map(|_| ())
-                                .map_err(|e| format!("{e:#}"))
+                                .map_err(|e| format!("{e:#}"));
+                            if res.is_ok() && pairing::peers(&dir).is_empty() {
+                                rotate_unpaired_identity!("last-peer-forgotten");
+                            }
+                            res
                         }
                     }
                 };

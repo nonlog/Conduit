@@ -408,13 +408,13 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     let rm_items = [
         (
             ui::t("Auto"),
-            model.relay_mode == "auto",
-            Action::SetRelayMode("auto".into()),
+            model.relay_mode == "default",
+            Action::SetRelayMode("default".into()),
         ),
         (
             ui::t("LAN only"),
-            model.relay_mode == "lan",
-            Action::SetRelayMode("lan".into()),
+            model.relay_mode == "off",
+            Action::SetRelayMode("off".into()),
         ),
         (
             ui::t("Custom"),

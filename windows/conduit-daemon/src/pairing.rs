@@ -1095,6 +1095,18 @@ fn ensure_machine_identity_with_origin(
     Ok(None)
 }
 
+/// Automatically rotates this PC's Noise identity when no paired devices remain.
+///
+/// Covers migrated/cloned Windows installs where data was copied before machine-origin
+/// stamping existed and the user then deleted all paired devices on the new PC.
+/// Guarantees the next pairing establishes a brand-new `device_id` with zero manual CLI.
+pub fn rotate_identity_if_unpaired(dir: &Path) -> Result<Option<CloneRepair>> {
+    if !peers(dir).is_empty() || !dir.join("identity.bin").is_file() {
+        return Ok(None);
+    }
+    Ok(Some(repair_cloned_identity(dir)?))
+}
+
 pub fn repair_cloned_identity(dir: &Path) -> Result<CloneRepair> {
     let origin = current_machine_origin();
     repair_cloned_identity_with_origin(dir, origin.as_deref())
@@ -1950,6 +1962,50 @@ mod tests {
             "history-preserved"
         );
         assert!(repaired.backup_dir.join("identity.bin").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_identity_if_unpaired_rotates_only_when_no_peers_remain() {
+        let dir = temp("rotate-unpaired");
+        // Without identity.bin yet, nothing to rotate.
+        assert!(rotate_identity_if_unpaired(&dir).unwrap().is_none());
+
+        let original = crate::wire::load_or_create_identity(&dir.join("identity.bin")).unwrap();
+        let orig_id = crate::wire::device_id(&original.public);
+        std::fs::write(dir.join("transfers.tsv"), "keep-history").unwrap();
+
+        // While a paired device exists, identity must remain untouched.
+        let (_local, phone, _desktop) = ids();
+        write_peers(
+            &dir,
+            &[PairedPeer {
+                id: phone.clone(),
+                name: "OnePlus 12".into(),
+                kind: PeerKind::Phone,
+                enabled: true,
+                source: PeerSource::Direct,
+                notifications_enabled: true,
+            }],
+        )
+        .unwrap();
+        assert!(rotate_identity_if_unpaired(&dir).unwrap().is_none());
+        let still_same = crate::wire::load_or_create_identity(&dir.join("identity.bin")).unwrap();
+        assert_eq!(crate::wire::device_id(&still_same.public), orig_id);
+
+        // Once the last peer is forgotten, unpaired rotation automatically generates a fresh key.
+        assert!(forget_peer(&dir, &phone).unwrap());
+        assert!(peers(&dir).is_empty());
+        let rotated = rotate_identity_if_unpaired(&dir)
+            .unwrap()
+            .expect("unpaired PC with existing identity must rotate automatically");
+        assert_ne!(rotated.new_device_id, orig_id);
+        let reloaded = crate::wire::load_or_create_identity(&dir.join("identity.bin")).unwrap();
+        assert_eq!(crate::wire::device_id(&reloaded.public), rotated.new_device_id);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("transfers.tsv")).unwrap(),
+            "keep-history"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

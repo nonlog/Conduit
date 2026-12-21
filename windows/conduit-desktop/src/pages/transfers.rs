@@ -377,7 +377,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
                 &icons::SEND,
                 &ui::t("Send file"),
                 ButtonStyle::AccentGhost,
-                Action::SendLocalSendFile(peer.fingerprint.clone()),
+                Action::SendLocalSendFile(format!("{}:{}", peer.ip, peer.port)),
                 false,
             );
         }

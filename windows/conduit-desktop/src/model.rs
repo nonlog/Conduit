@@ -551,12 +551,16 @@ impl Model {
         self.notice = Some(Notice::new(msg.into(), crate::notices::Kind::Progress));
     }
 
-    pub fn selected_peer_id(&self) -> Option<String> {
+    pub fn selected_peer(&self) -> Option<&bridge::PeerDevice> {
         self.snap
             .peers
             .iter()
             .find(|p| p.selected)
-            .map(|p| p.id.clone())
+            .or_else(|| self.snap.peers.first())
+    }
+
+    pub fn selected_peer_id(&self) -> Option<String> {
+        self.selected_peer().map(|p| p.id.clone())
     }
 
     pub fn filtered_transfers(&self) -> Vec<&bridge::Transfer> {

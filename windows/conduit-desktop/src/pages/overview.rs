@@ -92,15 +92,25 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     let info_x = phone_x + phone_w + 24.0;
     let info_w = (w - (info_x - x) - 22.0).max(160.0);
 
-    let linked = model.snap.connection.linked;
-    let paused = model.snap.connection.paused;
+    let selected = model.selected_peer();
+    let paused = model.snap.connection.paused || selected.is_some_and(|p| p.state == "paused");
+    let linked = if let Some(peer) = selected {
+        peer.state == "connected"
+    } else {
+        model.snap.connection.linked
+    };
+    let connecting = selected.is_some_and(|p| p.state == "connecting");
     let paired = model.snap.pairing.paired || !model.snap.peers.is_empty();
-    let device_name = if !model.snap.connection.device.is_empty() {
+    let device_name = if let Some(peer) = selected {
+        if !peer.name.is_empty() {
+            peer.name.clone()
+        } else {
+            peer.id.clone()
+        }
+    } else if !model.snap.connection.device.is_empty() {
         model.snap.connection.device.clone()
     } else if !model.snap.pairing.device.is_empty() {
         model.snap.pairing.device.clone()
-    } else if let Some(first) = model.snap.peers.first() {
-        first.name.clone()
     } else {
         ui::t("No paired phone")
     };
@@ -134,14 +144,20 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         ui::t("Paused")
     } else if linked {
         ui::t("Connected")
+    } else if connecting {
+        ui::t("Connecting")
     } else if paired {
         ui::t("Offline")
     } else {
         ui::t("Not paired")
     };
     meta_parts.push(state_word);
-    if linked && !model.snap.connection.route.is_empty() {
-        meta_parts.push(model.snap.connection.route.to_uppercase());
+    let active_route = selected
+        .map(|p| p.route.as_str())
+        .filter(|r| !r.is_empty())
+        .unwrap_or(model.snap.connection.route.as_str());
+    if linked && !active_route.is_empty() {
+        meta_parts.push(active_route.to_uppercase());
     }
     if model.snap.battery.known {
         let charge = if model.snap.battery.charging { "+" } else { "" };
