@@ -117,6 +117,12 @@ pub struct PeerDevice {
     pub notifications_muted: bool,
 }
 
+impl PeerDevice {
+    pub fn is_desktop(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("desktop")
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct OfflineQueueItem {
     pub id: String,
@@ -2458,6 +2464,10 @@ mod tests {
         let paused = synthetic_phone_peer(&BTreeMap::new(), &dir, false, true);
         assert_eq!(paused.state, "paused");
         assert!(!paused.enabled);
+        assert!(!peer.is_desktop());
+        let mut pc = peer;
+        pc.kind = "desktop".into();
+        assert!(pc.is_desktop());
         fs::remove_dir_all(dir).unwrap();
     }
 

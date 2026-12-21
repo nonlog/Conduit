@@ -9,6 +9,158 @@ use crate::pages::DrawCtx;
 use crate::theme::Rgba;
 use crate::ui::{self, ButtonStyle, RectF};
 
+fn draw_peer_group(
+    ctx: &mut DrawCtx<'_>,
+    model: &Model,
+    x: f32,
+    cur_y: &mut f32,
+    w: f32,
+    heading: &str,
+    peers: &[&crate::bridge::PeerDevice],
+) {
+    ui::draw_section_label(ctx.r, &ctx.paint, x, *cur_y, w, heading);
+    *cur_y += 24.0;
+    let row_h = 60.0;
+    let ph = peers.len() as f32 * row_h;
+    ui::draw_grouped_surface(ctx.r, &ctx.paint, RectF::new(x, *cur_y, w, ph));
+    for (idx, peer) in peers.iter().enumerate() {
+        let ry = *cur_y + idx as f32 * row_h;
+        if idx > 0 {
+            ui::draw_row_divider(ctx.r, &ctx.paint, x + 16.0, ry, w - 32.0);
+        }
+        let ix = x + 16.0;
+        let iy = ry + (row_h - 32.0) * 0.5;
+        ctx.r
+            .fill_rounded_rect(ix, iy, 32.0, 32.0, 8.0, ctx.paint.card_secondary);
+        let connected = peer.state == "connected";
+        let desktop = peer.is_desktop();
+        ctx.r.draw_icon(
+            if desktop {
+                &icons::MONITOR
+            } else {
+                &icons::SMARTPHONE
+            },
+            ix + 8.0,
+            iy + 8.0,
+            16.0,
+            if connected {
+                ctx.paint.accent
+            } else {
+                ctx.paint.subdued
+            },
+        );
+
+        let renaming = model.renaming_peer.as_deref() == Some(peer.id.as_str());
+        let tx = ix + 44.0;
+        if renaming {
+            let iw = (w - 60.0 - 88.0).max(100.0);
+            ctx.text_box(
+                RectF::new(tx, ry + 14.0, iw, 32.0),
+                FieldId::RenamePeer,
+                &model.rename_input,
+                &ui::t("Device name"),
+            );
+            ctx.icon_button(
+                RectF::new(x + w - 76.0, ry + 15.0, 30.0, 30.0),
+                &icons::CHECK,
+                &ui::t("Save"),
+                ButtonStyle::Accent,
+                Action::CommitRenamePeer,
+                false,
+            );
+            ctx.icon_button(
+                RectF::new(x + w - 42.0, ry + 15.0, 30.0, 30.0),
+                &icons::CLOSE,
+                &ui::t("Cancel"),
+                ButtonStyle::Ghost,
+                Action::CancelRenamePeer,
+                false,
+            );
+        } else {
+            let actions_w = if desktop { 84.0 } else { 118.0 };
+            let tw = (w - 60.0 - actions_w).max(80.0);
+            ctx.r.draw_text(
+                &peer.name,
+                tx,
+                ry + 10.0,
+                tw,
+                20.0,
+                13.5,
+                600,
+                ctx.paint.text,
+                TextAlign::Left,
+                VAlign::Center,
+                false,
+            );
+            let dot_col = if connected {
+                ctx.paint.green
+            } else if peer.state == "paused" {
+                ctx.paint.amber
+            } else {
+                ctx.paint.faint
+            };
+            ui::draw_status_dot(ctx.r, tx + 4.0, ry + 41.0, dot_col);
+            let kind_label = ui::t(if desktop { "Computer" } else { "Phone" });
+            let mut parts = vec![kind_label, ui::t(&peer.state)];
+            if connected && !peer.route.is_empty() {
+                parts.push(peer.route.to_uppercase());
+            }
+            ctx.r.draw_text(
+                &parts.join(" · "),
+                tx + 14.0,
+                ry + 32.0,
+                tw - 14.0,
+                18.0,
+                11.5,
+                400,
+                ctx.paint.subdued,
+                TextAlign::Left,
+                VAlign::Center,
+                false,
+            );
+
+            // Pure icon-only actions (Ring phone is shown for phones only)
+            let by = ry + (row_h - 30.0) * 0.5;
+            if !desktop {
+                let ringing = model.is_ringing(&peer.id);
+                ctx.icon_button(
+                    RectF::new(x + w - 110.0, by, 30.0, 30.0),
+                    &icons::BELL,
+                    &ui::t(if ringing {
+                        "Stop ringing"
+                    } else {
+                        "Ring phone"
+                    }),
+                    if ringing {
+                        ButtonStyle::AccentGhost
+                    } else {
+                        ButtonStyle::Ghost
+                    },
+                    Action::RingPhone(Some(peer.id.clone()), !ringing),
+                    !connected,
+                );
+            }
+            ctx.icon_button(
+                RectF::new(x + w - 76.0, by, 30.0, 30.0),
+                &icons::PENCIL,
+                &ui::t("Rename"),
+                ButtonStyle::Ghost,
+                Action::StartRenamePeer(peer.id.clone(), peer.name.clone()),
+                false,
+            );
+            ctx.icon_button(
+                RectF::new(x + w - 42.0, by, 30.0, 30.0),
+                &icons::UNLINK,
+                &ui::t("Unpair"),
+                ButtonStyle::DangerGhost,
+                Action::RequestConfirm(ConfirmKind::UnpairPeer(peer.id.clone(), peer.name.clone())),
+                false,
+            );
+        }
+    }
+    *cur_y += ph + 20.0;
+}
+
 pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32 {
     let start_y = y;
     let mut cur_y = y;
@@ -157,10 +309,10 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     );
     cur_y += qr_card_h + 20.0;
 
-    // 2. Paired devices (grouped surface, zero redundant status pills, pure icon-only row actions)
-    ui::draw_section_label(ctx.r, &ctx.paint, x, cur_y, w, &ui::t("Paired devices"));
-    cur_y += 24.0;
+    // 2. Paired devices (grouped into Phones and Computers, zero pills, pure icon-only actions)
     if model.snap.peers.is_empty() {
+        ui::draw_section_label(ctx.r, &ctx.paint, x, cur_y, w, &ui::t("Paired devices"));
+        cur_y += 24.0;
         ui::draw_empty_state(
             ctx.r,
             &ctx.paint,
@@ -171,139 +323,32 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         );
         cur_y += 144.0;
     } else {
-        let row_h = 60.0;
-        let ph = model.snap.peers.len() as f32 * row_h;
-        ui::draw_grouped_surface(ctx.r, &ctx.paint, RectF::new(x, cur_y, w, ph));
-        for (idx, peer) in model.snap.peers.iter().enumerate() {
-            let ry = cur_y + idx as f32 * row_h;
-            if idx > 0 {
-                ui::draw_row_divider(ctx.r, &ctx.paint, x + 16.0, ry, w - 32.0);
-            }
-            let ix = x + 16.0;
-            let iy = ry + (row_h - 32.0) * 0.5;
-            ctx.r
-                .fill_rounded_rect(ix, iy, 32.0, 32.0, 8.0, ctx.paint.card_secondary);
-            let connected = peer.state == "connected";
-            ctx.r.draw_icon(
-                &icons::SMARTPHONE,
-                ix + 8.0,
-                iy + 8.0,
-                16.0,
-                if connected {
-                    ctx.paint.accent
-                } else {
-                    ctx.paint.subdued
-                },
-            );
-
-            let renaming = model.renaming_peer.as_deref() == Some(peer.id.as_str());
-            let tx = ix + 44.0;
-            if renaming {
-                let iw = (w - 60.0 - 88.0).max(100.0);
-                ctx.text_box(
-                    RectF::new(tx, ry + 14.0, iw, 32.0),
-                    FieldId::RenamePeer,
-                    &model.rename_input,
-                    &ui::t("Device name"),
-                );
-                ctx.icon_button(
-                    RectF::new(x + w - 76.0, ry + 15.0, 30.0, 30.0),
-                    &icons::CHECK,
-                    &ui::t("Save"),
-                    ButtonStyle::Accent,
-                    Action::CommitRenamePeer,
-                    false,
-                );
-                ctx.icon_button(
-                    RectF::new(x + w - 42.0, ry + 15.0, 30.0, 30.0),
-                    &icons::CLOSE,
-                    &ui::t("Cancel"),
-                    ButtonStyle::Ghost,
-                    Action::CancelRenamePeer,
-                    false,
-                );
-            } else {
-                let tw = (w - 60.0 - 118.0).max(80.0);
-                ctx.r.draw_text(
-                    &peer.name,
-                    tx,
-                    ry + 10.0,
-                    tw,
-                    20.0,
-                    13.5,
-                    600,
-                    ctx.paint.text,
-                    TextAlign::Left,
-                    VAlign::Center,
-                    false,
-                );
-                let dot_col = if connected {
-                    ctx.paint.green
-                } else if peer.state == "paused" {
-                    ctx.paint.amber
-                } else {
-                    ctx.paint.faint
-                };
-                ui::draw_status_dot(ctx.r, tx + 4.0, ry + 41.0, dot_col);
-                let mut parts = vec![ui::t(&peer.state)];
-                if connected && !peer.route.is_empty() {
-                    parts.push(peer.route.to_uppercase());
-                }
-                ctx.r.draw_text(
-                    &parts.join(" · "),
-                    tx + 14.0,
-                    ry + 32.0,
-                    tw - 14.0,
-                    18.0,
-                    11.5,
-                    400,
-                    ctx.paint.subdued,
-                    TextAlign::Left,
-                    VAlign::Center,
-                    false,
-                );
-
-                // Pure icon-only Ring, Rename, Unpair
-                let by = ry + (row_h - 30.0) * 0.5;
-                let ringing = model.is_ringing(&peer.id);
-                ctx.icon_button(
-                    RectF::new(x + w - 110.0, by, 30.0, 30.0),
-                    &icons::BELL,
-                    &ui::t(if ringing {
-                        "Stop ringing"
-                    } else {
-                        "Ring phone"
-                    }),
-                    if ringing {
-                        ButtonStyle::AccentGhost
-                    } else {
-                        ButtonStyle::Ghost
-                    },
-                    Action::RingPhone(Some(peer.id.clone()), !ringing),
-                    !connected,
-                );
-                ctx.icon_button(
-                    RectF::new(x + w - 76.0, by, 30.0, 30.0),
-                    &icons::PENCIL,
-                    &ui::t("Rename"),
-                    ButtonStyle::Ghost,
-                    Action::StartRenamePeer(peer.id.clone(), peer.name.clone()),
-                    false,
-                );
-                ctx.icon_button(
-                    RectF::new(x + w - 42.0, by, 30.0, 30.0),
-                    &icons::UNLINK,
-                    &ui::t("Unpair"),
-                    ButtonStyle::DangerGhost,
-                    Action::RequestConfirm(ConfirmKind::UnpairPeer(
-                        peer.id.clone(),
-                        peer.name.clone(),
-                    )),
-                    false,
-                );
-            }
+        let phones: Vec<&crate::bridge::PeerDevice> = model
+            .snap
+            .peers
+            .iter()
+            .filter(|peer| !peer.is_desktop())
+            .collect();
+        let computers: Vec<&crate::bridge::PeerDevice> = model
+            .snap
+            .peers
+            .iter()
+            .filter(|peer| peer.is_desktop())
+            .collect();
+        if !phones.is_empty() {
+            draw_peer_group(ctx, model, x, &mut cur_y, w, &ui::t("Phones"), &phones);
         }
-        cur_y += ph + 20.0;
+        if !computers.is_empty() {
+            draw_peer_group(
+                ctx,
+                model,
+                x,
+                &mut cur_y,
+                w,
+                &ui::t("Computers"),
+                &computers,
+            );
+        }
     }
 
     // 3. USB ADB Fast Link

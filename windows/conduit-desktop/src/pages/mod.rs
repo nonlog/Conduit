@@ -285,6 +285,99 @@ impl<'a> DrawCtx<'a> {
         }
         self.segmented(right_x - total_w, y, h, items)
     }
+
+    pub fn segmented_with_icons(
+        &mut self,
+        x: f32,
+        y: f32,
+        h: f32,
+        items: &[(&Icon, &str, bool, Action)],
+    ) -> f32 {
+        let mut cur_x = x + 3.0;
+        let mut widths = Vec::with_capacity(items.len());
+        let mut total_w = 4.0;
+        let icon_sz = 13.0;
+        let gap = 6.0;
+        for (_, label, _, _) in items {
+            let (tw, _) = self.r.measure_text(label, 260.0, 12.0, 600, false);
+            let w = (tw + icon_sz + gap + 22.0).max(66.0);
+            widths.push((w, tw));
+            total_w += w + 2.0;
+        }
+        self.r
+            .fill_rounded_rect(x, y, total_w, h, 7.0, self.paint.card_secondary);
+        self.r
+            .stroke_rounded_rect(x, y, total_w, h, 7.0, 1.0, self.paint.line);
+        for ((icon, label, active, action), (w, tw)) in items.iter().zip(widths.into_iter()) {
+            let rect = RectF::new(cur_x, y + 3.0, w, h - 6.0);
+            let (hovered, _) = self.push_hit(rect, action.clone());
+            if *active {
+                self.r.fill_rounded_rect(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    5.0,
+                    if self.paint.dark {
+                        self.paint.selected
+                    } else {
+                        self.paint.card
+                    },
+                );
+                self.r.stroke_rounded_rect(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    5.0,
+                    1.0,
+                    self.paint.line,
+                );
+            } else if hovered {
+                self.r.fill_rounded_rect(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    5.0,
+                    self.paint.hover_wash,
+                );
+            }
+            let max_tw = (rect.w - icon_sz - gap - 12.0).max(12.0);
+            let drawn_tw = tw.min(max_tw);
+            let content_w = icon_sz + gap + drawn_tw;
+            let start_x = rect.x + ((rect.w - content_w) * 0.5).max(6.0);
+            self.r.draw_icon(
+                icon,
+                start_x,
+                rect.y + (rect.h - icon_sz) * 0.5,
+                icon_sz,
+                if *active {
+                    self.paint.accent
+                } else {
+                    self.paint.subdued
+                },
+            );
+            self.r.draw_text_exact(
+                label,
+                start_x + icon_sz + gap,
+                rect.y,
+                max_tw,
+                rect.h,
+                12.0,
+                if *active { 600 } else { 500 },
+                if *active {
+                    self.paint.text
+                } else {
+                    self.paint.subdued
+                },
+                TextAlign::Left,
+                VAlign::Center,
+            );
+            cur_x += w + 2.0;
+        }
+        total_w
+    }
 }
 
 /// Render floating Fluent tooltip for the currently hovered HitRegion (if it carries a tooltip).
@@ -371,25 +464,35 @@ pub fn draw_target_device_bar(
     if model.snap.peers.len() <= 1 {
         return 0.0;
     }
-    let items: Vec<(String, bool, Action)> = model
+    let ordered: Vec<&crate::bridge::PeerDevice> = model
         .snap
         .peers
         .iter()
+        .filter(|peer| !peer.is_desktop())
+        .chain(model.snap.peers.iter().filter(|peer| peer.is_desktop()))
+        .collect();
+    let items: Vec<(&Icon, String, bool, Action)> = ordered
+        .into_iter()
         .map(|peer| {
             let active = model.selected_peer_id().as_deref() == Some(peer.id.as_str());
+            let icon = if peer.is_desktop() {
+                &icons::MONITOR
+            } else {
+                &icons::SMARTPHONE
+            };
             let label = if peer.name.is_empty() {
                 peer.id.chars().take(8).collect()
             } else {
                 peer.name.clone()
             };
-            (label, active, Action::SelectPeer(peer.id.clone()))
+            (icon, label, active, Action::SelectPeer(peer.id.clone()))
         })
         .collect();
-    let refs: Vec<(&str, bool, Action)> = items
+    let refs: Vec<(&Icon, &str, bool, Action)> = items
         .iter()
-        .map(|(l, a, act)| (l.as_str(), *a, act.clone()))
+        .map(|(icon, l, a, act)| (*icon, l.as_str(), *a, act.clone()))
         .collect();
-    ctx.segmented(x, y, 30.0, &refs);
+    ctx.segmented_with_icons(x, y, 30.0, &refs);
     40.0
 }
 

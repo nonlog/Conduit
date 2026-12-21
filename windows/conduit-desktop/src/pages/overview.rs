@@ -25,74 +25,107 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     let start_y = y;
     let mut cur_y = y;
 
-    // 1. Hero Phone Hub (clean single-elevation surface)
+    // 1. Hero Device Hub (clean single-elevation surface)
     let hub_h = 186.0;
     ui::draw_grouped_surface(ctx.r, &ctx.paint, RectF::new(x, cur_y, w, hub_h));
 
-    // Sleek 9:19.5 live wallpaper phone silhouette
-    let phone_w = 72.0;
-    let phone_h = 148.0;
-    let phone_x = x + 20.0;
-    let phone_y = cur_y + (hub_h - phone_h) * 0.5;
-    ctx.r.fill_rounded_rect(
-        phone_x,
-        phone_y,
-        phone_w,
-        phone_h,
-        14.0,
-        if ctx.paint.dark {
-            crate::theme::Rgba::from_rgb(0x0b0d11)
-        } else {
-            crate::theme::Rgba::from_rgb(0x1f2430)
-        },
-    );
-    ctx.r.stroke_rounded_rect(
-        phone_x,
-        phone_y,
-        phone_w,
-        phone_h,
-        14.0,
-        1.5,
-        ctx.paint.line,
-    );
-    let scr_x = phone_x + 3.5;
-    let scr_y = phone_y + 3.5;
-    let scr_w = phone_w - 7.0;
-    let scr_h = phone_h - 7.0;
-    if !ctx
-        .r
-        .draw_image_rounded("wallpaper", scr_x, scr_y, scr_w, scr_h, 10.5, true, false)
-    {
+    let selected = model.selected_peer();
+    let selected_is_desktop = selected.is_some_and(crate::bridge::PeerDevice::is_desktop);
+    let bezel_col = if ctx.paint.dark {
+        crate::theme::Rgba::from_rgb(0x0b0d11)
+    } else {
+        crate::theme::Rgba::from_rgb(0x1f2430)
+    };
+    let hero_x = x + 20.0;
+    let hero_w = if selected_is_desktop {
+        // Sleek widescreen desktop monitor silhouette
+        let mon_w = 104.0;
+        let mon_h = 72.0;
+        let mon_y = cur_y + (hub_h - (mon_h + 18.0)) * 0.5;
         ctx.r
-            .fill_rounded_rect(scr_x, scr_y, scr_w, scr_h, 10.5, ctx.paint.card_secondary);
+            .fill_rounded_rect(hero_x, mon_y, mon_w, mon_h, 10.0, bezel_col);
+        ctx.r
+            .stroke_rounded_rect(hero_x, mon_y, mon_w, mon_h, 10.0, 1.5, ctx.paint.line);
+        let scr_x = hero_x + 4.0;
+        let scr_y = mon_y + 4.0;
+        let scr_w = mon_w - 8.0;
+        let scr_h = mon_h - 8.0;
+        ctx.r
+            .fill_rounded_rect(scr_x, scr_y, scr_w, scr_h, 6.5, ctx.paint.card_secondary);
         ctx.r.draw_icon(
-            &icons::SMARTPHONE,
-            scr_x + (scr_w - 22.0) * 0.5,
-            scr_y + (scr_h - 22.0) * 0.5,
-            22.0,
-            ctx.paint.faint,
+            &icons::MONITOR,
+            scr_x + (scr_w - 26.0) * 0.5,
+            scr_y + (scr_h - 26.0) * 0.5,
+            26.0,
+            ctx.paint.accent,
         );
-    }
-    ctx.r.fill_circle(
-        phone_x + phone_w * 0.5,
-        scr_y + 6.5,
-        1.8,
-        crate::theme::Rgba::BLACK.alpha(0.55),
-    );
-    ctx.r.fill_rounded_rect(
-        phone_x + phone_w * 0.5 - 12.0,
-        scr_y + scr_h - 6.0,
-        24.0,
-        2.2,
-        1.1,
-        crate::theme::Rgba::WHITE.alpha(0.65),
-    );
+        let neck_w = 14.0;
+        let neck_h = 12.0;
+        ctx.r.fill_rect(
+            hero_x + (mon_w - neck_w) * 0.5,
+            mon_y + mon_h,
+            neck_w,
+            neck_h,
+            bezel_col,
+        );
+        let base_w = 46.0;
+        let base_h = 4.5;
+        ctx.r.fill_rounded_rect(
+            hero_x + (mon_w - base_w) * 0.5,
+            mon_y + mon_h + neck_h - 1.0,
+            base_w,
+            base_h,
+            2.2,
+            bezel_col,
+        );
+        mon_w
+    } else {
+        // Sleek 9:19.5 live wallpaper phone silhouette
+        let phone_w = 72.0;
+        let phone_h = 148.0;
+        let phone_y = cur_y + (hub_h - phone_h) * 0.5;
+        ctx.r
+            .fill_rounded_rect(hero_x, phone_y, phone_w, phone_h, 14.0, bezel_col);
+        ctx.r
+            .stroke_rounded_rect(hero_x, phone_y, phone_w, phone_h, 14.0, 1.5, ctx.paint.line);
+        let scr_x = hero_x + 3.5;
+        let scr_y = phone_y + 3.5;
+        let scr_w = phone_w - 7.0;
+        let scr_h = phone_h - 7.0;
+        if !ctx
+            .r
+            .draw_image_rounded("wallpaper", scr_x, scr_y, scr_w, scr_h, 10.5, true, false)
+        {
+            ctx.r
+                .fill_rounded_rect(scr_x, scr_y, scr_w, scr_h, 10.5, ctx.paint.card_secondary);
+            ctx.r.draw_icon(
+                &icons::SMARTPHONE,
+                scr_x + (scr_w - 22.0) * 0.5,
+                scr_y + (scr_h - 22.0) * 0.5,
+                22.0,
+                ctx.paint.faint,
+            );
+        }
+        ctx.r.fill_circle(
+            hero_x + phone_w * 0.5,
+            scr_y + 6.5,
+            1.8,
+            crate::theme::Rgba::BLACK.alpha(0.55),
+        );
+        ctx.r.fill_rounded_rect(
+            hero_x + phone_w * 0.5 - 12.0,
+            scr_y + scr_h - 6.0,
+            24.0,
+            2.2,
+            1.1,
+            crate::theme::Rgba::WHITE.alpha(0.65),
+        );
+        phone_w
+    };
 
     // Right side: device title + zero-pill inline metadata + focal action rail
-    let info_x = phone_x + phone_w + 24.0;
+    let info_x = hero_x + hero_w + 24.0;
     let info_w = (w - (info_x - x) - 22.0).max(160.0);
-
-    let selected = model.selected_peer();
     let paused = model.snap.connection.paused || selected.is_some_and(|p| p.state == "paused");
     let linked = if let Some(peer) = selected {
         peer.state == "connected"
@@ -140,6 +173,14 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     ui::draw_status_dot(ctx.r, info_x + 4.0, cur_y + 62.0, dot_col);
 
     let mut meta_parts: Vec<String> = Vec::new();
+    if selected.is_some() {
+        let kind = if selected_is_desktop {
+            "Computer"
+        } else {
+            "Phone"
+        };
+        meta_parts.push(ui::t(kind));
+    }
     let state_word = if paused {
         ui::t("Paused")
     } else if linked {
@@ -155,7 +196,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     let snap_matches_selected = selected.is_none_or(|p| {
         model.snap.connection.device.is_empty() || model.snap.connection.device == p.name
     });
-    let show_live_telemetry = linked && snap_matches_selected;
+    let show_live_telemetry = linked && !selected_is_desktop && snap_matches_selected;
     let active_route = selected
         .map(|p| p.route.as_str())
         .filter(|r| !r.is_empty())
@@ -205,6 +246,8 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
                 model.snap.phone_state.media_title, model.snap.phone_state.media_artist
             )
         }
+    } else if linked && selected_is_desktop {
+        ui::t("Ready to transfer files, sync clipboard, and share links.")
     } else if linked {
         ui::t("Ready to transfer files, sync clipboard, and mirror notifications.")
     } else {
@@ -257,7 +300,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         .selected_peer_id()
         .as_deref()
         .is_some_and(|id| model.is_ringing(id));
-    let dock: Vec<(&icons::Icon, String, ButtonStyle, Action, bool)> = vec![
+    let mut dock: Vec<(&icons::Icon, String, ButtonStyle, Action, bool)> = vec![
         (
             &icons::FOLDER_PLUS,
             ui::t("Send folder"),
@@ -272,7 +315,9 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
             Action::OpenReceivedFolder,
             false,
         ),
-        (
+    ];
+    if !selected_is_desktop {
+        dock.push((
             &icons::BELL,
             if ringing {
                 ui::t("Stop ringing")
@@ -286,7 +331,9 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
             },
             Action::RingPhone(model.selected_peer_id(), !ringing),
             !linked,
-        ),
+        ));
+    }
+    dock.extend([
         if paused {
             (
                 &icons::PLAY,
@@ -327,7 +374,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
             Action::Nav(Page::Pairing),
             false,
         ),
-    ];
+    ]);
     for (ic, tip, style, act, disabled) in dock {
         if ax + 36.0 > x + w - 16.0 {
             break;

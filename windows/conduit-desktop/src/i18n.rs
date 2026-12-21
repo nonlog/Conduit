@@ -115,7 +115,9 @@ fn exact_zh(s: &str) -> Option<&'static str> {
         "Paired devices" => "已配对设备",
         "Devices" => "设备",
         "Phone" => "手机",
+        "Phones" => "手机",
         "Computer" => "电脑",
+        "Computers" => "电脑",
         "Selected" => "当前目标",
         "Current target" => "当前目标",
 
@@ -502,6 +504,9 @@ fn exact_zh(s: &str) -> Option<&'static str> {
         "Ready on phone" => "手机端已就绪",
         "Ready to transfer files, sync clipboard, and mirror notifications." => {
             "已就绪，可随时传输文件、同步剪贴板与镜像通知。"
+        }
+        "Ready to transfer files, sync clipboard, and share links." => {
+            "已就绪，可随时传输文件、同步剪贴板与共享链接。"
         }
         "Received" => "已接收",
         "Received files folder" => "接收文件保存目录",
