@@ -257,9 +257,7 @@ pub fn dispatch(
                 tx.clone(),
                 Some(ui::t("Reconnect")),
                 move || match peer_id {
-                    Some(id) if !id.is_empty() => {
-                        bridge::daemon_command(&["peer", "connect", &id])
-                    }
+                    Some(id) if !id.is_empty() => bridge::daemon_command(&["peer", "connect", &id]),
                     _ => bridge::daemon_command(&["link", "connect"]),
                 },
             );

@@ -752,18 +752,20 @@ pub fn draw_empty_state(
     }
 }
 
-pub fn draw_toast(
-    r: &mut D2dRenderer,
-    paint: &Paint,
-    rect: RectF,
-    tone: InfoTone,
-    message: &str,
-) {
+pub fn draw_toast(r: &mut D2dRenderer, paint: &Paint, rect: RectF, tone: InfoTone, message: &str) {
     let (tint, icon_color, icon) = match tone {
         InfoTone::Info => (paint.accent.alpha(0.10), paint.accent, &icons::INFO),
         InfoTone::Success => (paint.green_bg.alpha(0.45), paint.green, &icons::CHECK),
-        InfoTone::Warning => (paint.amber_bg.alpha(0.45), paint.amber, &icons::ALERT_CIRCLE),
-        InfoTone::Error => (paint.danger_bg.alpha(0.45), paint.danger, &icons::ALERT_CIRCLE),
+        InfoTone::Warning => (
+            paint.amber_bg.alpha(0.45),
+            paint.amber,
+            &icons::ALERT_CIRCLE,
+        ),
+        InfoTone::Error => (
+            paint.danger_bg.alpha(0.45),
+            paint.danger,
+            &icons::ALERT_CIRCLE,
+        ),
     };
     r.fill_rounded_rect(
         rect.x,

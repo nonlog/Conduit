@@ -455,7 +455,9 @@ pub fn draw_notice_toast(ctx: &mut DrawCtx<'_>, model: &Model, w: f32, h: f32) {
         return;
     };
     let max_w = (w - 40.0).clamp(180.0, 400.0);
-    let (tw, _) = ctx.r.measure_text(&notice.message, max_w - 68.0, 12.5, 500, false);
+    let (tw, _) = ctx
+        .r
+        .measure_text(&notice.message, max_w - 68.0, 12.5, 500, false);
     let toast_w = (tw + 74.0).clamp(180.0, max_w);
     let toast_h = 38.0;
     let tx = (w - toast_w - 20.0).max(20.0);
