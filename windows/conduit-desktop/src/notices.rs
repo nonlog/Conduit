@@ -14,6 +14,7 @@ pub enum Kind {
 pub struct Notice {
     pub message: String,
     pub kind: Kind,
+    #[allow(dead_code)]
     pub pairing: bool,
     deadline: Option<f64>,
     lifetime: Option<f64>,
@@ -61,6 +62,7 @@ impl Notice {
     }
 }
 
+#[allow(dead_code)]
 pub fn completion_message(operation: &str) -> &str {
     match operation {
         "Starting pairing" => "Pairing code is ready. Scan it on your phone.",

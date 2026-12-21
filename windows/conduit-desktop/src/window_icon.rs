@@ -4,7 +4,6 @@
 
 #![cfg(windows)]
 
-use rune::raw_window_handle::RawWindowHandle;
 use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
@@ -65,31 +64,27 @@ fn apply_to_hwnd(hwnd: *mut core::ffi::c_void, requested_dark: bool) -> Result<(
     let small = ((16 * dpi + 95) / 96).clamp(16, 64) as i32;
     let big = ((32 * dpi + 95) / 96).clamp(32, 128) as i32;
     let instance = unsafe { GetModuleHandleW(null()) };
-    let load_for = |size: i32, use_dark_surface: bool| unsafe {
-        let path = exe.with_file_name(if use_dark_surface {
-            "conduit-icon-dark.ico"
-        } else {
-            "conduit-icon-light.ico"
-        });
-        let wide_path = path
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<u16>>();
-        let mut icon = if path.is_file() {
-            LoadImageW(
-                null_mut(),
-                wide_path.as_ptr(),
-                IMAGE_ICON,
-                size,
-                size,
-                LR_LOADFROMFILE,
-            )
-        } else {
-            null_mut()
-        };
+    let load_for = |size: i32, _use_dark_surface: bool| unsafe {
+        // Unified full-color Phone Link icon reads crisply on both light and dark surfaces,
+        // so we prefer the embedded PE resource or conduit-icon.ico directly.
+        let mut icon = LoadImageW(instance, 1usize as *const u16, IMAGE_ICON, size, size, 0);
         if icon.is_null() {
-            icon = LoadImageW(instance, 1usize as *const u16, IMAGE_ICON, size, size, 0);
+            let path = exe.with_file_name("conduit-icon.ico");
+            if path.is_file() {
+                let wide_path = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect::<Vec<u16>>();
+                icon = LoadImageW(
+                    null_mut(),
+                    wide_path.as_ptr(),
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    LR_LOADFROMFILE,
+                );
+            }
         }
         icon
     };
@@ -136,16 +131,14 @@ fn apply_to_hwnd(hwnd: *mut core::ffi::c_void, requested_dark: bool) -> Result<(
 
 /// Called for each new Rune HWND; both the DWM caption and the small/large
 /// icons must match the actual Conduit appearance rather than Windows' theme.
-pub fn install(window: &rune::WindowHandle) -> Result<(), String> {
-    window.with_raw_handle(|handle| {
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return Err("Conduit window is not a Win32 HWND".into());
-        };
-        apply_to_hwnd(
-            handle.hwnd.get() as *mut core::ffi::c_void,
-            crate::window_material::effective_dark(&crate::bridge::theme_preference()),
-        )
-    })?
+pub fn install(hwnd: *mut core::ffi::c_void) -> Result<(), String> {
+    if hwnd.is_null() {
+        return Err("Conduit window HWND is null".into());
+    }
+    apply_to_hwnd(
+        hwnd,
+        crate::window_material::effective_dark(&crate::bridge::theme_preference()),
+    )
 }
 
 /// Switching Light/Dark/System in Settings updates Windows chrome immediately

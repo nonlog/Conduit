@@ -33,9 +33,11 @@ try {
     [IO.File]::WriteAllBytes($identity, [byte[]](9, 8, 7, 6, 5, 4, 3, 2))
     $before = (Get-FileHash -LiteralPath $identity -Algorithm SHA256).Hash
 
-    # Simulate an in-place upgrade over the retired frontend.
+    # Simulate an in-place upgrade over retired frontends.
     $retired = Join-Path $install 'conduit-nova.exe'
+    $retiredRune = Join-Path $install 'conduit-rune.exe'
     [IO.File]::WriteAllText($retired, 'retired frontend fixture')
+    [IO.File]::WriteAllText($retiredRune, 'retired rune fixture')
     [IO.File]::WriteAllText((Join-Path $install 'Conduit.dll'), 'legacy WinUI fixture')
     [IO.File]::WriteAllText((Join-Path $install 'Microsoft.WinUI.dll'), 'legacy WinUI fixture')
     New-Item -ItemType Directory -Path (Join-Path $install 'zh-CN') -Force | Out-Null
@@ -44,15 +46,16 @@ try {
     $results = @(& (Join-Path $install 'tools/install-windows.ps1') -SourceDir $install -InstallDir $install -NoStart)
     $result = $results | Where-Object { $_ -is [pscustomobject] } | Select-Object -Last 1
     $installed = $true
-    if (-not $result -or $result.DefaultDesktop -ne 'Rune' -or
+    if (-not $result -or $result.DefaultDesktop -ne 'Direct2D' -or
         -not $result.ShareTargetRegistered -or $result.DaemonStarted) {
-        throw "Stable install result did not select Rune while retaining Share Target: $($result | Out-String)"
+        throw "Stable install result did not select Direct2D desktop while retaining Share Target: $($result | Out-String)"
     }
     if ((Get-FileHash -LiteralPath $identity -Algorithm SHA256).Hash -ne $before) {
         throw 'Stable installer modified persisted pairing identity'
     }
 
     if (Test-Path -LiteralPath $retired) { throw 'In-place upgrade kept the retired Nova executable' }
+    if (Test-Path -LiteralPath $retiredRune) { throw 'In-place upgrade kept the retired Rune executable' }
     foreach ($legacy in @('Conduit.dll', 'Microsoft.WinUI.dll', 'zh-CN')) {
         if (Test-Path -LiteralPath (Join-Path $install $legacy)) {
             throw "In-place upgrade kept legacy WinUI payload: $legacy"
@@ -62,8 +65,8 @@ try {
     $shortcutPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Microsoft\Windows\Start Menu\Programs\Conduit.lnk'
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($shortcutPath)
-    if (-not $shortcut.TargetPath.EndsWith('conduit-rune.exe', [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Stable shortcut did not select Rune: $($shortcut.TargetPath)"
+    if (-not $shortcut.TargetPath.EndsWith('conduit-desktop.exe', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Stable shortcut did not select Direct2D desktop: $($shortcut.TargetPath)"
     }
     # Read the expected version from the checked-in native Share Target manifest.
     # This assertion must advance with every release; never pin a version literal.
@@ -77,7 +80,7 @@ try {
     if ($shareVersion -ne $expectedShareVersion) {
         throw "Share Target registration mismatch: expected $expectedShareVersion, got $shareVersion"
     }
-    Write-Output 'STABLE_INSTALL_SMOKE_PASSED: Rune shortcut, retired frontend removed, Share Target registration, identity preservation, daemon not started'
+    Write-Output 'STABLE_INSTALL_SMOKE_PASSED: Direct2D desktop shortcut, retired frontends removed, Share Target registration, identity preservation, daemon not started'
 }
 finally {
     try {

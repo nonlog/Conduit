@@ -166,7 +166,8 @@ fn report_error(operation: &ShareOperation, message: &str) -> Result<(), String>
 }
 
 fn show_error(message: &str) {
-    let Ok(ui) = std::env::current_exe().map(|path| path.with_file_name("conduit-rune.exe")) else {
+    let Ok(ui) = std::env::current_exe().map(|path| path.with_file_name("conduit-desktop.exe"))
+    else {
         return;
     };
     if !ui.is_file() {

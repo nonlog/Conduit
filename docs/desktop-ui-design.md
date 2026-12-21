@@ -1,11 +1,11 @@
 # Conduit desktop visual system
 
-Conduit is a native Rust/Rune Windows application. Its navigation and page layout
+Conduit is a native Rust (Win32 + Direct2D) Windows 11 application. Its navigation and page layout
 remain compact and event-driven: paired-device state, transfers, notifications,
 shared links, settings and about pages.
 
 ## Windows Fluent / Mica
-- Rune paints surfaces, text, accents and selection from its semantic light/dark theme.
+- Direct2D paints surfaces, text, accents and selection from its semantic Fluent 2 light/dark theme.
 - The custom window frame follows the Windows theme without a web or XAML control tree.
 
 ## Identity and behavior
@@ -17,7 +17,7 @@ shared links, settings and about pages.
 - **Functionality unchanged:** preserve all view-model bindings, daemon IPC,
   notifications, file/drop, pairing and settings handlers, window captions,
   Share Target and single-instance behavior; no new background polling.
-- Theme and layout code live in `windows/conduit-rune`; file sharing uses the separate
+- Theme and layout code live in `windows/conduit-desktop`; file sharing uses the separate
   Rust `windows/conduit-share-target` host and existing daemon IPC.
 - The layout was originally inspired by Caho1/open-claude-ui (MIT). No web UI or
   Claude/Anthropic logo is embedded.

@@ -14,7 +14,7 @@ param(
     [string]$ShareTargetExecutable,
 
     [Parameter(Mandatory)]
-    [string]$RuneExecutable
+    [string]$DesktopExecutable
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,16 +50,16 @@ foreach ($name in $requiredRust) {
     Copy-Item -LiteralPath (Join-Path $rust $name) -Destination (Join-Path $stage $name) -Force
 }
 
-if (-not [string]::IsNullOrWhiteSpace($RuneExecutable)) {
-    $rune = (Resolve-Path -LiteralPath $RuneExecutable -ErrorAction Stop).Path
-    if ((Get-Item -LiteralPath $rune).Length -lt 1MB) {
-        throw 'Conduit Rune executable is unexpectedly small'
+if (-not [string]::IsNullOrWhiteSpace($DesktopExecutable)) {
+    $desktop = (Resolve-Path -LiteralPath $DesktopExecutable -ErrorAction Stop).Path
+    if ((Get-Item -LiteralPath $desktop).Length -lt 200KB) {
+        throw 'Conduit desktop executable is unexpectedly small'
     }
-    $stableRune = Join-Path $stage 'conduit-rune.exe'
-    Copy-Item -LiteralPath $rune -Destination $stableRune -Force
-    if ((Get-FileHash -LiteralPath $rune -Algorithm SHA256).Hash -ne
-        (Get-FileHash -LiteralPath $stableRune -Algorithm SHA256).Hash) {
-        throw 'Rune executable changed while packaging'
+    $stableDesktop = Join-Path $stage 'conduit-desktop.exe'
+    Copy-Item -LiteralPath $desktop -Destination $stableDesktop -Force
+    if ((Get-FileHash -LiteralPath $desktop -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $stableDesktop -Algorithm SHA256).Hash) {
+        throw 'Desktop executable changed while packaging'
     }
 }
 
@@ -82,21 +82,21 @@ if (-not [string]::IsNullOrWhiteSpace($ShareTargetCertificate)) {
     $shareCertificate = (Resolve-Path -LiteralPath $ShareTargetCertificate).Path
     Copy-Item -LiteralPath $shareCertificate -Destination (Join-Path $stage 'Conduit.ShareTarget.cer') -Force
 }
-if (-not [string]::IsNullOrWhiteSpace($RuneExecutable)) {
-    foreach ($name in @('conduit-share-target.exe', 'Conduit.ShareTarget.msix', 'Conduit.ShareTarget.cer', 'conduit-rune.exe', 'conduit-daemon.exe', 'conduit-send.exe')) {
+if (-not [string]::IsNullOrWhiteSpace($DesktopExecutable)) {
+    foreach ($name in @('conduit-share-target.exe', 'Conduit.ShareTarget.msix', 'Conduit.ShareTarget.cer', 'conduit-desktop.exe', 'conduit-daemon.exe', 'conduit-send.exe')) {
         if (-not (Test-Path -LiteralPath (Join-Path $stage $name) -PathType Leaf)) {
             throw "Incomplete stable Windows package: missing $name"
         }
     }
 }
-if (-not [string]::IsNullOrWhiteSpace($RuneExecutable)) {
-    if (-not (Test-Path -LiteralPath (Join-Path $stage 'conduit-rune.exe') -PathType Leaf)) {
-        throw 'Stable Rune desktop was not included in the package'
+if (-not [string]::IsNullOrWhiteSpace($DesktopExecutable)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stage 'conduit-desktop.exe') -PathType Leaf)) {
+        throw 'Stable native desktop was not included in the package'
     }
 }
 
 # Fail closed rather than accidentally ship a retired frontend from a reused staging directory.
-foreach ($name in @('conduit-nova.exe', 'conduit-tauri-preview.exe')) {
+foreach ($name in @('conduit-nova.exe', 'conduit-tauri-preview.exe', 'conduit-rune.exe')) {
     if (Test-Path -LiteralPath (Join-Path $stage $name)) { throw "Retired frontend in package: $name" }
 }
 

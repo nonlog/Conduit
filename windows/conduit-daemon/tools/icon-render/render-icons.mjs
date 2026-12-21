@@ -6,17 +6,17 @@ import { Resvg } from '@resvg/resvg-js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const assets = path.resolve(here, '..', '..', 'assets');
 
-// Exact-size monochrome link glyphs, generated from the same source as Rune.
-// No colored tile, orange arrows, raster logo, or image-service dependency.
+// Unified full-color Microsoft Phone Link-inspired Fluent vector icon.
+// Works crisply on both dark and light taskbars, tray areas, Explorer, and title bars
+// without fragile monochrome dark/light icon swapping.
 const brandSizes = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256];
 const traySizes = [16, 20, 24, 32, 40, 48, 64];
 const explorerSizes = [16, 20, 24, 32, 40, 48];
-const mark = fs.readFileSync(path.join(assets, 'conduit-mark.fragment.svg'), 'utf8');
-if (!mark.includes('currentColor') || /<image|<script|https?:/i.test(mark)) {
-  throw new Error('The app mark must be a self-contained themeable vector');
-}
-function markSvg(color) {
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">${mark.replaceAll('currentColor', color)}</svg>`;
+
+const colorSvg = fs.readFileSync(path.join(assets, 'conduit-phone-link.svg'), 'utf8');
+const bodyWithoutXmlns = colorSvg.replaceAll('http://www.w3.org/2000/svg', '');
+if (/<image|<script|https?:/i.test(bodyWithoutXmlns)) {
+  throw new Error('The app icon must be a self-contained vector SVG');
 }
 
 function render(svg, size) {
@@ -48,38 +48,22 @@ function writeIco(file, frames) {
 
 fs.mkdirSync(assets, { recursive: true });
 
-function writeThemeIcon(stem, color) {
-  const svg = markSvg(color);
-  const frames = brandSizes.map((size) => ({ size, png: render(svg, size) }));
-  writeIco(path.join(assets, `${stem}.ico`), frames);
-  fs.writeFileSync(path.join(assets, `${stem}.png`), render(svg, 512));
+const brandFrames = brandSizes.map((size) => ({ size, png: render(colorSvg, size) }));
+const png512 = render(colorSvg, 512);
+for (const stem of ['conduit-icon', 'conduit-icon-light', 'conduit-icon-dark']) {
+  writeIco(path.join(assets, `${stem}.ico`), brandFrames);
+  fs.writeFileSync(path.join(assets, `${stem}.png`), png512);
 }
 
-writeThemeIcon('conduit-icon-light', '#273247');
-writeThemeIcon('conduit-icon-dark', '#E7EDF5');
-writeThemeIcon('conduit-icon', '#4169E1');
+const trayFrames = traySizes.map((size) => ({ size, png: render(colorSvg, size) }));
+for (const name of ['conduit-tray-light.ico', 'conduit-tray-dark.ico']) {
+  writeIco(path.join(assets, name), trayFrames);
+}
 
-const trayLightSvg = markSvg('#273247');
-const trayDarkSvg = markSvg('#E7EDF5');
-writeIco(
-  path.join(assets, 'conduit-tray-light.ico'),
-  traySizes.map((size) => ({ size, png: render(trayLightSvg, size) })),
-);
-writeIco(
-  path.join(assets, 'conduit-tray-dark.ico'),
-  traySizes.map((size) => ({ size, png: render(trayDarkSvg, size) })),
-);
-
-const explorerLightSvg = markSvg('#273247');
-const explorerDarkSvg = markSvg('#E7EDF5');
-writeIco(
-  path.join(assets, 'conduit-explorer-light.ico'),
-  explorerSizes.map((size) => ({ size, png: render(explorerLightSvg, size) })),
-);
-writeIco(
-  path.join(assets, 'conduit-explorer-dark.ico'),
-  explorerSizes.map((size) => ({ size, png: render(explorerDarkSvg, size) })),
-);
+const explorerFrames = explorerSizes.map((size) => ({ size, png: render(colorSvg, size) }));
+for (const name of ['conduit-explorer-light.ico', 'conduit-explorer-dark.ico']) {
+  writeIco(path.join(assets, name), explorerFrames);
+}
 
 for (const name of [
   'conduit-icon.png',

@@ -1265,6 +1265,14 @@ async fn run() -> Result<()> {
     if !link_enabled {
         pairing::cancel(&dir)?;
     }
+    if let Some(repaired) = pairing::ensure_machine_identity(&dir)? {
+        warn!(
+            new_id = %repaired.new_device_id,
+            new_fingerprint = %repaired.new_fingerprint,
+            backup = %repaired.backup_dir.display(),
+            "detected Conduit data directory copied from another Windows PC; automatically re-keyed local identity while preserving history and settings"
+        );
+    }
     let identity = wire::load_or_create_identity(&dir.join("identity.bin"))?;
     let device_id = wire::device_id(&identity.public);
     let fingerprint = wire::fingerprint(&identity.public);

@@ -2,9 +2,15 @@
 //! Rendered directly by Rune's SVG glyph atlas: no emoji, icon fonts, or WebView.
 //! Lucide icons: https://lucide.dev/ (ISC License).
 
-use rune::Icon;
+#[derive(Clone, Copy, Debug)]
+pub struct Icon {
+    pub name: &'static str,
+    pub view: f32,
+    pub body: &'static str,
+}
 
 /// Shared native brand mark; theme color is supplied by Rune, never a bitmap tile.
+#[allow(dead_code)]
 pub static CONDUIT: Icon = Icon {
     name: "conduit-link-mark",
     view: 24.0,
@@ -13,6 +19,7 @@ pub static CONDUIT: Icon = Icon {
 
 macro_rules! lucide {
     ($name:ident, $label:literal, $body:literal) => {
+        #[allow(dead_code)]
         pub static $name: Icon = Icon {
             name: $label,
             view: 24.0,
@@ -317,89 +324,48 @@ lucide!(
     "lucide-plus",
     r#"<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>"#
 );
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_brand_mark_keeps_both_link_interiors_hollow() {
-        // Rune's glyph parser does not inherit attributes from SVG groups.
-        // Compare actual coverage inside each loop, not just nonempty pixels.
-        let alpha = rune::text::icon_coverage(&CONDUIT, 48);
-        assert_eq!(alpha.len(), 48 * 48);
-        assert!(alpha.iter().any(|value| *value > 128));
-        for (x, y) in [(32, 14), (16, 34)] {
-            assert!(alpha[y * 48 + x] < 32, "link interior is filled at {x},{y}");
-        }
-    }
-
-    #[test]
-    fn every_sidebar_icon_has_visible_strokes() {
-        for icon in [
-            &CONDUIT,
-            &HOME,
-            &TRANSFER,
-            &BELL,
-            &BELL_OFF,
-            &LINK,
-            &QR_CODE,
-            &SETTINGS,
-            &INFO,
-            &FILE_IMAGE,
-            &FILE_ARCHIVE,
-            &FILE_VIDEO,
-            &FILE_AUDIO,
-            &FILE_TEXT,
-            &MONITOR,
-            &CLOSE,
-            &SHIELD,
-            &BLOCKS,
-            &ZAP,
-            &CAST,
-            &CAMERA,
-            &MESSAGE_SQUARE,
-            &MOUSE_POINTER,
-            &WIFI,
-            &SEARCH,
-            &LAYERS,
-            &POWER,
-            &REFRESH,
-            &EXTERNAL_LINK,
-            &CHEVRON_RIGHT,
-            &PLAY,
-            &PAUSE,
-            &SKIP_BACK,
-            &SKIP_FORWARD,
-            &FLASHLIGHT,
-            &VOLUME_2,
-            &VOLUME_1,
-            &VOLUME_X,
-            &VIBRATE,
-            &CAMERA_STILL,
-            &EYE_OFF,
-            &SQUARE,
-            &KEYBOARD,
-            &ARROW_LEFT,
-            &ARROW_UP,
-            &LOCK,
-            &PHONE,
-            &PHONE_OFF,
-            &DOWNLOAD,
-            &FOLDER_PLUS,
-            &TRASH,
-            &COPY,
-            &ALERT_CIRCLE,
-            &ROTATE_CCW,
-            &PLUS,
-        ] {
-            assert!(
-                rune::text::icon_coverage(icon, 24)
-                    .iter()
-                    .any(|alpha| *alpha > 0),
-                "{} is blank",
-                icon.name
-            );
-        }
-    }
-}
+lucide!(
+    FOLDER_OPEN,
+    "lucide-folder-open",
+    r#"<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    PENCIL,
+    "lucide-pencil",
+    r#"<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    UNLINK,
+    "lucide-unlink",
+    r#"<path d="m18.84 12.25 1.72-1.71h-.02a5 5 0 0 0-7.07-7.07l-1.72 1.71M5.17 11.75l-1.71 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71M8 2v3M2 8h3M16 19v3M19 16h3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    IMAGE,
+    "lucide-image",
+    r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.75"/><circle cx="9" cy="9" r="2" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    UPLOAD,
+    "lucide-upload",
+    r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    CLIPBOARD,
+    "lucide-clipboard",
+    r#"<rect x="8" y="2" width="8" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    PUZZLE,
+    "lucide-puzzle",
+    r#"<path d="M19.44 7.85c-.05.32.06.65.29.88l1.57 1.57c.47.47.7 1.09.7 1.7s-.23 1.23-.7 1.7l-1.61 1.61a.98.98 0 0 1-.84.28c-.47-.07-.8-.48-.97-.93a2.5 2.5 0 1 0-3.21 3.21c.45.17.86.5.93.97a.98.98 0 0 1-.28.84l-1.61 1.61a2.4 2.4 0 0 1-3.41 0l-1.57-1.57a1.03 1.03 0 0 0-.88-.29c-.49.07-.84.5-1.02.97a2.5 2.5 0 1 1-3.24-3.24c.46-.18.89-.53.97-1.02a1.03 1.03 0 0 0-.29-.88L2.7 13.7a2.4 2.4 0 0 1 0-3.41L4.23 8.77c.24-.24.58-.35.92-.3.51.08.88.53 1.07 1.01a2.5 2.5 0 1 0 3.26-3.26c-.48-.2-.93-.56-1.01-1.07-.05-.34.06-.68.3-.92L10.3 2.7a2.4 2.4 0 0 1 3.41 0l1.57 1.57c.23.23.56.34.88.29.49-.07.84-.5 1.02-.97a2.5 2.5 0 1 1 3.24 3.24c-.46.18-.89.53-.97 1.02Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+lucide!(
+    MENU,
+    "lucide-menu",
+    r#"<path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#
+);
+lucide!(
+    USB,
+    "lucide-usb",
+    r#"<circle cx="10" cy="7" r="1" fill="currentColor"/><circle cx="4" cy="20" r="1" fill="currentColor"/><path d="M4.7 19.3 19 5M21 3l-3 1 2 2Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.26 7.68 5 12l2 5M10 14l5 2 3.5-3.5M18 12l1-1 1 1-1 1Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#
+);

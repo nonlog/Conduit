@@ -35,7 +35,7 @@ it by hand.
 dispatches, and `v*` tags. It builds three independent artifacts on clean GitHub-hosted runners:
 
 - Android: JDK 17 + Android SDK 36, `testDebugUnitTest`, and `assembleDebug`.
-- Windows: Rust 1.98 daemon, helper, Rune, and Share Target tests and release binaries,
+- Windows: Rust 1.98 daemon, helper, native Direct2D desktop, and Share Target tests and release binaries,
   packaged as a Scoop-compatible x64 zip.
 - Relay: Rust 1.98 tests and Linux x64 release binary.
 

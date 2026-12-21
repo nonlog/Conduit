@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="pc-bezel" x1="6" y1="3" x2="22" y2="16.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D8AE8"/>
+      <stop offset="100%" stop-color="#005FB8"/>
+    </linearGradient>
+    <linearGradient id="pc-screen" x1="7.5" y1="4.2" x2="20.5" y2="14.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4BC3FF"/>
+      <stop offset="100%" stop-color="#0B74DA"/>
+    </linearGradient>
+    <linearGradient id="pc-base" x1="4.5" y1="16.5" x2="23" y2="18.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1368B8"/>
+      <stop offset="100%" stop-color="#004A94"/>
+    </linearGradient>
+    <linearGradient id="phone-body" x1="2" y1="6.5" x2="12.5" y2="21.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#62E7FF"/>
+      <stop offset="52%" stop-color="#23B4F4"/>
+      <stop offset="100%" stop-color="#0078D4"/>
+    </linearGradient>
+    <linearGradient id="phone-glass" x1="3.2" y1="7.6" x2="11.3" y2="20.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#003B73" stop-opacity="0.12"/>
+    </linearGradient>
+  </defs>
+  
+  <rect x="6.2" y="3.2" width="15.6" height="12.2" rx="2.1" fill="url(#pc-bezel)"/>
+  <rect x="7.5" y="4.5" width="13" height="9.6" rx="1.1" fill="url(#pc-screen)"/>
+  
+  <path d="M8.6 4.5H15.2L11.2 14.1H8.6A1.1 1.1 0 0 1 7.5 13V5.6A1.1 1.1 0 0 1 8.6 4.5Z" fill="#FFFFFF" fill-opacity="0.14"/>
+  
+  <rect x="4.6" y="15.8" width="18.4" height="2.2" rx="1.1" fill="url(#pc-base)"/>
+  
+  <rect x="3.4" y="7.2" width="10.2" height="14.6" rx="2.2" fill="#00224A" fill-opacity="0.26"/>
+  
+  <rect x="2" y="6.4" width="10.4" height="14.8" rx="2.2" fill="url(#phone-body)"/>
+  <rect x="2.4" y="6.8" width="9.6" height="14" rx="1.85" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="0.6" fill="url(#phone-glass)"/>
+  
+  <rect x="5.7" y="8.2" width="3" height="0.85" rx="0.425" fill="#FFFFFF" fill-opacity="0.78"/>
+  <rect x="5.2" y="19.1" width="4" height="0.95" rx="0.475" fill="#FFFFFF" fill-opacity="0.92"/>
+</svg>

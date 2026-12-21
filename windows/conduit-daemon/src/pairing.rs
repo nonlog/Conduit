@@ -37,6 +37,12 @@ const PEERS_MODEL_FILE: &str = "peers-v3";
 /// Derived multi-peer status snapshot (written by [`crate::status`]); cleared with the rest of the
 /// pairing state when a cloned installation is re-keyed.
 const STATUS_PEERS_FILE: &str = "peers.tsv";
+/// Hashed Windows `MachineGuid` of the PC that owns `identity.bin`.
+/// When a portable or copied data directory is moved to another Windows PC, this marker
+/// detects the host change so the copied installation is re-keyed automatically instead
+/// of impersonating the original PC.
+const IDENTITY_MACHINE_FILE: &str = "identity-machine.txt";
+const MACHINE_ORIGIN_DOMAIN: &[u8] = b"conduit-machine-origin-v1:";
 const ID_LEN: usize = 43;
 const CODE_LEN: usize = 6;
 const PAIRING_DOMAIN: &[u8] = b"conduit-pair-v2:";
@@ -210,6 +216,7 @@ pub fn forget(dir: &Path) -> Result<bool> {
         PEER_NAME_FILE,
         PEERS_FILE,
         PEER_ALIASES_FILE,
+        IROH_PEERS_FILE,
         SELECTED_FILE,
         STATUS_PEERS_FILE,
         PAIRING_FILE,
@@ -1009,10 +1016,9 @@ fn now_ms() -> u128 {
         .as_millis()
 }
 
-/// Explicit, offline-only repair for a second PC created by copying an existing
-/// Conduit data directory. Never invoked automatically; only the copied
-/// installation should be re-keyed. Identity and trust files are backed up beside the data
-/// directory before the new Noise static key is generated. Transfers, clipboard history and
+/// Repair for a second PC created by copying or migrating an existing Conduit data
+/// directory. Identity and trust files are backed up beside the data directory before a
+/// fresh Noise static key is generated. Transfers, clipboard history, notifications, and
 /// settings are untouched.
 pub struct CloneRepair {
     pub backup_dir: PathBuf,
@@ -1021,17 +1027,83 @@ pub struct CloneRepair {
 }
 
 /// Every file that describes *which* devices this PC trusts. Backed up together, cleared together.
-const TRUST_FILES: [&str; 7] = [
+const TRUST_FILES: [&str; 9] = [
     PEER_FILE,
     PEER_NAME_FILE,
     PEERS_FILE,
+    PEER_ALIASES_FILE,
+    IROH_PEERS_FILE,
     SELECTED_FILE,
     STATUS_PEERS_FILE,
     PAIRING_FILE,
     PAIRING_MODEL_FILE,
 ];
 
+fn hash_machine_guid(guid: &str) -> Option<String> {
+    let normalized = guid.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(MACHINE_ORIGIN_DOMAIN);
+    hash.update(normalized.as_bytes());
+    Some(URL_SAFE_NO_PAD.encode(hash.finalize()))
+}
+
+/// Privacy-preserving hash of the current Windows installation's `MachineGuid`.
+/// Survives reboots, hostname renames, and OS updates; changes when a data directory is
+/// copied onto a different Windows PC.
+pub fn current_machine_origin() -> Option<String> {
+    windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Cryptography")
+        .ok()
+        .and_then(|key| key.get_string("MachineGuid").ok())
+        .and_then(|guid| hash_machine_guid(&guid))
+}
+
+/// Ensures a copied/migrated data directory does not impersonate the original PC.
+///
+/// Existing installs upgrading without `identity-machine.txt` simply stamp the current
+/// machine origin without rotating their key. When `identity-machine.txt` is present and
+/// belongs to a different Windows machine, the copied identity and trust files are backed
+/// up and re-keyed automatically while preserving user history and settings.
+pub fn ensure_machine_identity(dir: &Path) -> Result<Option<CloneRepair>> {
+    let origin = current_machine_origin();
+    ensure_machine_identity_with_origin(dir, origin.as_deref())
+}
+
+fn ensure_machine_identity_with_origin(
+    dir: &Path,
+    current_origin: Option<&str>,
+) -> Result<Option<CloneRepair>> {
+    let Some(origin) = current_origin.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let identity = dir.join("identity.bin");
+    let marker = dir.join(IDENTITY_MACHINE_FILE);
+    let stored = read_one_line(&marker).filter(|v| !v.is_empty());
+    if let Some(previous) = stored.as_deref().filter(|_| identity.is_file()) {
+        if previous != origin {
+            let repaired = repair_cloned_identity_with_origin(dir, Some(origin))?;
+            return Ok(Some(repaired));
+        }
+        return Ok(None);
+    }
+    if stored.as_deref() != Some(origin) {
+        atomic_write(&marker, &format!("{origin}\n"))?;
+    }
+    Ok(None)
+}
+
 pub fn repair_cloned_identity(dir: &Path) -> Result<CloneRepair> {
+    let origin = current_machine_origin();
+    repair_cloned_identity_with_origin(dir, origin.as_deref())
+}
+
+fn repair_cloned_identity_with_origin(
+    dir: &Path,
+    current_origin: Option<&str>,
+) -> Result<CloneRepair> {
     use crate::wire;
     let identity = dir.join("identity.bin");
     let old = std::fs::read(&identity)
@@ -1058,6 +1130,11 @@ pub fn repair_cloned_identity(dir: &Path) -> Result<CloneRepair> {
                 .with_context(|| format!("backing up {}", file))?;
         }
     }
+    let marker = dir.join(IDENTITY_MACHINE_FILE);
+    if marker.is_file() {
+        std::fs::copy(&marker, backup.join(IDENTITY_MACHINE_FILE))
+            .with_context(|| format!("backing up {}", IDENTITY_MACHINE_FILE))?;
+    }
     std::fs::rename(&identity, backup.join("identity.bin"))
         .with_context(|| "moving imported Noise identity to local backup")?;
     let result = (|| -> Result<(String, String)> {
@@ -1067,6 +1144,9 @@ pub fn repair_cloned_identity(dir: &Path) -> Result<CloneRepair> {
             bail!("identity regeneration unexpectedly produced the same public key");
         }
         forget(dir)?;
+        if let Some(origin) = current_origin.map(str::trim).filter(|v| !v.is_empty()) {
+            atomic_write(&marker, &format!("{origin}\n"))?;
+        }
         Ok((new_id, wire::fingerprint(&fresh.public)))
     })();
     match result {
@@ -1084,6 +1164,10 @@ pub fn repair_cloned_identity(dir: &Path) -> Result<CloneRepair> {
                 if original.is_file() {
                     std::fs::copy(original, dir.join(file))?;
                 }
+            }
+            let backed_marker = backup.join(IDENTITY_MACHINE_FILE);
+            if backed_marker.is_file() {
+                let _ = std::fs::copy(backed_marker, &marker);
             }
             Err(error)
         }
@@ -1817,6 +1901,55 @@ mod tests {
         assert!(dir.join(PAIRING_MODEL_FILE).exists());
         let rotated = crate::wire::load_or_create_identity(&dir.join("identity.bin")).unwrap();
         assert_eq!(fixed.new_device_id, crate::wire::device_id(&rotated.public));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrated_data_directory_rekeys_automatically_when_machine_origin_changes() {
+        let dir = temp("machine-origin-migration");
+        let origin_log = hash_machine_guid("11111111-2222-3333-4444-555555555555").unwrap();
+        let origin_www = hash_machine_guid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        assert_ne!(origin_log, origin_www);
+
+        // Existing install without marker keeps its identity on upgrade and stamps origin.
+        let original = crate::wire::load_or_create_identity(&dir.join("identity.bin")).unwrap();
+        let orig_id = crate::wire::device_id(&original.public);
+        std::fs::write(dir.join(PEERS_FILE), "paired-phone-row").unwrap();
+        std::fs::write(dir.join(IROH_PEERS_FILE), "iroh-row").unwrap();
+        std::fs::write(dir.join("transfers.tsv"), "history-preserved").unwrap();
+
+        assert!(ensure_machine_identity_with_origin(&dir, Some(&origin_log))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            read_one_line(&dir.join(IDENTITY_MACHINE_FILE)).as_deref(),
+            Some(origin_log.as_str())
+        );
+
+        // Same PC restart keeps the exact same identity and trust files.
+        assert!(ensure_machine_identity_with_origin(&dir, Some(&origin_log))
+            .unwrap()
+            .is_none());
+        let same = crate::wire::load_or_create_identity(&dir.join("identity.bin")).unwrap();
+        assert_eq!(crate::wire::device_id(&same.public), orig_id);
+        assert!(dir.join(PEERS_FILE).is_file());
+
+        // Copying the data dir to a different Windows PC automatically rotates identity.
+        let repaired = ensure_machine_identity_with_origin(&dir, Some(&origin_www))
+            .unwrap()
+            .expect("copied data dir on a different machine must re-key automatically");
+        assert_ne!(repaired.new_device_id, orig_id);
+        assert_eq!(
+            read_one_line(&dir.join(IDENTITY_MACHINE_FILE)).as_deref(),
+            Some(origin_www.as_str())
+        );
+        assert!(!dir.join(PEERS_FILE).is_file());
+        assert!(!dir.join(IROH_PEERS_FILE).is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("transfers.tsv")).unwrap(),
+            "history-preserved"
+        );
+        assert!(repaired.backup_dir.join("identity.bin").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

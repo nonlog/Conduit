@@ -1,7 +1,7 @@
 //! Passive phone battery snapshot & threshold alert hysteresis.
 //!
 //! Receives event-driven `DeviceBattery` frames from Android (zero polling) and persists the
-//! latest snapshot atomically to `battery.txt` for `conduit-rune` and CLI inspection.
+//! latest snapshot atomically to `battery.txt` for `conduit-desktop` and CLI inspection.
 
 #![allow(dead_code)]
 

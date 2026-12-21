@@ -1,7 +1,7 @@
 //! Optional Windows notification-area icon for the already-resident daemon.
 //!
-//! Pre-warms `conduit-rune.exe --background` once so clicking the tray icon reveals an already
-//! initialized DirectX/Vulkan window in `< 5 ms` with zero cold-start delay, while keeping idle
+//! Pre-warms `conduit-desktop.exe --background` once so clicking the tray icon reveals an already
+//! initialized Win32/Direct2D window in `< 5 ms` with zero cold-start delay, while keeping idle
 //! GPU/CPU usage at zero while hidden.
 
 use anyhow::{bail, Context, Result};
@@ -147,9 +147,9 @@ fn tray_icon_path() -> Option<PathBuf> {
 fn control_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("finding Conduit executable")?;
     let dir = exe.parent().context("Conduit executable has no parent")?;
-    // Rust/Rune is the only normal desktop. A missing payload is an install
-    // error, never a reason to silently launch a retired WebView frontend.
-    Ok(dir.join("conduit-rune.exe"))
+    // Native Rust/Direct2D desktop is the only normal desktop. A missing payload is an install
+    // error, never a reason to silently launch a retired frontend.
+    Ok(dir.join("conduit-desktop.exe"))
 }
 
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -484,12 +484,12 @@ unsafe fn show_menu(hwnd: HWND) {
 }
 
 unsafe fn find_control_window() -> HWND {
-    let cls = wide("Window Class");
+    let cls = wide("ConduitDesktopWindow");
     let primary = FindWindowW(cls.as_ptr(), wide("Conduit").as_ptr());
     if !primary.is_null() {
         return primary;
     }
-    FindWindowW(null(), wide("Conduit — Rune").as_ptr())
+    FindWindowW(cls.as_ptr(), null())
 }
 
 unsafe fn shutdown_control_window() {
@@ -579,7 +579,7 @@ unsafe fn activate_existing_window(existing: HWND) {
 }
 
 unsafe fn open_control() {
-    // Reveal the warm resident Rune window instantaneously (`< 5 ms`).
+    // Reveal the warm resident desktop window instantaneously (`< 5 ms`).
     let existing = find_control_window();
     if !existing.is_null() {
         activate_existing_window(existing);

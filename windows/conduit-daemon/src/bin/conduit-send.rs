@@ -194,7 +194,7 @@ fn show_in_control_ui(message: &str) {
 fn control_ui_path(helper: &Path) -> PathBuf {
     // Explorer errors belong in the native desktop, never in a retired frontend
     // or the Share Target host. Do not search arbitrary parent directories.
-    helper.with_file_name("conduit-rune.exe")
+    helper.with_file_name("conduit-desktop.exe")
 }
 
 #[cfg(test)]
@@ -206,7 +206,7 @@ mod tests {
         let helper = Path::new(r"C:\Scoop\apps\conduit\current\conduit-send.exe");
         assert_eq!(
             control_ui_path(helper),
-            helper.with_file_name("conduit-rune.exe")
+            helper.with_file_name("conduit-desktop.exe")
         );
     }
 
@@ -224,7 +224,7 @@ mod tests {
         std::fs::write(dir.join("conduit-nova.exe"), []).unwrap();
         std::fs::write(dir.join("conduit-share-target.exe"), []).unwrap();
         let helper = dir.join("conduit-send.exe");
-        assert_eq!(control_ui_path(&helper), dir.join("conduit-rune.exe"));
+        assert_eq!(control_ui_path(&helper), dir.join("conduit-desktop.exe"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

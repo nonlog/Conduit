@@ -250,8 +250,8 @@ jobs:
         shell: pwsh
         run: cargo build --release --locked -p conduit-share-target
 
-      - name: Verify and build stable Rune-native desktop
-        working-directory: windows/conduit-rune
+      - name: Verify and build native Direct2D desktop
+        working-directory: windows/conduit-desktop
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -261,15 +261,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $binary = 'target/release/conduit-rune.exe'
-          if (-not (Test-Path -LiteralPath $binary -PathType Leaf) -or (Get-Item $binary).Length -lt 1MB) {
-            throw 'Conduit Rune native executable was not built'
+          $binary = 'target/release/conduit-desktop.exe'
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf) -or (Get-Item $binary).Length -lt 200KB) {
+            throw 'Conduit native desktop executable was not built'
           }
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $binary))
           $pe = [BitConverter]::ToInt32($bytes, 0x3c)
           if ([BitConverter]::ToUInt16($bytes, $pe + 92) -ne 2) {
-            throw 'Conduit Rune must be a Windows GUI process (no console window)'
+            throw 'Conduit desktop must be a Windows GUI process (no console window)'
           }
+          $qaReport = Join-Path $env:RUNNER_TEMP 'conduit-desktop-qa-audit.txt'
+          Remove-Item -LiteralPath $qaReport -Force -ErrorAction SilentlyContinue
+          $qaProc = Start-Process -FilePath (Resolve-Path $binary) -ArgumentList '--qa-audit', $qaReport -Wait -PassThru
+          if (Test-Path -LiteralPath $qaReport) { Get-Content -LiteralPath $qaReport }
+          if ($qaProc.ExitCode -ne 0) { throw ('Conduit desktop QA audit failed with exit code ' + $qaProc.ExitCode) }
 
       - name: Build Windows share-target identity package
         shell: pwsh
@@ -287,10 +292,10 @@ jobs:
           -ShareTargetPackage ./artifacts/Conduit.ShareTarget.msix
           -ShareTargetCertificate ./artifacts/Conduit.ShareTarget.cer
           -ShareTargetExecutable ./target/release/conduit-share-target.exe
-          -RuneExecutable ./windows/conduit-rune/target/release/conduit-rune.exe
+          -DesktopExecutable ./windows/conduit-desktop/target/release/conduit-desktop.exe
           -OutputZip ./artifacts/Conduit-windows-x64.zip
 
-      - name: Verify native Rune desktop and Share Target
+      - name: Verify native desktop and Share Target
         shell: pwsh
         run: ./scripts/test-stable-desktop-package.ps1 -PackageZip ./artifacts/Conduit-windows-x64.zip
 

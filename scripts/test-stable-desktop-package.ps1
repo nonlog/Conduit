@@ -8,12 +8,12 @@ $ErrorActionPreference = 'Stop'
 $zipPath = (Resolve-Path -LiteralPath $PackageZip).Path
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $expected = @(
-    'conduit-rune.exe', 'conduit-share-target.exe',
+    'conduit-desktop.exe', 'conduit-share-target.exe',
     'conduit-daemon.exe', 'conduit-send.exe',
     'Conduit.ShareTarget.msix', 'Conduit.ShareTarget.cer',
     'tools/install-windows.ps1', 'tools/uninstall-windows.ps1'
 )
-$stage = Join-Path ([IO.Path]::GetTempPath()) ('conduit-rune-package-qa-' + [guid]::NewGuid().ToString('N'))
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('conduit-desktop-package-qa-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -26,8 +26,8 @@ try {
         if (@($entries | Where-Object { $_ -match '(^|/)data/(identity\.bin|peer\.txt|transfers\.tsv|config\.txt)$' }).Count -gt 0) {
             throw 'Package must never contain a persisted device identity or history'
         }
-        if (@($entries | Where-Object { $_ -match '(^|/)(conduit-nova|conduit-tauri-preview)\.exe$' }).Count -gt 0) {
-            throw 'Retired Nova/Tauri frontend must not be packaged'
+        if (@($entries | Where-Object { $_ -match '(^|/)(conduit-nova|conduit-tauri-preview|conduit-rune)\.exe$' }).Count -gt 0) {
+            throw 'Retired Nova/Tauri/Rune frontend must not be packaged'
         }
         if (@($entries | Where-Object {
                 $_ -match '\.(dll|mui|pri|deps\.json|runtimeconfig\.json)$' -or
@@ -40,10 +40,10 @@ try {
     }
     finally { $zip.Dispose() }
 
-    foreach ($name in @('conduit-rune.exe', 'conduit-share-target.exe', 'conduit-daemon.exe')) {
+    foreach ($name in @('conduit-desktop.exe', 'conduit-share-target.exe', 'conduit-daemon.exe')) {
         $path = Join-Path $stage $name
         $item = Get-Item -LiteralPath $path
-        $minSize = if ($name -eq 'conduit-share-target.exe') { 64KB } else { 1MB }
+        $minSize = if ($name -eq 'conduit-share-target.exe') { 64KB } elseif ($name -eq 'conduit-desktop.exe') { 200KB } else { 1MB }
         if ($item.Length -lt $minSize) { throw "Unexpectedly small Windows executable $name" }
         $stream = [IO.File]::OpenRead($path)
         try { if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw "Not a PE executable: $name" } }
@@ -52,11 +52,11 @@ try {
 
     # Verify the actual Windows GUI subsystem. A console-subsystem UI would
     # flash a terminal whenever the tray activates it.
-    $runeBytes = [IO.File]::ReadAllBytes((Join-Path $stage 'conduit-rune.exe'))
-    $header = [BitConverter]::ToInt32($runeBytes, 0x3c)
-    $subsystem = [BitConverter]::ToUInt16($runeBytes, $header + 92)
+    $desktopBytes = [IO.File]::ReadAllBytes((Join-Path $stage 'conduit-desktop.exe'))
+    $header = [BitConverter]::ToInt32($desktopBytes, 0x3c)
+    $subsystem = [BitConverter]::ToUInt16($desktopBytes, $header + 92)
     if ($subsystem -ne 2) {
-        throw "The Rune desktop must use Windows GUI subsystem 2, got $subsystem"
+        throw "The native desktop must use Windows GUI subsystem 2, got $subsystem"
     }
 
     # The sparse MSIX identity activates the native Rust Share Target host.
@@ -78,15 +78,15 @@ try {
     finally { $shareZip.Dispose() }
 
     $installer = Get-Content (Join-Path $stage 'tools/install-windows.ps1') -Raw
-    if ($installer -notmatch 'conduit-rune\.exe' -or
+    if ($installer -notmatch 'conduit-desktop\.exe' -or
         $installer -notmatch 'conduit-share-target\.exe' -or
         $installer -notmatch 'ConduitShortcut' -or $installer -notmatch 'ShareTargetRegistered') {
-        throw 'Stable installer must select Rune and preserve the Windows Share Target host'
+        throw 'Stable installer must select Direct2D desktop and preserve the Windows Share Target host'
     }
 
     [pscustomobject]@{
         Result = 'passed'
-        DefaultDesktop = 'conduit-rune.exe'
+        DefaultDesktop = 'conduit-desktop.exe'
         WebViewFrontend = $false
         ShareTarget = 'conduit-share-target.exe (Rust host)'
         Entries = $entries.Count

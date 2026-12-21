@@ -1,6 +1,6 @@
 //! On-demand Connection Doctor for Windows.
 //!
-//! Runs once when explicitly requested via CLI (`conduit-daemon doctor`) or the Rune UI.
+//! Runs once when explicitly requested via CLI (`conduit-daemon doctor`) or the desktop UI.
 //! Zero periodic polling, zero background timers.
 
 use anyhow::{Context, Result};

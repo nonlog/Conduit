@@ -13,7 +13,7 @@ Microsoft Phone Link works, until it doesn't: over days of use, its native trans
 Conduit takes the opposite approach. It stays strictly event-driven so the background stays just as light after weeks of uptime as it was on day one:
 
 - **Near-zero idle overhead on Android** — No polling, no periodic network scans, no long wake locks, and no connection churn when switching networks.
-- **Lightweight native Windows footprint** — A small Rust background daemon (`conduit-daemon`) paired with an on-demand native desktop UI (`conduit-rune`) featuring controllable Acrylic, Mica, and Solid window backdrops.
+- **Lightweight native Windows footprint** — A small Rust background daemon (`conduit-daemon`) paired with a lightweight Win32 + Direct2D native desktop UI (`conduit-desktop`) featuring controllable Acrylic, Mica, and Solid window backdrops.
 - **Clean, predictable transport** — Direct LAN (including Tailscale and cross-subnet LAN) or USB when available, falling back seamlessly to an end-to-end encrypted blind TCP relay with no ICE/STUN/TURN overhead.
 
 ---
@@ -78,7 +78,7 @@ Want to run your own off-LAN relay server on any Linux VPS? Follow the [Self-Hos
 |---|---|---|
 | `android/` | Kotlin, Jetpack Compose (M3E) | Android app, notification listener, Shizuku/Sui & optional LSPosed clipboard hooks |
 | `windows/conduit-daemon/` | Rust | Lightweight resident Windows background service & stdio MCP server |
-| `windows/conduit-rune/` | Rust | On-demand native Windows desktop UI with Acrylic/Mica/Solid backdrops |
+| `windows/conduit-desktop/` | Rust (Win32 + Direct2D) | Native Windows 11 Fluent 2 desktop UI with Acrylic/Mica/Solid backdrops |
 | `windows/conduit-share-target/` | Rust | Native Windows Share Target host |
 | `relay/` | Rust | Stateless blind TCP rendezvous relay for off-LAN connections |
 | `proto/` | Protocol Buffers | Shared wire contract (single source of truth for all platforms) |

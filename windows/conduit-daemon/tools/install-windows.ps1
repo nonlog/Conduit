@@ -59,7 +59,7 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $aumidKey = 'HKCU:\Software\Classes\AppUserModelId\Conduit.Desktop'
 $explorerVerbKey = 'Registry::HKEY_CURRENT_USER\Software\Classes\*\shell\Conduit.SendToPhone'
 
-$required = @('conduit-rune.exe', 'conduit-daemon.exe', 'conduit-send.exe', 'conduit-share-target.exe')
+$required = @('conduit-desktop.exe', 'conduit-daemon.exe', 'conduit-send.exe', 'conduit-share-target.exe')
 foreach ($name in $required) {
     if (-not (Test-Path (Join-Path $source $name))) {
         throw "Missing $name in $source"
@@ -80,7 +80,7 @@ foreach ($name in $requiredIconAssets) {
 $hadAutostart = $null -ne (Get-ItemProperty -Path $runKey -Name Conduit -ErrorAction SilentlyContinue).Conduit
 $hadExplorerIntegration = Test-Path -LiteralPath $explorerVerbKey
 
-$running = @(Get-Process conduit-daemon, Conduit, conduit-share-target, conduit-nova, conduit-tauri-preview, conduit-rune -ErrorAction SilentlyContinue)
+$running = @(Get-Process conduit-daemon, Conduit, conduit-share-target, conduit-nova, conduit-tauri-preview, conduit-rune, conduit-desktop -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) {
     $running | Stop-Process -Force -ErrorAction SilentlyContinue
     # Stop-Process requests termination but the executable image can stay mapped for a short
@@ -116,7 +116,7 @@ function Remove-StaleEntry([IO.FileSystemInfo]$Entry) {
 $runtimeKeep = @(
     'data', 'tools', 'assets', 'README.md',
     'scoop-install.json', 'scoop-manifest.json', 'install.json', 'manifest.json',
-    'conduit-rune.exe', 'conduit-daemon.exe', 'conduit-send.exe', 'conduit-share-target.exe',
+    'conduit-desktop.exe', 'conduit-daemon.exe', 'conduit-send.exe', 'conduit-share-target.exe',
     'Conduit.ShareTarget.msix', 'Conduit.ShareTarget.cer'
 )
 foreach ($entry in @(Get-ChildItem -LiteralPath $installDir -Force)) {
@@ -341,19 +341,19 @@ if (-not ('ConduitShortcut' -as [type])) {
     Add-Type -TypeDefinition $shortcutSource -Language CSharp
 }
 
-$runeExe = Join-Path $installDir 'conduit-rune.exe'
-if (-not (Test-Path -LiteralPath $runeExe -PathType Leaf)) {
-    throw 'Native Rune desktop missing; refusing an incomplete installation'
+$desktopExe = Join-Path $installDir 'conduit-desktop.exe'
+if (-not (Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
+    throw 'Native Direct2D desktop missing; refusing an incomplete installation'
 }
-$controlExe = $runeExe
-if (Test-Path -LiteralPath (Join-Path $source 'conduit-rune.exe') -PathType Leaf) {
-    if ((Get-FileHash -LiteralPath (Join-Path $source 'conduit-rune.exe') -Algorithm SHA256).Hash -ne
-        (Get-FileHash -LiteralPath $runeExe -Algorithm SHA256).Hash) {
-        throw 'Rune desktop payload hash mismatch after installation'
+$controlExe = $desktopExe
+if (Test-Path -LiteralPath (Join-Path $source 'conduit-desktop.exe') -PathType Leaf) {
+    if ((Get-FileHash -LiteralPath (Join-Path $source 'conduit-desktop.exe') -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash) {
+        throw 'Desktop payload hash mismatch after installation'
     }
 }
 # Keep explicit cleanup for legacy overlays that predate the runtime allowlist.
-foreach ($retiredName in @('conduit-nova.exe', 'conduit-tauri-preview.exe')) {
+foreach ($retiredName in @('conduit-nova.exe', 'conduit-tauri-preview.exe', 'conduit-rune.exe')) {
     $retired = Join-Path $installDir $retiredName
     if (Test-Path -LiteralPath $retired -PathType Leaf) {
         Remove-Item -LiteralPath $retired -Force
@@ -429,7 +429,7 @@ if (-not $NoStart) {
     InstallDir = $installDir
     Shortcut = $shortcut
     AppUserModelId = 'Conduit.Desktop'
-    DefaultDesktop = 'Rune'
+    DefaultDesktop = 'Direct2D'
     ShareTargetRegistered = $shareTargetRegistered
     LanFirewallConfigured = $lanFirewallConfigured
     AutostartPreserved = $hadAutostart

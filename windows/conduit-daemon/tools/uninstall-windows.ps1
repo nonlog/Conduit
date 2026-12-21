@@ -61,7 +61,7 @@ Get-Process conduit-daemon -ErrorAction SilentlyContinue | Stop-Process -Force -
 Get-Process Conduit -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process conduit-share-target -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process conduit-nova, conduit-tauri-preview -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-Process conduit-rune -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process conduit-desktop, conduit-rune -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Remove-ConduitShareTargetPackage $installDir
 Remove-Item $shortcut -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path $runKey -Name Conduit -ErrorAction SilentlyContinue

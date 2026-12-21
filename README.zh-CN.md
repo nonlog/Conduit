@@ -13,7 +13,7 @@ Windows 自带的「手机连接（Phone Link）」功能齐全，但底层传�
 Conduit 选择了一条克制的路线：把每天高频使用的互联能力做到稳定、可靠、无感，并把**后台轻量**作为第一优先级：
 
 - **Android 端近乎零待机开销** — 不轮询、不定时扫描网络、不持有长时唤醒锁，网络切换时不反复重建会话。
-- **Windows 端原生轻量常驻** — 常驻的 Rust 后台守护进程（`conduit-daemon`）+ 按需启动的原生桌面界面（`conduit-rune`），支持可控透明度的亚克力（Acrylic）、云母（Mica）与纯色背景材质，内存与线程数长期受控。
+- **Windows 端原生轻量常驻** — 常驻的 Rust 后台守护进程（`conduit-daemon`）+ 极轻量的原生 Win32 + Direct2D 桌面界面（`conduit-desktop`），支持可控透明度的亚克力（Acrylic）、云母（Mica）与纯色背景材质，瞬时冷启动且内存与线程数长期受控。
 - **简洁可控的连接生命周期** — 同局域网（含 Tailscale 与跨网段局域网）或 USB 优先直连，离网自动切换端到端加密盲转中继，不引入 ICE / STUN / TURN 等复杂且易泄漏的组件。
 
 ---
@@ -78,7 +78,7 @@ Android 10+ 限制后台应用读取剪贴板，Conduit 为不同环境均提供
 |---|---|---|
 | `android/` | Kotlin、Jetpack Compose（M3E） | Android 客户端、通知监听、Shizuku/Sui 与可选 LSPosed 剪贴板模块 |
 | `windows/conduit-daemon/` | Rust | 轻量级 Windows 常驻后台守护进程与 stdio MCP 服务 |
-| `windows/conduit-rune/` | Rust | 按需启动的原生 Windows 桌面端界面（支持亚克力/云母/纯色背景） |
+| `windows/conduit-desktop/` | Rust（Win32 + Direct2D） | 原生 Windows 11 Fluent 2 桌面端界面（支持亚克力/云母/纯色背景） |
 | `windows/conduit-share-target/` | Rust | 原生 Windows 系统「共享」目标宿主 |
 | `relay/` | Rust | 无状态盲转 TCP 中继服务，用于非局域网环境连接 |
 | `proto/` | Protocol Buffers | 跨端共享的通信协议定义（唯一事实来源） |

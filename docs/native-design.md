@@ -22,7 +22,7 @@ No image-generation output belongs in the application.
 - Interaction: real transfer filters, native pickers, cancellation, drag/drop, keyboard navigation.
   No fake pause, retry, unread indicators, speed or ETA when the protocol lacks that state.
 - Rendering: event-driven; no background animation, periodic polling or runtime asset downloads.
-- Verification: actual Rune-rendered light/dark screenshots at minimum and normal windows; pointer
+- Verification: actual Direct2D-rendered light/dark screenshots at minimum and normal windows; pointer
   interaction tests and exact-size native app icons. A mockup never counts as an acceptance result.
 
 ## Native materials and motion

@@ -58,7 +58,6 @@ pub(crate) fn acrylic_gradient_color(dark: bool, transparency: u8) -> u32 {
 #[cfg(windows)]
 mod native {
     use super::Material;
-    use rune::raw_window_handle::RawWindowHandle;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
@@ -326,6 +325,7 @@ mod native {
             .unwrap_or(true)
     }
 
+    #[allow(dead_code)]
     pub fn animations_enabled() -> bool {
         let mut enabled = 1i32;
         // SPI_GETCLIENTAREAANIMATION, read on activation/interaction, never by a polling loop.
@@ -493,26 +493,16 @@ mod native {
         }
     }
 
-    pub fn install(
-        window: &rune::WindowHandle,
-        material: Material,
-        appearance: &str,
-        transparency: u8,
-    ) -> bool {
-        window
-            .with_raw_handle(|handle| {
-                let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-                    return false;
-                };
-                let hwnd = handle.hwnd.get() as HWND;
-                WINDOW.store(handle.hwnd.get(), Ordering::Release);
-                let active = apply(material, appearance, transparency);
-                unsafe {
-                    enable_elevated_file_drop(hwnd);
-                }
-                active
-            })
-            .unwrap_or(false)
+    pub fn install(hwnd: HWND, material: Material, appearance: &str, transparency: u8) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        WINDOW.store(hwnd as isize, Ordering::Release);
+        let active = apply(material, appearance, transparency);
+        unsafe {
+            enable_elevated_file_drop(hwnd);
+        }
+        active
     }
 
     #[cfg(test)]
@@ -628,7 +618,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{animations_enabled, apply, effective_dark, install, register_file_drop};
+pub use native::{apply, effective_dark, install, register_file_drop};
 
 #[cfg(not(windows))]
 pub fn animations_enabled() -> bool {
@@ -654,7 +644,7 @@ pub fn apply(_: Material, _: &str, _: u8) -> bool {
     false
 }
 #[cfg(not(windows))]
-pub fn install(_: &rune::WindowHandle, _: Material, _: &str, _: u8) -> bool {
+pub fn install(_: isize, _: Material, _: &str, _: u8) -> bool {
     false
 }
 #[cfg(not(windows))]

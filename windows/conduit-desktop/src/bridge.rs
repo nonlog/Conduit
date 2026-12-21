@@ -297,6 +297,7 @@ pub struct Snapshot {
     pub daemon_available: bool,
 }
 
+#[allow(dead_code)]
 pub const OBSERVED_FILES: &[&str] = &[
     "status.txt",
     "config.txt",
@@ -1537,6 +1538,7 @@ pub fn remove_clipboard_item(id: &str) -> Result<(), String> {
     daemon_command(&["clipboard", "remove", id]).map(|_| ())
 }
 
+#[allow(dead_code)]
 pub fn elevated_status() -> Result<(), String> {
     daemon_command(&["elevated", "status"]).map(|_| ())
 }
@@ -2350,7 +2352,7 @@ mod tests {
     #[test]
     fn portable_install_owns_its_daemon_and_never_infers_scoop_identity() {
         let dir = std::env::temp_dir().join(format!(
-            "conduit-rune-portable-{}-{}",
+            "conduit-desktop-portable-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2358,7 +2360,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let app = dir.join("conduit-rune.exe");
+        let app = dir.join("conduit-desktop.exe");
         let daemon = dir.join("conduit-daemon.exe");
         fs::write(&daemon, []).unwrap();
         assert_eq!(portable_daemon_for(&app), Some(daemon));
@@ -2437,7 +2439,7 @@ mod tests {
     #[test]
     fn a_daemon_without_a_roster_still_reports_one_phone() {
         let dir = std::env::temp_dir().join(format!(
-            "conduit-rune-peers-{}-{}",
+            "conduit-desktop-peers-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

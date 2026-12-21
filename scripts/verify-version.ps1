@@ -9,17 +9,17 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 $cargo = Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') -Raw
 $android = Get-Content -LiteralPath (Join-Path $repoRoot 'android\app\build.gradle.kts') -Raw
-$runeCargo = Get-Content -LiteralPath (Join-Path $repoRoot 'windows\conduit-rune\Cargo.toml') -Raw
+$desktopCargo = Get-Content -LiteralPath (Join-Path $repoRoot 'windows\conduit-desktop\Cargo.toml') -Raw
 $shareCargo = Get-Content -LiteralPath (Join-Path $repoRoot 'windows\conduit-share-target\Cargo.toml') -Raw
 $shareManifest = Get-Content -LiteralPath (Join-Path $repoRoot 'windows\conduit-share-target\ShareTargetPackage\AppxManifest.xml') -Raw
 
 $cargoMatch = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
 $androidMatch = [regex]::Match($android, '(?m)^\s*versionName\s*=\s*"([^"]+)"')
-$runeMatch = [regex]::Match($runeCargo, '(?m)^version\s*=\s*"([^"]+)"')
+$desktopMatch = [regex]::Match($desktopCargo, '(?m)^version\s*=\s*"([^"]+)"')
 $shareCargoMatch = [regex]::Match($shareCargo, '(?m)^version\.workspace\s*=\s*true')
 $shareMatch = [regex]::Match($shareManifest, '\bVersion="(\d+\.\d+\.\d+\.\d+)"')
 
-if (-not $cargoMatch.Success -or -not $androidMatch.Success -or -not $runeMatch.Success -or
+if (-not $cargoMatch.Success -or -not $androidMatch.Success -or -not $desktopMatch.Success -or
     -not $shareCargoMatch.Success -or -not $shareMatch.Success) {
     throw 'Could not read one or more project versions'
 }
@@ -32,7 +32,7 @@ if ($shareTargetVersion -notmatch ('^' + [regex]::Escape($ExpectedVersion) + '\.
 $versions = [ordered]@{
     Cargo = $cargoMatch.Groups[1].Value
     Android = $androidMatch.Groups[1].Value
-    Rune = $runeMatch.Groups[1].Value
+    Desktop = $desktopMatch.Groups[1].Value
     ShareTarget = $shareTargetVersion
 }
 
@@ -48,6 +48,6 @@ if ($bad) {
     ExpectedVersion = $ExpectedVersion
     Cargo = $versions.Cargo
     Android = $versions.Android
-    Rune = $versions.Rune
+    Desktop = $versions.Desktop
     ShareTarget = $versions.ShareTarget
 }

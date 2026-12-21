@@ -67,7 +67,13 @@ fn hit_test(x: i32, y: i32, width: i32, height: i32, dpi: u32, maximized: bool) 
     }
     let caption = (CAPTION_HEIGHT * scale).round() as i32;
     let button = (BUTTON_WIDTH * scale).round() as i32;
+    let nav_toggle_left = (8.0 * scale).round() as i32;
+    let nav_toggle_right = (50.0 * scale).round() as i32;
+    let nav_toggle_top = (2.0 * scale).round() as i32;
     if y >= 0 && y < caption {
+        if x >= nav_toggle_left && x < nav_toggle_right && y >= nav_toggle_top {
+            return Hit::Client;
+        }
         if x < width - button * 3 {
             return Hit::Caption;
         }
@@ -81,7 +87,6 @@ fn hit_test(x: i32, y: i32, width: i32, height: i32, dpi: u32, maximized: bool) 
 #[cfg(windows)]
 mod native {
     use super::*;
-    use rune::raw_window_handle::RawWindowHandle;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::DwmDefWindowProc;
@@ -297,79 +302,35 @@ mod native {
         }
     }
 
-    unsafe fn hide_winit_helper_windows(main_hwnd: HWND) {
-        unsafe {
-            let mut main_pid = 0u32;
-            let _ = GetWindowThreadProcessId(main_hwnd, &mut main_pid);
-            if main_pid == 0 {
-                return;
-            }
-            let cls: Vec<u16> = "Winit Thread Event Target\0".encode_utf16().collect();
-            let mut cur: HWND = std::ptr::null_mut();
-            loop {
-                cur = FindWindowExW(std::ptr::null_mut(), cur, cls.as_ptr(), std::ptr::null());
-                if cur.is_null() {
-                    break;
-                }
-                let mut pid = 0u32;
-                let _ = GetWindowThreadProcessId(cur, &mut pid);
-                if pid == main_pid {
-                    ShowWindow(cur, SW_HIDE);
-                }
-            }
-        }
-    }
-
-    pub fn install(
-        handle: &rune::WindowHandle,
-        on_hotkey: fn(HotkeyAction),
-        on_show: fn(),
-    ) -> Result<(), String> {
+    pub fn install(hwnd: HWND, on_hotkey: fn(HotkeyAction), on_show: fn()) -> Result<(), String> {
         let _ = HOTKEY_CB.set(on_hotkey);
         let _ = SHOW_CB.set(on_show);
-        handle
-            .with_raw_handle(|raw| {
-                let RawWindowHandle::Win32(raw) = raw.as_raw() else {
-                    return Err("Not a Windows window".into());
-                };
-                let hwnd = raw.hwnd.get() as HWND;
-                if window() == hwnd {
-                    unsafe {
-                        hide_winit_helper_windows(hwnd);
-                        if START_HIDDEN.load(Ordering::Acquire) {
-                            ShowWindow(hwnd, SW_HIDE);
-                        }
-                    }
-                    return Ok(());
-                }
-                unsafe {
-                    if SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) == 0 {
-                        return Err("Could not install native caption".into());
-                    }
-                    // The client now paints the caption. Keeping WS_CAPTION makes
-                    // DWM draw a second, faint set of native buttons over ours even
-                    // though WM_NCCALCSIZE extends the client across that region.
-                    // Retain THICKFRAME/SYSMENU/MINIMIZEBOX/MAXIMIZEBOX for native
-                    // resize, taskbar, system-menu and Snap behavior.
-                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                    SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CAPTION as isize));
-                    WINDOW.store(hwnd as isize, Ordering::Release);
-                    let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-                    let _ = RegisterHotKey(hwnd, HOTKEY_PALETTE_ID, mods, VK_SPACE);
-                    let mut flags =
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-                    if START_HIDDEN.load(Ordering::Acquire) {
-                        flags |= SWP_HIDEWINDOW;
-                    }
-                    SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags);
-                    hide_winit_helper_windows(hwnd);
-                    if START_HIDDEN.load(Ordering::Acquire) {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
-                }
-                Ok(())
-            })
-            .unwrap_or_else(|_| Err("Native window is not ready".into()))
+        if hwnd.is_null() {
+            return Err("Native window is not ready".into());
+        }
+        if window() == hwnd {
+            return Ok(());
+        }
+        unsafe {
+            if SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) == 0 {
+                return Err("Could not install native caption".into());
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CAPTION as isize));
+            WINDOW.store(hwnd as isize, Ordering::Release);
+            let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+            let _ = RegisterHotKey(hwnd, HOTKEY_PALETTE_ID, mods, VK_SPACE);
+            let mut flags =
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            if START_HIDDEN.load(Ordering::Acquire) {
+                flags |= SWP_HIDEWINDOW;
+            }
+            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags);
+            if START_HIDDEN.load(Ordering::Acquire) {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        Ok(())
     }
 
     pub fn minimize() {
@@ -445,6 +406,7 @@ mod tests {
             let scale = dpi as f32 / 96.0;
             let px = |n: f32| (n * scale).round() as i32;
             let hit = |x: f32, y: f32| hit_test(px(x), px(y), px(1000.0), px(700.0), dpi, false);
+            assert_eq!(hit(24.0, 18.0), Hit::Client);
             assert_eq!(hit(150.0, 20.0), Hit::Caption);
             assert_eq!(hit(1000.0 - BUTTON_WIDTH * 1.5, 20.0), Hit::Maximize);
             assert_eq!(hit(1000.0 - BUTTON_WIDTH * 2.5, 20.0), Hit::Client);

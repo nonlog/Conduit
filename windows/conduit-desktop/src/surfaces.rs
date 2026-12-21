@@ -19,6 +19,7 @@ impl ClipboardFilter {
         }
     }
 
+    #[allow(dead_code)]
     pub fn key(self) -> &'static str {
         match self {
             Self::All => "clipboard-filter-all",
@@ -59,6 +60,7 @@ pub struct PaletteItem {
     pub action: PaletteAction,
 }
 
+#[allow(dead_code)]
 pub fn battery_badge_text(battery: &bridge::BatteryStatus) -> Option<String> {
     if !battery.known || battery.level > 100 {
         return None;
@@ -74,6 +76,7 @@ pub fn battery_badge_text(battery: &bridge::BatteryStatus) -> Option<String> {
     Some(label)
 }
 
+#[allow(dead_code)]
 pub fn battery_is_low(battery: &bridge::BatteryStatus) -> bool {
     battery.known && battery.level <= 20 && !battery.charging
 }
