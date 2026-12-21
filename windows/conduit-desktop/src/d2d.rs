@@ -15,12 +15,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
-    ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -37,8 +37,9 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SRCCOPY, SelectObject,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::PCWSTR;
@@ -133,6 +134,8 @@ pub struct CachedBitmap {
     pub bitmap: ID2D1Bitmap,
     pub width: f32,
     pub height: f32,
+    wic_bitmap: Option<IWICBitmap>,
+    scaled: HashMap<(u32, u32, u32), ID2D1Bitmap>,
 }
 
 pub struct D2dRenderer {
@@ -145,6 +148,7 @@ pub struct D2dRenderer {
     icons: IconCache,
     bitmaps: HashMap<String, CachedBitmap>,
     back: Option<BackBuffer>,
+    current_dpi: f32,
     font_family_wide: Vec<u16>,
     locale_wide: Vec<u16>,
     pub audit_overflows: Option<Vec<String>>,
@@ -201,6 +205,7 @@ impl D2dRenderer {
                 icons,
                 bitmaps: HashMap::new(),
                 back: None,
+                current_dpi: 96.0,
                 font_family_wide,
                 locale_wide,
                 audit_overflows: None,
@@ -236,7 +241,8 @@ impl D2dRenderer {
             self.rt
                 .BindDC(dc, &subrect)
                 .map_err(|e| format!("BindDC failed: {e}"))?;
-            self.rt.SetDpi(dpi, dpi);
+            self.current_dpi = dpi.max(96.0);
+            self.rt.SetDpi(self.current_dpi, self.current_dpi);
             self.rt.SetTextAntialiasMode(if backdrop_active {
                 D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
             } else {
@@ -561,16 +567,32 @@ impl D2dRenderer {
             {
                 return false;
             }
-            let Ok(bitmap) = self.rt.CreateBitmapFromWicBitmap(&converter, None) else {
+            let wic_bitmap = wic
+                .CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)
+                .ok();
+            let base_props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let Ok(bitmap) = self
+                .rt
+                .CreateBitmapFromWicBitmap(&converter, Some(&base_props))
+            else {
                 return false;
             };
-            let size = bitmap.GetSize();
+            let px = bitmap.GetPixelSize();
             self.bitmaps.insert(
                 key.to_owned(),
                 CachedBitmap {
                     bitmap,
-                    width: size.width.max(1.0),
-                    height: size.height.max(1.0),
+                    width: (px.width as f32).max(1.0),
+                    height: (px.height as f32).max(1.0),
+                    wic_bitmap,
+                    scaled: HashMap::new(),
                 },
             );
             true
@@ -585,9 +607,10 @@ impl D2dRenderer {
         self.bitmaps.remove(key);
     }
 
-    /// Draw a cached bitmap with rounded corners using ID2D1BitmapBrush (cover or contain fit).
+    /// Draw a cached bitmap with rounded corners using high-quality WIC Fant downscaling when
+    /// shrinking and physical-pixel alignment for razor-sharp icons at any DPI.
     pub fn draw_image_rounded(
-        &self,
+        &mut self,
         key: &str,
         x: f32,
         y: f32,
@@ -597,37 +620,113 @@ impl D2dRenderer {
         cover: bool,
         nearest: bool,
     ) -> bool {
-        let Some(entry) = self.bitmaps.get(key) else {
+        let dpi = self.current_dpi.max(96.0);
+        let dpi_scale = dpi / 96.0;
+        let snap = |v: f32| (v * dpi_scale).round() / dpi_scale;
+        let sx_pos = snap(x);
+        let sy_pos = snap(y);
+        let sw = (w * dpi_scale).round().max(1.0) / dpi_scale;
+        let sh = (h * dpi_scale).round().max(1.0) / dpi_scale;
+
+        let Some((src_w, src_h)) = self.bitmaps.get(key).map(|e| (e.width, e.height)) else {
             return false;
         };
-        let sx = w / entry.width;
-        let sy = h / entry.height;
+        let sx = sw / src_w;
+        let sy = sh / src_h;
         let scale = if cover { sx.max(sy) } else { sx.min(sy) };
-        let draw_w = entry.width * scale;
-        let draw_h = entry.height * scale;
-        let ox = x + (w - draw_w) * 0.5;
-        let oy = y + (h - draw_h) * 0.5;
+        let draw_w = src_w * scale;
+        let draw_h = src_h * scale;
+        let target_px_w = (draw_w * dpi_scale).round().max(1.0) as u32;
+        let target_px_h = (draw_h * dpi_scale).round().max(1.0) as u32;
+        let final_w = target_px_w as f32 / dpi_scale;
+        let final_h = target_px_h as f32 / dpi_scale;
+        let dpi_key = (dpi * 10.0).round() as u32;
+        let needs_hq_downscale =
+            !nearest && (src_w > target_px_w as f32 * 1.05 || src_h > target_px_h as f32 * 1.05);
+
+        let (bmp, brush_scale_x, brush_scale_y) = if needs_hq_downscale {
+            let cache_key = (target_px_w, target_px_h, dpi_key);
+            let cached_hq = self
+                .bitmaps
+                .get(key)
+                .and_then(|e| e.scaled.get(&cache_key).cloned());
+            let hq_bmp = if let Some(b) = cached_hq {
+                Some(b)
+            } else if let (Some(wic), Some(wic_src)) = (
+                self.wic_factory.clone(),
+                self.bitmaps.get(key).and_then(|e| e.wic_bitmap.clone()),
+            ) {
+                let created = unsafe {
+                    wic.CreateBitmapScaler().ok().and_then(|scaler| {
+                        scaler
+                            .Initialize(
+                                &wic_src,
+                                target_px_w,
+                                target_px_h,
+                                WICBitmapInterpolationModeFant,
+                            )
+                            .ok()?;
+                        let props = D2D1_BITMAP_PROPERTIES {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: dpi,
+                            dpiY: dpi,
+                        };
+                        self.rt
+                            .CreateBitmapFromWicBitmap(&scaler, Some(&props))
+                            .ok()
+                    })
+                };
+                if let Some(ref bmp) = created
+                    && let Some(entry) = self.bitmaps.get_mut(key)
+                {
+                    if entry.scaled.len() >= 8 {
+                        entry.scaled.clear();
+                    }
+                    entry.scaled.insert(cache_key, bmp.clone());
+                }
+                created
+            } else {
+                None
+            };
+            if let Some(hq) = hq_bmp {
+                (hq, 1.0, 1.0)
+            } else {
+                let Some(entry) = self.bitmaps.get(key) else {
+                    return false;
+                };
+                (entry.bitmap.clone(), final_w / src_w, final_h / src_h)
+            }
+        } else {
+            let Some(entry) = self.bitmaps.get(key) else {
+                return false;
+            };
+            (entry.bitmap.clone(), final_w / src_w, final_h / src_h)
+        };
+        let ox = snap(sx_pos + (sw - final_w) * 0.5);
+        let oy = snap(sy_pos + (sh - final_h) * 0.5);
 
         unsafe {
             if radius <= 0.5 {
                 let dest = D2D_RECT_F {
                     left: ox,
                     top: oy,
-                    right: ox + draw_w,
-                    bottom: oy + draw_h,
+                    right: ox + final_w,
+                    bottom: oy + final_h,
                 };
                 let interp = if nearest {
                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                 } else {
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
                 };
-                self.push_clip(x, y, w, h);
-                self.rt
-                    .DrawBitmap(&entry.bitmap, Some(&dest), 1.0, interp, None);
+                self.push_clip(sx_pos, sy_pos, sw, sh);
+                self.rt.DrawBitmap(&bmp, Some(&dest), 1.0, interp, None);
                 self.pop_clip();
                 return true;
             }
-            let Ok(brush) = self.rt.CreateBitmapBrush(Some(&entry.bitmap), None, None) else {
+            let Ok(brush) = self.rt.CreateBitmapBrush(Some(&bmp), None, None) else {
                 return false;
             };
             if nearest {
@@ -636,19 +735,19 @@ impl D2dRenderer {
                 brush.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             }
             brush.SetTransform(&Matrix3x2 {
-                M11: scale,
+                M11: brush_scale_x,
                 M12: 0.0,
                 M21: 0.0,
-                M22: scale,
+                M22: brush_scale_y,
                 M31: ox,
                 M32: oy,
             });
             let rrect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
+                    left: sx_pos,
+                    top: sy_pos,
+                    right: sx_pos + sw,
+                    bottom: sy_pos + sh,
                 },
                 radiusX: radius,
                 radiusY: radius,

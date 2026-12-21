@@ -290,6 +290,7 @@ pub struct Model {
     pub backdrop_active: bool,
     pub transparency: u8,
     pub scroll_y: f32,
+    pub scroll_target_y: f32,
     pub max_scroll: f32,
     // Transfer & filter state
     pub transfer_filter: TransferFilter,
@@ -389,6 +390,7 @@ impl Model {
             backdrop_active: false,
             transparency,
             scroll_y: 0.0,
+            scroll_target_y: 0.0,
             max_scroll: 0.0,
             transfer_filter: TransferFilter::All,
             transfer_search: TextInput::new(""),
@@ -600,6 +602,61 @@ impl Model {
             .collect()
     }
 
+    pub fn reset_scroll(&mut self) {
+        self.scroll_y = 0.0;
+        self.scroll_target_y = 0.0;
+    }
+
+    pub fn set_scroll_immediate(&mut self, y: f32) {
+        let clamped = y.clamp(0.0, self.max_scroll.max(0.0));
+        self.scroll_y = clamped;
+        self.scroll_target_y = clamped;
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        let max = self.max_scroll.max(0.0);
+        if self.scroll_y > max {
+            self.scroll_y = max;
+        }
+        if self.scroll_target_y > max {
+            self.scroll_target_y = max;
+        }
+    }
+
+    /// Queue a mouse-wheel delta (in standard Win32 120-unit wheel ticks) for smooth scrolling.
+    pub fn queue_wheel_scroll(&mut self, wheel_delta: f32, animating: bool) -> bool {
+        if self.max_scroll <= 0.0 || wheel_delta == 0.0 {
+            return false;
+        }
+        if !animating {
+            self.scroll_target_y = self.scroll_y;
+        }
+        let step = -(wheel_delta / 120.0) * 96.0;
+        let mut next = (self.scroll_target_y + step).clamp(0.0, self.max_scroll);
+        if wheel_delta.abs() >= 120.0 {
+            next = next.round().clamp(0.0, self.max_scroll);
+        }
+        let changed =
+            (next - self.scroll_y).abs() > 0.1 || (next - self.scroll_target_y).abs() > 0.1;
+        self.scroll_target_y = next;
+        changed
+    }
+
+    /// Advance smooth scroll toward `scroll_target_y` using frame-rate-independent ease-out.
+    pub fn step_smooth_scroll(&mut self, dt_secs: f32) -> bool {
+        let max = self.max_scroll.max(0.0);
+        self.scroll_target_y = self.scroll_target_y.clamp(0.0, max);
+        let diff = self.scroll_target_y - self.scroll_y;
+        if diff.abs() < 0.35 {
+            self.scroll_y = self.scroll_target_y;
+            return false;
+        }
+        let dt = dt_secs.clamp(0.004, 0.05);
+        let alpha = 1.0 - (-18.0 * dt).exp();
+        self.scroll_y = (self.scroll_y + diff * alpha).clamp(0.0, max);
+        (self.scroll_target_y - self.scroll_y).abs() >= 0.35
+    }
+
     pub fn is_ringing(&self, peer_id: &str) -> bool {
         self.ringing_peers
             .get(peer_id)
@@ -612,7 +669,7 @@ impl Model {
         self.sync_settings_from_snap();
         self.palette_open = false;
         self.confirm = None;
-        self.scroll_y = 0.0;
+        self.reset_scroll();
         match scene {
             "transfers" => self.page = Page::Transfers,
             "notifications" => self.page = Page::Notifications,
@@ -858,5 +915,29 @@ mod tests {
         assert!(model.is_sidebar_collapsed(1040.0));
         model.toggle_sidebar(1040.0);
         assert!(!model.is_sidebar_collapsed(1040.0));
+    }
+
+    #[test]
+    fn smooth_wheel_scroll_converges_monotonically_without_overshoot() {
+        let mut model = Model::init(None);
+        model.max_scroll = 500.0;
+        assert!(model.queue_wheel_scroll(-120.0, false));
+        assert_eq!(model.scroll_target_y, 96.0);
+        assert!(model.queue_wheel_scroll(-120.0, true));
+        assert_eq!(model.scroll_target_y, 192.0);
+        let mut prev = 0.0;
+        let mut steps = 0;
+        while model.step_smooth_scroll(0.016) {
+            assert!(model.scroll_y >= prev);
+            assert!(model.scroll_y <= 192.0);
+            prev = model.scroll_y;
+            steps += 1;
+            assert!(steps < 120);
+        }
+        assert_eq!(model.scroll_y, 192.0);
+        assert!(steps >= 6);
+        model.reset_scroll();
+        assert_eq!(model.scroll_y, 0.0);
+        assert_eq!(model.scroll_target_y, 0.0);
     }
 }

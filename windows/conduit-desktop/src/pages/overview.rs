@@ -554,19 +554,19 @@ fn draw_recent_notifications_panel(
 
         let key = format!("notif:{}", n.package);
         let ix = x + 16.0;
-        let iy = ry + (row_h - 28.0) * 0.5;
+        let iy = ry + (row_h - 32.0) * 0.5;
         if !ctx
             .r
-            .draw_image_rounded(&key, ix, iy, 28.0, 28.0, 7.0, true, false)
+            .draw_image_rounded(&key, ix, iy, 32.0, 32.0, 8.0, true, false)
         {
             ctx.r
-                .fill_rounded_rect(ix, iy, 28.0, 28.0, 7.0, ctx.paint.card_secondary);
+                .fill_rounded_rect(ix, iy, 32.0, 32.0, 8.0, ctx.paint.card_secondary);
             ctx.r
-                .draw_icon(&icons::BELL, ix + 6.5, iy + 6.5, 15.0, ctx.paint.subdued);
+                .draw_icon(&icons::BELL, ix + 8.0, iy + 8.0, 16.0, ctx.paint.subdued);
         }
 
-        let tx = ix + 38.0;
-        let tw = (w - 68.0).max(60.0);
+        let tx = ix + 42.0;
+        let tw = (w - 72.0).max(60.0);
         let title = if n.title.is_empty() { &n.app } else { &n.title };
         ctx.r.draw_text(
             title,

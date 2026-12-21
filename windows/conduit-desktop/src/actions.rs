@@ -142,7 +142,7 @@ pub fn dispatch(
         Action::Nav(page) => {
             if model.page != page {
                 model.page = page;
-                model.scroll_y = 0.0;
+                model.reset_scroll();
                 model.focused = None;
             }
         }
@@ -292,7 +292,7 @@ pub fn dispatch(
         }
         Action::SetTransferFilter(f) => {
             model.transfer_filter = f;
-            model.scroll_y = 0.0;
+            model.reset_scroll();
         }
         Action::PauseTransfer(id) => {
             spawn_bridge_task(
@@ -448,7 +448,7 @@ pub fn dispatch(
         },
         Action::SetClipboardFilter(f) => {
             model.clipboard_filter = f;
-            model.scroll_y = 0.0;
+            model.reset_scroll();
         }
         Action::RemoveClipboardItem(id) => {
             spawn_bridge_task(
@@ -827,7 +827,7 @@ fn dispatch_palette_action(
         PaletteAction::Navigate(key) => {
             if let Some(p) = Page::from_key(key) {
                 model.page = p;
-                model.scroll_y = 0.0;
+                model.reset_scroll();
             }
         }
         PaletteAction::OpenStudio(key) => {

@@ -90,6 +90,7 @@ mod app {
     const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
     const WM_APP_DROP_FILES: u32 = WM_APP + 3;
     const TIMER_TICK_ID: usize = 101;
+    const TIMER_SCROLL_ID: usize = 102;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_ROUND: i32 = 2;
     const CLASS_NAME: &str = "ConduitDesktopWindow";
@@ -200,6 +201,8 @@ mod app {
         last_tooltip_drawn: Option<(RectF, String)>,
         scrollbar_hovered: bool,
         scrollbar_dragging: bool,
+        scroll_anim_active: bool,
+        scroll_last_tick: Instant,
         caret_visible: bool,
         started_at: Instant,
         last_blink: Instant,
@@ -276,6 +279,25 @@ mod app {
         fn request_redraw(&self) {
             unsafe {
                 InvalidateRect(self.hwnd, std::ptr::null(), 0);
+            }
+        }
+
+        fn start_scroll_anim(&mut self) {
+            if !self.scroll_anim_active {
+                self.scroll_anim_active = true;
+                self.scroll_last_tick = Instant::now();
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_SCROLL_ID, 10, None);
+                }
+            }
+        }
+
+        fn stop_scroll_anim(&mut self) {
+            if self.scroll_anim_active {
+                self.scroll_anim_active = false;
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_SCROLL_ID);
+                }
             }
         }
 
@@ -409,8 +431,9 @@ mod app {
 
             let max_scroll = (content_h - viewport.h).max(0.0);
             self.model.max_scroll = max_scroll;
-            if self.model.scroll_y > max_scroll {
-                self.model.scroll_y = max_scroll;
+            self.model.clamp_scroll();
+            if max_scroll <= 0.0 {
+                self.stop_scroll_anim();
             }
             if max_scroll > 1.0 {
                 self.scrollbar_track = Some(RectF::new(
@@ -526,7 +549,9 @@ mod app {
                 return;
             };
             let frac = ((dip_y - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
-            self.model.scroll_y = (frac * self.model.max_scroll).clamp(0.0, self.model.max_scroll);
+            self.stop_scroll_anim();
+            self.model
+                .set_scroll_immediate(frac * self.model.max_scroll);
             self.request_redraw();
         }
 
@@ -958,10 +983,14 @@ mod app {
                         if app.model.max_scroll > 0.0
                             && !app.model.palette_open
                             && app.model.confirm.is_none()
+                            && app.model.queue_wheel_scroll(delta, app.scroll_anim_active)
                         {
-                            let step = -(delta / 120.0) * 64.0;
-                            app.model.scroll_y =
-                                (app.model.scroll_y + step).clamp(0.0, app.model.max_scroll);
+                            let was_animating = app.scroll_anim_active;
+                            app.start_scroll_anim();
+                            if !was_animating && !app.model.step_smooth_scroll(0.012) {
+                                app.stop_scroll_anim();
+                            }
+                            app.sync_hover_from_mouse();
                             app.request_redraw();
                         }
                     }
@@ -1072,6 +1101,18 @@ mod app {
                             }
                         }
                     });
+                } else if wp == TIMER_SCROLL_ID {
+                    APP.with(|cell| {
+                        if let Some(app) = cell.borrow_mut().as_mut() {
+                            let dt = app.scroll_last_tick.elapsed().as_secs_f32();
+                            app.scroll_last_tick = Instant::now();
+                            if !app.model.step_smooth_scroll(dt) {
+                                app.stop_scroll_anim();
+                            }
+                            app.sync_hover_from_mouse();
+                            app.request_redraw();
+                        }
+                    });
                 }
                 0
             }
@@ -1168,6 +1209,7 @@ mod app {
             },
             WM_CLOSE => unsafe {
                 KillTimer(hwnd, TIMER_TICK_ID);
+                KillTimer(hwnd, TIMER_SCROLL_ID);
                 DestroyWindow(hwnd);
                 PostQuitMessage(0);
                 0
@@ -1368,6 +1410,8 @@ mod app {
             last_tooltip_drawn: None,
             scrollbar_hovered: false,
             scrollbar_dragging: false,
+            scroll_anim_active: false,
+            scroll_last_tick: Instant::now(),
             caret_visible: true,
             started_at: t_start,
             last_blink: Instant::now(),
