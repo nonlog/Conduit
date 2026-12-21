@@ -129,14 +129,50 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     cur_y - start_y
 }
 
+fn draw_wrapped_header_text(
+    ctx: &mut DrawCtx<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    title: &str,
+    subtitle: &str,
+) {
+    ctx.r.draw_text(
+        title,
+        x,
+        y + 8.0,
+        w,
+        20.0,
+        13.5,
+        600,
+        ctx.paint.text,
+        TextAlign::Left,
+        VAlign::Center,
+        false,
+    );
+    ctx.r.draw_text(
+        subtitle,
+        x,
+        y + 30.0,
+        w,
+        (h - 34.0).max(20.0),
+        12.0,
+        400,
+        ctx.paint.subdued,
+        TextAlign::Left,
+        VAlign::Top,
+        true,
+    );
+}
+
 fn draw_audio_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32 {
-    let h = 68.0;
+    let h = 76.0;
     ui::draw_grouped_surface(ctx.r, &ctx.paint, RectF::new(x, y, w, h));
     ctx.r
-        .draw_icon(&icons::VOLUME_2, x + 16.0, y + 26.0, 16.0, ctx.paint.accent);
-    ui::draw_settings_row_text(
-        ctx.r,
-        &ctx.paint,
+        .draw_icon(&icons::VOLUME_2, x + 16.0, y + 30.0, 16.0, ctx.paint.accent);
+    draw_wrapped_header_text(
+        ctx,
         x + 46.0,
         y + 4.0,
         (w - 148.0).max(120.0),
@@ -146,7 +182,7 @@ fn draw_audio_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) 
     );
     let linked = model.snap.connection.linked;
     ctx.icon_button(
-        RectF::new(x + w - 88.0, y + 18.0, 32.0, 32.0),
+        RectF::new(x + w - 88.0, y + 22.0, 32.0, 32.0),
         &icons::PLAY,
         &ui::t("Start audio stream"),
         ButtonStyle::Accent,
@@ -154,7 +190,7 @@ fn draw_audio_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) 
         !linked,
     );
     ctx.icon_button(
-        RectF::new(x + w - 48.0, y + 18.0, 32.0, 32.0),
+        RectF::new(x + w - 48.0, y + 22.0, 32.0, 32.0),
         &icons::SQUARE,
         &ui::t("Stop stream"),
         ButtonStyle::Standard,
@@ -308,18 +344,17 @@ fn draw_control_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32
 }
 
 fn draw_camera_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32 {
-    let h = 68.0;
+    let h = 76.0;
     ui::draw_grouped_surface(ctx.r, &ctx.paint, RectF::new(x, y, w, h));
     ctx.r.draw_icon(
         &icons::CAMERA_STILL,
         x + 16.0,
-        y + 26.0,
+        y + 30.0,
         16.0,
         ctx.paint.accent,
     );
-    ui::draw_settings_row_text(
-        ctx.r,
-        &ctx.paint,
+    draw_wrapped_header_text(
+        ctx,
         x + 46.0,
         y + 4.0,
         (w - 148.0).max(120.0),
@@ -329,7 +364,7 @@ fn draw_camera_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32)
     );
     let linked = model.snap.connection.linked;
     ctx.icon_button(
-        RectF::new(x + w - 88.0, y + 18.0, 32.0, 32.0),
+        RectF::new(x + w - 88.0, y + 22.0, 32.0, 32.0),
         &icons::CAMERA_STILL,
         &ui::t("Snap photo"),
         ButtonStyle::Accent,
@@ -337,7 +372,7 @@ fn draw_camera_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32)
         !linked,
     );
     ctx.icon_button(
-        RectF::new(x + w - 48.0, y + 18.0, 32.0, 32.0),
+        RectF::new(x + w - 48.0, y + 22.0, 32.0, 32.0),
         &icons::SMARTPHONE,
         &ui::t("Phone screenshot"),
         ButtonStyle::Standard,
@@ -568,13 +603,12 @@ fn draw_elevated_tab(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f3
     } else {
         el.summary.clone()
     };
-    ui::draw_settings_row_text(
-        ctx.r,
-        &ctx.paint,
+    draw_wrapped_header_text(
+        ctx,
         x + 34.0,
-        cur_y + 6.0,
+        cur_y + 4.0,
         (w - 136.0).max(120.0),
-        head_h - 12.0,
+        head_h - 8.0,
         &title_line,
         &summary,
     );
