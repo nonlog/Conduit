@@ -195,6 +195,7 @@ pub enum Action {
     OpenReceivedFolder,
     OpenDataFolder,
     ToggleConnection,
+    ReconnectPeer(Option<String>),
     RingPhone(Option<String>, bool),
     // Transfers
     SetTransferFilter(TransferFilter),

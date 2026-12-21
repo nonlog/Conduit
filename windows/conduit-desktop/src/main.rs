@@ -430,8 +430,9 @@ mod app {
                 );
             }
 
-            // 3.5 Crisp floating tooltip for hovered icon-only buttons (when no modal overlay is active).
+            // 3.4 Floating toast & 3.5 hover tooltip (when no modal overlay is active).
             if !self.model.palette_open && self.model.confirm.is_none() && !self.model.drop_over {
+                pages::draw_notice_toast(&mut ctx, &self.model, w, h);
                 pages::draw_hover_tooltip(&mut ctx, w, h);
             }
 

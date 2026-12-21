@@ -422,25 +422,6 @@ pub fn draw_active_page(
     );
     y += 42.0;
 
-    if let Some(notice) = model.notice.as_ref() {
-        let bar = RectF::new(x, y, content_w, 36.0);
-        let tone = match notice.kind {
-            NoticeKind::Error => InfoTone::Error,
-            NoticeKind::Success => InfoTone::Success,
-            NoticeKind::Progress => InfoTone::Info,
-        };
-        ui::draw_info_bar(ctx.r, &ctx.paint, bar, tone, &notice.message);
-        ctx.icon_button(
-            RectF::new(bar.x + bar.w - 30.0, bar.y + 5.0, 26.0, 26.0),
-            &icons::CLOSE,
-            &ui::t("Dismiss"),
-            ButtonStyle::Ghost,
-            Action::DismissNotice,
-            false,
-        );
-        y += 44.0;
-    }
-
     if matches!(
         model.page,
         Page::Overview
@@ -466,6 +447,35 @@ pub fn draw_active_page(
     };
 
     (y - start_y) + body_h + 32.0
+}
+
+/// Non-layout-shifting floating toast in the bottom-right corner of the window.
+pub fn draw_notice_toast(ctx: &mut DrawCtx<'_>, model: &Model, w: f32, h: f32) {
+    let Some(notice) = model.notice.as_ref() else {
+        return;
+    };
+    let max_w = (w - 40.0).clamp(180.0, 400.0);
+    let (tw, _) = ctx.r.measure_text(&notice.message, max_w - 68.0, 12.5, 500, false);
+    let toast_w = (tw + 74.0).clamp(180.0, max_w);
+    let toast_h = 38.0;
+    let tx = (w - toast_w - 20.0).max(20.0);
+    let ty = (h - toast_h - 20.0).max(CAPTION_HEIGHT + 12.0);
+    let bar = RectF::new(tx, ty, toast_w, toast_h);
+    let tone = match notice.kind {
+        NoticeKind::Error => InfoTone::Error,
+        NoticeKind::Success => InfoTone::Success,
+        NoticeKind::Progress => InfoTone::Info,
+    };
+    let _ = ctx.push_hit(bar, Action::Noop);
+    ui::draw_toast(ctx.r, &ctx.paint, bar, tone, &notice.message);
+    ctx.icon_button(
+        RectF::new(bar.x + bar.w - 31.0, bar.y + 6.0, 26.0, 26.0),
+        &icons::CLOSE,
+        &ui::t("Dismiss"),
+        ButtonStyle::Ghost,
+        Action::DismissNotice,
+        false,
+    );
 }
 
 pub fn draw_confirm_dialog(ctx: &mut DrawCtx<'_>, kind: &ConfirmKind, w: f32, h: f32) {

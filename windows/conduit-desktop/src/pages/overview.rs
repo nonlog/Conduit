@@ -152,6 +152,10 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         ui::t("Not paired")
     };
     meta_parts.push(state_word);
+    let snap_matches_selected = selected.is_none_or(|p| {
+        model.snap.connection.device.is_empty() || model.snap.connection.device == p.name
+    });
+    let show_live_telemetry = linked && snap_matches_selected;
     let active_route = selected
         .map(|p| p.route.as_str())
         .filter(|r| !r.is_empty())
@@ -159,14 +163,14 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     if linked && !active_route.is_empty() {
         meta_parts.push(active_route.to_uppercase());
     }
-    if model.snap.battery.known {
+    if show_live_telemetry && model.snap.battery.known {
         let charge = if model.snap.battery.charging { "+" } else { "" };
         meta_parts.push(format!("{}%{charge}", model.snap.battery.level));
     }
-    if model.snap.usb_adb.reverse_active {
+    if show_live_telemetry && model.snap.usb_adb.reverse_active {
         meta_parts.push("USB".to_string());
     }
-    if model.snap.elevated.is_active() {
+    if show_live_telemetry && model.snap.elevated.is_active() {
         meta_parts.push(ui::t("Enhanced"));
     }
     let meta_line = meta_parts.join(" · ");
@@ -189,7 +193,9 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     );
 
     // Live media now-playing or subtle connection hint
-    let sub_line = if model.snap.phone_state.known && !model.snap.phone_state.media_title.is_empty()
+    let sub_line = if show_live_telemetry
+        && model.snap.phone_state.known
+        && !model.snap.phone_state.media_title.is_empty()
     {
         if model.snap.phone_state.media_artist.is_empty() {
             model.snap.phone_state.media_title.clone()
@@ -281,21 +287,39 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
             Action::RingPhone(model.selected_peer_id(), !ringing),
             !linked,
         ),
-        (
-            if paused { &icons::PLAY } else { &icons::PAUSE },
-            if paused {
-                ui::t("Resume sync")
-            } else {
-                ui::t("Pause sync")
-            },
-            if paused {
-                ButtonStyle::AccentGhost
-            } else {
-                ButtonStyle::Standard
-            },
-            Action::ToggleConnection,
-            !paired,
-        ),
+        if paused {
+            (
+                &icons::PLAY,
+                ui::t("Resume sync"),
+                ButtonStyle::AccentGhost,
+                Action::ToggleConnection,
+                false,
+            )
+        } else if linked {
+            (
+                &icons::PAUSE,
+                ui::t("Pause sync"),
+                ButtonStyle::Standard,
+                Action::ToggleConnection,
+                false,
+            )
+        } else if paired {
+            (
+                &icons::REFRESH,
+                ui::t("Reconnect"),
+                ButtonStyle::Standard,
+                Action::ReconnectPeer(model.selected_peer_id()),
+                false,
+            )
+        } else {
+            (
+                &icons::PAUSE,
+                ui::t("Pause sync"),
+                ButtonStyle::Standard,
+                Action::ToggleConnection,
+                true,
+            )
+        },
         (
             &icons::QR_CODE,
             ui::t("Pairing"),

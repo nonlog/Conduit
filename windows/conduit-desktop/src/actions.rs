@@ -59,19 +59,12 @@ fn spawn_bridge_task<F, R>(
 {
     std::thread::spawn(move || {
         let notice = match task().into_bridge_result() {
-            Ok(out) => {
-                let text = if let Some(msg) = ok_msg {
-                    msg
-                } else if !out.trim().is_empty() {
-                    out.trim().to_owned()
-                } else {
-                    ui::t("Done")
-                };
-                Notice::new(text, NoticeKind::Success)
-            }
-            Err(err) => Notice::error(err),
+            Ok(_) => ok_msg.map(|text| Notice::new(text, NoticeKind::Success)),
+            Err(err) => Some(Notice::error(err)),
         };
-        notify_ui(hwnd_raw, &tx, WorkerMessage::Notice(notice));
+        if let Some(notice) = notice {
+            notify_ui(hwnd_raw, &tx, WorkerMessage::Notice(notice));
+        }
         let snap = bridge::snapshot();
         notify_ui(hwnd_raw, &tx, WorkerMessage::Snapshot(snap));
     });
@@ -157,13 +150,9 @@ pub fn dispatch(
             for peer in &mut model.snap.peers {
                 peer.selected = peer.id == id;
             }
-            model.set_notice_progress(ui::t("Switching target device..."));
-            spawn_bridge_task(
-                hwnd_raw,
-                tx.clone(),
-                Some(ui::t("Target device updated")),
-                move || bridge::daemon_command(&["peer", "select", &id]),
-            );
+            spawn_bridge_task(hwnd_raw, tx.clone(), None, move || {
+                bridge::daemon_command(&["peer", "select", &id])
+            });
         }
         Action::RefreshSnapshot => {
             let tx_c = tx.clone();
@@ -261,6 +250,19 @@ pub fn dispatch(
             spawn_bridge_task(hwnd_raw, tx.clone(), Some(msg), move || {
                 bridge::daemon_command(&["link", arg])
             });
+        }
+        Action::ReconnectPeer(peer_id) => {
+            spawn_bridge_task(
+                hwnd_raw,
+                tx.clone(),
+                Some(ui::t("Reconnect")),
+                move || match peer_id {
+                    Some(id) if !id.is_empty() => {
+                        bridge::daemon_command(&["peer", "connect", &id])
+                    }
+                    _ => bridge::daemon_command(&["link", "connect"]),
+                },
+            );
         }
         Action::RingPhone(peer_id, stop) => {
             let key = peer_id.clone().unwrap_or_else(|| "default".to_owned());
@@ -451,6 +453,9 @@ pub fn dispatch(
             );
         }
         Action::TogglePlugin(id, enable) => {
+            if let Some(plugin) = model.snap.plugins.iter_mut().find(|p| p.id == id) {
+                plugin.enabled = enable;
+            }
             let act = if enable { "enable" } else { "disable" };
             spawn_bridge_task(hwnd_raw, tx.clone(), None, move || {
                 bridge::plugin_action(act, &id)

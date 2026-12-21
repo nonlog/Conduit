@@ -315,13 +315,16 @@ fn button_palette(
     disabled: bool,
 ) -> (Rgba, Rgba, Rgba) {
     if disabled {
-        let bg = match style {
+        let (bg, border) = match style {
             ButtonStyle::Ghost | ButtonStyle::AccentGhost | ButtonStyle::DangerGhost => {
-                Rgba::TRANSPARENT
+                (Rgba::TRANSPARENT, Rgba::TRANSPARENT)
             }
-            _ => paint.control.alpha(0.35),
+            _ => (
+                paint.control.alpha(paint.control.a * 0.45),
+                paint.line.alpha(paint.line.a * 0.55),
+            ),
         };
-        return (bg, Rgba::TRANSPARENT, paint.faint.alpha(0.55));
+        return (bg, border, paint.faint.alpha(0.50));
     }
     match style {
         ButtonStyle::Accent => {
@@ -357,7 +360,7 @@ fn button_palette(
             } else {
                 paint.subdued
             };
-            (bg, paint.line.alpha(0.75), fg)
+            (bg, paint.line.alpha(paint.line.a * 0.75), fg)
         }
         ButtonStyle::Ghost => {
             let bg = if pressed {
@@ -749,28 +752,37 @@ pub fn draw_empty_state(
     }
 }
 
-pub fn draw_info_bar(
+pub fn draw_toast(
     r: &mut D2dRenderer,
     paint: &Paint,
     rect: RectF,
     tone: InfoTone,
     message: &str,
 ) {
-    let (bg, icon_color, icon) = match tone {
-        InfoTone::Info => (paint.card_secondary, paint.accent, &icons::INFO),
-        InfoTone::Success => (paint.green_bg, paint.green, &icons::CHECK),
-        InfoTone::Warning => (paint.amber_bg, paint.amber, &icons::ALERT_CIRCLE),
-        InfoTone::Error => (paint.danger_bg, paint.danger, &icons::ALERT_CIRCLE),
+    let (tint, icon_color, icon) = match tone {
+        InfoTone::Info => (paint.accent.alpha(0.10), paint.accent, &icons::INFO),
+        InfoTone::Success => (paint.green_bg.alpha(0.45), paint.green, &icons::CHECK),
+        InfoTone::Warning => (paint.amber_bg.alpha(0.45), paint.amber, &icons::ALERT_CIRCLE),
+        InfoTone::Error => (paint.danger_bg.alpha(0.45), paint.danger, &icons::ALERT_CIRCLE),
     };
-    r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0, bg);
+    r.fill_rounded_rect(
+        rect.x,
+        rect.y + 3.0,
+        rect.w,
+        rect.h,
+        9.0,
+        Rgba::BLACK.alpha(if paint.dark { 0.38 } else { 0.14 }),
+    );
+    r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 9.0, paint.dialog_bg);
+    r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 9.0, tint);
     r.stroke_rounded_rect(
         rect.x,
         rect.y,
         rect.w,
         rect.h,
-        8.0,
+        9.0,
         1.0,
-        icon_color.alpha(0.28),
+        icon_color.alpha(0.35),
     );
     r.draw_icon(
         icon,
@@ -783,7 +795,7 @@ pub fn draw_info_bar(
         message,
         rect.x + 34.0,
         rect.y,
-        (rect.w - 72.0).max(20.0),
+        (rect.w - 68.0).max(20.0),
         rect.h,
         12.5,
         500,
