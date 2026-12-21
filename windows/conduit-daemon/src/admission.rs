@@ -20,7 +20,7 @@ pub struct Negotiated {
     pub session: Session,
     pub remote_id: String,
     pub hello: pb::PairRequest,
-    pub buffered: VecDequepb::Envelope,
+    pub buffered: VecDeque<pb::Envelope>,
 }
 
 /// One generation for the currently admitted connection/pairing policy. Once a
@@ -72,7 +72,7 @@ pub async fn negotiate_with_checked<S, F>(
 ) -> Result<Negotiated>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: FnOnce(&str) -> Resultpb::PairRequest,
+    F: FnOnce(&str) -> Result<pb::PairRequest>,
 {
     let mut session = Session::handshake(stream, private_key, initiator).await?;
     let remote_id = wire::device_id(&session.peer_static);
@@ -119,7 +119,7 @@ pub async fn confirm_peer_accepted<S: AsyncRead + AsyncWrite + Unpin>(
         Ok::<(), anyhow::Error>(())
     })
     .await
-    .map_err(|| anyhow::anyhow!("peer did not confirm identity before session replacement"))?
+    .map_err(|_| anyhow::anyhow!("peer did not confirm identity before session replacement"))?
 }
 
 /// Inbound form: this side answers, and the hello does not depend on the peer's id. Kept as the
@@ -392,7 +392,7 @@ mod tests {
             assert!(session.recv(&mut client).await.is_err());
         });
         let res =
-            negotiate_with_checked(&mut server, &desktop.private, false, || bail!("unpaired"))
+            negotiate_with_checked(&mut server, &desktop.private, false, |_| bail!("unpaired"))
                 .await;
         assert!(res.is_err());
         drop(server);
