@@ -2330,7 +2330,7 @@ async fn run() -> Result<()> {
     let _ = history_task.await;
     plugin_manager.stop_all();
     drop(listener);
-    drop(_advert);
+    drop(advert);
     // Close channels and native message loops while the runtime is still alive,
     // rather than leaving their last Arc owners to run inside runtime teardown.
     drop(toasts);
