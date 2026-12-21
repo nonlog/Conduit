@@ -29,6 +29,7 @@ const RELOAD_COMMAND: &str = "\0reload\0";
 const PAIR_START_COMMAND: &str = "\0pair-start\0";
 const PAIR_CANCEL_COMMAND: &str = "\0pair-cancel\0";
 const PAIR_FORGET_COMMAND: &str = "\0pair-forget\0";
+const PAIR_REKEY_COMMAND: &str = "\0pair-rekey\0";
 const LINK_PAUSE_COMMAND: &str = "\0link-disconnect\0";
 const LINK_RESUME_COMMAND: &str = "\0link-connect\0";
 const PEER_CONNECT_COMMAND: &str = "\0peer-connect\0";
@@ -99,6 +100,8 @@ pub struct ReloadRequest {
 pub enum PairAction {
     Start,
     Cancel,
+    /// Rotates this computer's local Noise identity online without disturbing remote peers.
+    Rekey,
     /// `None` forgets every paired device; `Some(id)` forgets exactly one.
     Forget(Option<String>),
     Disconnect,
@@ -205,7 +208,7 @@ pub async fn serve(
     offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
     history: std::sync::Arc<crate::notification_history::History>,
     clipboard_history: crate::clipboard_history::ClipboardHistory,
-    fingerprint: String,
+    fingerprint: std::sync::Arc<std::sync::RwLock<String>>,
     dir: PathBuf,
 ) -> Result<()> {
     let clients = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
@@ -290,7 +293,7 @@ async fn handle(
     offline_queue: std::sync::Arc<crate::offline_queue::OfflineQueue>,
     history: std::sync::Arc<crate::notification_history::History>,
     clipboard_history: crate::clipboard_history::ClipboardHistory,
-    fingerprint: String,
+    fingerprint: std::sync::Arc<std::sync::RwLock<String>>,
     dir: PathBuf,
 ) -> Result<()> {
     let request = tokio::time::timeout(LOCAL_RESULT_TIMEOUT, read_request(&mut pipe))
@@ -462,11 +465,15 @@ async fn handle(
             let (target, path) = rest
                 .split_once('\0')
                 .context("localsend send needs <host:port> and <path>")?;
+            let current_fp = fingerprint
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
             crate::localsend::send_file_to_peer(
                 target.trim(),
                 Path::new(path),
                 &crate::advert::hostname(),
-                &fingerprint,
+                &current_fp,
             )
             .await
         }
@@ -777,6 +784,7 @@ fn trust_action(request: &str) -> Option<PairAction> {
     match request {
         PAIR_START_COMMAND => Some(PairAction::Start),
         PAIR_CANCEL_COMMAND => Some(PairAction::Cancel),
+        PAIR_REKEY_COMMAND => Some(PairAction::Rekey),
         LINK_PAUSE_COMMAND => Some(PairAction::Disconnect),
         LINK_RESUME_COMMAND => Some(PairAction::Connect),
         _ => {
@@ -1179,6 +1187,7 @@ pub async fn pair(action: PairAction) -> Result<()> {
     match action {
         PairAction::Start => simple_command(PAIR_START_COMMAND, what).await,
         PairAction::Cancel => simple_command(PAIR_CANCEL_COMMAND, what).await,
+        PairAction::Rekey => simple_command(PAIR_REKEY_COMMAND, what).await,
         PairAction::Forget(id) => match id {
             Some(id) => simple_command(&format!("{PAIR_FORGET_COMMAND}{id}"), what).await,
             None => simple_command(PAIR_FORGET_COMMAND, what).await,
@@ -1938,6 +1947,7 @@ mod tests {
     #[test]
     fn trust_commands_round_trip_with_and_without_a_device_id() {
         assert_eq!(trust_action(PAIR_START_COMMAND), Some(PairAction::Start));
+        assert_eq!(trust_action(PAIR_REKEY_COMMAND), Some(PairAction::Rekey));
         assert_eq!(trust_action(LINK_RESUME_COMMAND), Some(PairAction::Connect));
         assert_eq!(
             trust_action(PAIR_FORGET_COMMAND),

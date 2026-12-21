@@ -656,7 +656,12 @@ fn exact_zh(s: &str) -> Option<&'static str> {
             "开启 USB 调试并接入数据线，即可享受低延迟直连传输。"
         }
         "Refresh USB" => "刷新 USB 状态",
+        "Generate a new unique device ID for this PC without affecting other computers. Phones will need to pair with this PC again." => {
+            "为本机生成全新唯一设备 ID，不会影响其他电脑。手机需重新与本机配对。"
+        }
+        "PC identity reset" => "本机身份已重置",
         "Remove paired device and revoke trust" => "移除已配对设备并撤销双方信任",
+        "Reset this PC's identity" => "重置本机身份",
         "Resume sync" => "恢复同步",
         "Run diagnostics" => "运行诊断",
         "Run local connection & daemon diagnostics" => "检查本地连接、防火墙端口与后台服务状态",

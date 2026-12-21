@@ -759,7 +759,7 @@ async fn run() -> Result<()> {
             let dir = config_dir()?;
             std::fs::create_dir_all(&dir)?;
             let action = args.next().context(
-                "usage: conduit-daemon pair <status|start|cancel|forget [id]|rekey-imported --confirm>",
+                "usage: conduit-daemon pair <status|start|cancel|forget [id]|rekey|rekey-imported --confirm>",
             )?;
             let confirmation = args.next();
             if action == "rekey-imported" {
@@ -788,7 +788,7 @@ async fn run() -> Result<()> {
                 .filter(|_| action == "forget")
                 .map(|value| value.to_string_lossy().into_owned());
             if confirmation.is_some() && action != "forget" {
-                bail!("usage: conduit-daemon pair <status|start|cancel|forget|rekey-imported --confirm>");
+                bail!("usage: conduit-daemon pair <status|start|cancel|forget [id]|rekey|rekey-imported --confirm>");
             }
             match action.to_string_lossy().as_ref() {
                 "status" => {
@@ -873,7 +873,23 @@ async fn run() -> Result<()> {
                         println!("Paired devices updated; no daemon is currently running.");
                     }
                 },
-                _ => bail!("usage: conduit-daemon pair <status|start|cancel|forget [id]|rekey-imported --confirm>"),
+                "rekey" => match control::pair(control::PairAction::Rekey).await {
+                    Ok(()) => {
+                        let own = wire::load_or_create_identity(&dir.join("identity.bin"))?;
+                        println!("New desktop id: {}", wire::device_id(&own.public));
+                        println!("New fingerprint: {}", wire::fingerprint(&own.public));
+                    }
+                    Err(online_err) => {
+                        let _offline_guard = std::net::TcpListener::bind(("0.0.0.0", PORT))
+                            .with_context(|| {
+                                format!("online identity reset failed ({online_err:#})")
+                            })?;
+                        let repaired = pairing::repair_cloned_identity(&dir)?;
+                        println!("New desktop id: {}", repaired.new_device_id);
+                        println!("New fingerprint: {}", repaired.new_fingerprint);
+                    }
+                },
+                _ => bail!("usage: conduit-daemon pair <status|start|cancel|forget [id]|rekey|rekey-imported --confirm>"),
             }
             return Ok(());
         }
@@ -1446,7 +1462,8 @@ async fn run() -> Result<()> {
     let control_offline_queue = offline_queue.clone();
     let control_history = history.clone();
     let control_clipboard_history = clipboard_history.clone();
-    let control_fingerprint = fingerprint.clone();
+    let shared_fingerprint = Arc::new(std::sync::RwLock::new(fingerprint.clone()));
+    let control_fingerprint = shared_fingerprint.clone();
     let control_dir = dir.clone();
     let control_toasts = toasts.clone();
     let control_task = tokio::spawn(async move {
@@ -1570,51 +1587,71 @@ async fn run() -> Result<()> {
             );
         }};
     }
+    macro_rules! apply_rotated_identity {
+        ($fresh:expr, $reason:expr) => {{
+            let fresh = $fresh;
+            device_id = wire::device_id(&fresh.public);
+            fingerprint = wire::fingerprint(&fresh.public);
+            if let Ok(mut fp) = shared_fingerprint.write() {
+                *fp = fingerprint.clone();
+            }
+            local_iroh_id = conduit_iroh::derive_secret_key(&fresh.private)
+                .map(|k| conduit_iroh::endpoint_id_hex(&k.public()))
+                .unwrap_or_default();
+            identity = fresh;
+            advert.take();
+            match advert::Advert::start(PORT, &device_id, &fingerprint) {
+                Ok(next_advert) => {
+                    advert = Some(next_advert);
+                }
+                Err(e) => {
+                    warn!(error = %e, "restarting mDNS advert after identity rotation failed");
+                }
+            }
+            if localsend_handle.is_some() {
+                localsend_handle = None;
+                let receive_dir = config::Config::load(&dir).ok().and_then(|c| c.receive_dir);
+                if let Ok(dl) = file::downloads(receive_dir.as_deref()) {
+                    localsend_handle = Some(localsend::start(
+                        advert::hostname(),
+                        fingerprint.clone(),
+                        dir.clone(),
+                        dl,
+                        toasts.clone(),
+                    ));
+                }
+            }
+            if link_enabled {
+                for task in relay_tasks.drain(..) {
+                    task.abort();
+                    let _ = task.await;
+                }
+                let (tasks, rx) = start_relay_workers(
+                    &relay_endpoints,
+                    &device_id,
+                    relay_proxy.clone(),
+                    iroh_proxy.clone(),
+                    &identity.private,
+                    iroh_enabled,
+                    &iroh_relays,
+                );
+                relay_tasks = tasks;
+                relay_rx = rx;
+            }
+            info!(
+                reason = $reason,
+                new_id = %device_id,
+                new_fingerprint = %fingerprint,
+                "applied rotated local Noise identity"
+            );
+        }};
+    }
     macro_rules! rotate_unpaired_identity {
         ($reason:expr) => {{
             match pairing::rotate_identity_if_unpaired(&dir) {
-                Ok(Some(repaired)) => {
+                Ok(Some(_repaired)) => {
                     match wire::load_or_create_identity(&dir.join("identity.bin")) {
-                        Ok(fresh) => {
-                            device_id = wire::device_id(&fresh.public);
-                            fingerprint = wire::fingerprint(&fresh.public);
-                            local_iroh_id = conduit_iroh::derive_secret_key(&fresh.private)
-                                .map(|k| conduit_iroh::endpoint_id_hex(&k.public()))
-                                .unwrap_or_default();
-                            identity = fresh;
-                            advert.take();
-                            match advert::Advert::start(PORT, &device_id, &fingerprint) {
-                                Ok(next_advert) => {
-                                    advert = Some(next_advert);
-                                }
-                                Err(e) => {
-                                    warn!(error = %e, "restarting mDNS advert after identity rotation failed");
-                                }
-                            }
-                            if link_enabled {
-                                for task in relay_tasks.drain(..) {
-                                    task.abort();
-                                    let _ = task.await;
-                                }
-                                let (tasks, rx) = start_relay_workers(
-                                    &relay_endpoints,
-                                    &device_id,
-                                    relay_proxy.clone(),
-                                    iroh_proxy.clone(),
-                                    &identity.private,
-                                    iroh_enabled,
-                                    &iroh_relays,
-                                );
-                                relay_tasks = tasks;
-                                relay_rx = rx;
-                            }
-                            info!(
-                                reason = $reason,
-                                new_id = %repaired.new_device_id,
-                                new_fingerprint = %repaired.new_fingerprint,
-                                "automatically rotated local Noise identity while unpaired"
-                            );
-                        }
+                        Ok(fresh) => apply_rotated_identity!(fresh, $reason),
                         Err(e) => {
                             warn!(error = %e, reason = $reason, "reloading rotated Noise identity failed");
                         }
@@ -1623,6 +1660,30 @@ async fn run() -> Result<()> {
                 Ok(None) => {}
                 Err(e) => {
                     warn!(error = %e, reason = $reason, "automatic unpaired identity rotation failed");
+                }
+            }
+        }};
+    }
+    macro_rules! rekey_local_identity {
+        ($reason:expr) => {{
+            if desktop_status.transfers.has_active() {
+                Err("A transfer is active. Cancel it or wait for completion.".to_string())
+            } else {
+                stop_workers(&mut pairing_relay_tasks).await;
+                (pairing_relay_tasks, pairing_relay_rx) = empty_relay_workers();
+                // Drop local sessions without broadcasting remote Forget so another PC
+                // sharing the cloned identity stays paired on the phone.
+                stop_sessions(&mut active_sessions, None).await;
+                stop_dialers(&mut dialers);
+                match pairing::repair_cloned_identity(&dir) {
+                    Ok(_repaired) => match wire::load_or_create_identity(&dir.join("identity.bin")) {
+                        Ok(fresh) => {
+                            apply_rotated_identity!(fresh, $reason);
+                            Ok(())
+                        }
+                        Err(e) => Err(format!("reloading rotated Noise identity: {e:#}")),
+                    },
+                    Err(e) => Err(format!("{e:#}")),
                 }
             }
         }};
@@ -1858,10 +1919,37 @@ async fn run() -> Result<()> {
                         match enable_res {
                             Err(e) => Err(e),
                             Ok(()) => {
-                                if pairing::peers(&dir).is_empty() && !pairing::state(&dir).pairing {
+                                let rekey_res: std::result::Result<(), String> = if pairing::peers(&dir)
+                                    .is_empty()
+                                    && !pairing::state(&dir).pairing
+                                {
                                     rotate_unpaired_identity!("pair-start-unpaired");
-                                }
-                                match pairing::start(&dir) {
+                                    Ok(())
+                                } else if !pairing::state(&dir).pairing {
+                                    let own_nonce =
+                                        advert.as_ref().map(|a| a.instance_nonce().to_owned());
+                                    if let Some(conflict_host) = advert::detect_duplicate_lan_id(
+                                        &device_id,
+                                        own_nonce.as_deref(),
+                                        Duration::from_millis(900),
+                                    )
+                                    .await
+                                    {
+                                        warn!(
+                                            conflict_host = %conflict_host,
+                                            old_id = %device_id,
+                                            "another desktop on LAN shares this device_id; rotating local identity before pairing"
+                                        );
+                                        rekey_local_identity!("lan-duplicate-id-on-pair-start")
+                                    } else {
+                                        Ok(())
+                                    }
+                                } else {
+                                    Ok(())
+                                };
+                                match rekey_res {
+                                    Err(err) => Err(err),
+                                    Ok(()) => match pairing::start(&dir) {
                                     Ok(window) => {
                                         stop_workers(&mut pairing_relay_tasks).await;
                                         let (tasks, rx) = start_pairing_relay_workers(
@@ -1875,11 +1963,13 @@ async fn run() -> Result<()> {
                                         info!(code = %pairing::format_code(&window.code), "pairing Relay aliases parked");
                                         Ok(())
                                     }
-                                    Err(e) => Err(format!("{e:#}")),
+                                        Err(e) => Err(format!("{e:#}")),
+                                    },
                                 }
                             }
                         }
                     }
+                    control::PairAction::Rekey => rekey_local_identity!("manual-rekey"),
                     control::PairAction::Cancel => {
                         let result = pairing::cancel(&dir).map(|_| ()).map_err(|e| format!("{e:#}"));
                         if result.is_ok() {

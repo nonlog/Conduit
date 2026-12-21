@@ -214,6 +214,14 @@ pub fn dispatch(
                             move || bridge::daemon_command(&["pair", "forget", &id]),
                         );
                     }
+                    ConfirmKind::RekeyIdentity => {
+                        spawn_bridge_task(
+                            hwnd_raw,
+                            tx.clone(),
+                            Some(ui::t("PC identity reset")),
+                            || bridge::daemon_command(&["pair", "rekey"]),
+                        );
+                    }
                 }
             }
         }

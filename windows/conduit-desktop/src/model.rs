@@ -170,6 +170,7 @@ pub enum ConfirmKind {
     ClearLinks,
     ClearClipboard,
     UnpairPeer(String, String),
+    RekeyIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

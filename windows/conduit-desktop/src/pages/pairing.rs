@@ -122,7 +122,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     }
 
     let btn_y = cur_y + qr_card_h - 54.0;
-    if active {
+    let bw = if active {
         let label = ui::t("Stop pairing");
         let bw = ui::measure_button_width(ctx.r, &label, true);
         ctx.button(
@@ -133,6 +133,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
             Action::StopPairing,
             false,
         );
+        bw
     } else {
         let label = ui::t("Start pairing");
         let bw = ui::measure_button_width(ctx.r, &label, true);
@@ -144,7 +145,16 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
             Action::StartPairing,
             false,
         );
-    }
+        bw
+    };
+    ctx.icon_button(
+        RectF::new(ix + bw + 8.0, btn_y, 34.0, 34.0),
+        &icons::REFRESH,
+        &ui::t("Reset this PC's identity"),
+        ButtonStyle::Standard,
+        Action::RequestConfirm(ConfirmKind::RekeyIdentity),
+        false,
+    );
     cur_y += qr_card_h + 20.0;
 
     // 2. Paired devices (grouped surface, zero redundant status pills, pure icon-only row actions)

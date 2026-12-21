@@ -494,6 +494,13 @@ pub fn draw_confirm_dialog(ctx: &mut DrawCtx<'_>, kind: &ConfirmKind, w: f32, h:
             format!("{}: {name}", ui::t("Remove paired device and revoke trust")),
             ui::t("Unpair"),
         ),
+        ConfirmKind::RekeyIdentity => (
+            ui::t("Reset this PC's identity"),
+            ui::t(
+                "Generate a new unique device ID for this PC without affecting other computers. Phones will need to pair with this PC again.",
+            ),
+            ui::t("Reset"),
+        ),
         ConfirmKind::ClearTransfers => (
             ui::t("Clear transfers"),
             ui::t("Clear completed transfer history from the list?"),
