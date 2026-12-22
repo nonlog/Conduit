@@ -210,6 +210,7 @@ mod app {
         rx: Receiver<WorkerMessage>,
         _watcher: Option<RecommendedWatcher>,
         wallpaper_loaded: bool,
+        peer_wallpaper_stamps: BTreeMap<String, IconStamp>,
         qr_cached_code: String,
         notif_icon_stamps: BTreeMap<String, IconStamp>,
     }
@@ -312,11 +313,26 @@ mod app {
         }
 
         fn sync_images(&mut self) {
-            // 1. Phone wallpaper (cached once or refreshed when snapshot updates).
+            // 1. Legacy phone wallpaper (cached once or refreshed when snapshot updates).
             if !self.wallpaper_loaded {
                 if let Some(bytes) = bridge::wallpaper_bytes() {
                     if self.renderer.cache_image_bytes("wallpaper", &bytes) {
                         self.wallpaper_loaded = true;
+                    }
+                }
+            }
+            // 1b. Per-peer wallpaper previews (phones and paired desktops).
+            for peer in self.model.snap.peers.iter().take(32) {
+                let Some(stamp) = bridge::peer_wallpaper_stamp(&peer.id) else {
+                    continue;
+                };
+                if self.peer_wallpaper_stamps.get(&peer.id) != Some(&stamp) {
+                    if let Some(bytes) = bridge::peer_wallpaper_bytes(&peer.id) {
+                        let mut key = String::from("peer_wp_");
+                        key.push_str(&peer.id);
+                        if self.renderer.cache_image_bytes(&key, &bytes) {
+                            self.peer_wallpaper_stamps.insert(peer.id.clone(), stamp);
+                        }
                     }
                 }
             }
@@ -1255,6 +1271,9 @@ mod app {
         })
         .ok()?;
         let _w = watcher.watch(&dir, RecursiveMode::NonRecursive);
+        let wp_dir = dir.join("wallpapers");
+        let _mk_wp = std::fs::create_dir_all(&wp_dir);
+        let _w_wp = watcher.watch(&wp_dir, RecursiveMode::NonRecursive);
         Some(watcher)
     }
 
@@ -1425,6 +1444,7 @@ mod app {
             rx,
             _watcher: watcher,
             wallpaper_loaded: false,
+            peer_wallpaper_stamps: BTreeMap::new(),
             qr_cached_code: String::new(),
             notif_icon_stamps: BTreeMap::new(),
         };

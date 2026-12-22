@@ -2863,6 +2863,12 @@ async fn serve(
         Duration::from_secs(6),
     );
     relay_lan_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wallpaper_watch = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+    );
+    wallpaper_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_sent_wallpaper_stamp: Option<wallpaper::LocalStamp> = None;
 
     if !peer_hello.capabilities.is_empty() || !peer_hello.elevated_mode.is_empty() {
         let synth = pb::CapabilityManifest {
@@ -2885,6 +2891,28 @@ async fn serve(
         .is_ok()
     {
         metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Share local desktop wallpaper thumbnail with paired desktop peers when changed.
+    if !phone {
+        let peer_wp_hash = peer_hello.wallpaper_hash.clone();
+        if let Ok(Some((preview, stamp))) =
+            tokio::task::spawn_blocking(wallpaper::build_local_preview).await
+        {
+            last_sent_wallpaper_stamp = Some(stamp);
+            if preview.sha256 != peer_wp_hash
+                && session
+                    .send(
+                        &mut stream,
+                        pb::Kind::WallpaperPreview,
+                        &preview.encode_to_vec(),
+                    )
+                    .await
+                    .is_ok()
+            {
+                metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     // Event-driven flush of offline-queued items for this peer immediately on connect.
@@ -3601,6 +3629,28 @@ async fn serve(
                 }
                 continue;
             }
+            _ = wallpaper_watch.tick(), if !phone && !heartbeat.awaiting_pong() && control_ready => {
+                let next_stamp = tokio::task::spawn_blocking(wallpaper::local_stamp)
+                    .await
+                    .ok()
+                    .flatten();
+                if next_stamp.is_some() && next_stamp != last_sent_wallpaper_stamp {
+                    if let Ok(Some((preview, stamp))) =
+                        tokio::task::spawn_blocking(wallpaper::build_local_preview).await
+                    {
+                        last_sent_wallpaper_stamp = Some(stamp);
+                        session
+                            .send(
+                                &mut stream,
+                                pb::Kind::WallpaperPreview,
+                                &preview.encode_to_vec(),
+                            )
+                            .await?;
+                        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                continue;
+            }
         }
         };
         metrics.frames_in.fetch_add(1, Ordering::Relaxed);
@@ -3729,20 +3779,29 @@ async fn serve(
                     }
                 }
             }
-            pb::Kind::WallpaperPreview if !phone => {
-                warn!("wallpaper preview from a non-phone peer dropped");
-            }
             pb::Kind::WallpaperPreview => {
                 match pb::WallpaperPreview::decode(&envelope.payload[..]) {
-                    Ok(preview) => match wallpaper::store(data_dir, &preview) {
-                        Ok(true) => info!(
-                            bytes = preview.jpeg.len(),
-                            "phone wallpaper preview updated"
-                        ),
-                        Ok(false) => {}
-                        Err(e) => warn!(error = %e, "refused phone wallpaper preview"),
-                    },
-                    Err(e) => warn!(error = %e, "malformed phone wallpaper preview dropped"),
+                    Ok(preview) => {
+                        let per_peer = wallpaper::store_for_peer(data_dir, &remote_id, &preview);
+                        let legacy = if phone {
+                            wallpaper::store(data_dir, &preview)
+                        } else {
+                            Ok(false)
+                        };
+                        match (per_peer, legacy) {
+                            (Ok(true), _) | (_, Ok(true)) => info!(
+                                bytes = preview.jpeg.len(),
+                                peer = %remote_id,
+                                phone,
+                                "wallpaper preview updated"
+                            ),
+                            (Ok(false), Ok(false)) => {}
+                            (Err(e), _) | (_, Err(e)) => {
+                                warn!(error = %e, "refused wallpaper preview")
+                            }
+                        }
+                    }
+                    Err(e) => warn!(error = %e, "malformed wallpaper preview dropped"),
                 }
             }
             pb::Kind::SharedUrl => {
@@ -4771,7 +4830,7 @@ fn inbound_hello(
         device_name: advert::hostname(),
         static_pub: Vec::new(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        wallpaper_hash: wallpaper::cached_hash(dir),
+        wallpaper_hash: wallpaper::cached_hash_for_peer_or_legacy(dir, remote_id),
         pairing: state.pairing,
         transfer_protocol: 2,
         device_kind: pb::DeviceKind::Desktop as i32,

@@ -15,7 +15,7 @@ use std::future::{Future, IntoFuture};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use windows::core::GUID;
-use windows::Graphics::Imaging::{BitmapDecoder, BitmapEncoder};
+use windows::Graphics::Imaging::{BitmapDecoder, BitmapEncoder, BitmapInterpolationMode};
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 
@@ -190,6 +190,59 @@ pub fn to_png(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     recode(bytes, BitmapEncoder::PngEncoderId()?)
         .map(std::borrow::Cow::Owned)
         .context("re-encoding a received image as PNG")
+}
+
+/// Aspect-preserving dimensions capped to `max_edge` without upscaling.
+fn fit_within(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_edge == 0 {
+        return (width.max(1), height.max(1));
+    }
+    let longest = width.max(height);
+    if longest <= max_edge {
+        return (width, height);
+    }
+    let scale = max_edge as f64 / longest as f64;
+    (
+        ((width as f64 * scale).round() as u32).max(1),
+        ((height as f64 * scale).round() as u32).max(1),
+    )
+}
+
+/// Downscales any Windows-decodable wallpaper image to a bounded JPEG thumbnail.
+pub fn wallpaper_thumbnail_jpeg(bytes: &[u8], max_edge: u32, max_bytes: usize) -> Result<Vec<u8>> {
+    ensure_mta();
+    let source = stream_of(bytes)?;
+    let decoder = block_on(BitmapDecoder::CreateAsync(&source)?)?;
+    let orig_w = decoder.PixelWidth()?;
+    let orig_h = decoder.PixelHeight()?;
+    let frame = block_on(decoder.GetSoftwareBitmapAsync()?)?;
+    let encoder_id = BitmapEncoder::JpegEncoderId()?;
+
+    let mut last_err = None;
+    for edge in [max_edge, 440, 360, 280, 220, 160] {
+        let (tw, th) = fit_within(orig_w, orig_h, edge.min(max_edge));
+        let target = InMemoryRandomAccessStream::new()?;
+        let sink = block_on(BitmapEncoder::CreateAsync(encoder_id, &target)?)?;
+        sink.SetSoftwareBitmap(&frame)?;
+        if tw < orig_w || th < orig_h {
+            let transform = sink.BitmapTransform()?;
+            transform.SetScaledWidth(tw)?;
+            transform.SetScaledHeight(th)?;
+            transform.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
+        }
+        block_on(sink.FlushAsync()?)?;
+        match drain(&target) {
+            Ok(jpeg) if jpeg.len() <= max_bytes => return Ok(jpeg),
+            Ok(jpeg) => {
+                last_err = Some(anyhow!(
+                    "wallpaper thumbnail at {tw}x{th} is {} B",
+                    jpeg.len()
+                ));
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("could not encode wallpaper thumbnail")))
 }
 
 /// 32 KiB. A 64 KiB chunk plus its protobuf framing overflows the 65519-byte Noise

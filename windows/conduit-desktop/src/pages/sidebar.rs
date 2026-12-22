@@ -130,7 +130,6 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, window_w: f32, window_h: f32) 
 
     // Primary navigation items
     let mut y = 92.0;
-    let notif_count = model.snap.notifications.len();
     let active_transfers = model
         .snap
         .transfers
@@ -139,7 +138,6 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, window_w: f32, window_h: f32) 
         .count();
     for (page, icon) in MAIN_NAV {
         let badge = match page {
-            Page::Notifications if notif_count > 0 => Some(notif_count),
             Page::Transfers if active_transfers > 0 => Some(active_transfers),
             _ => None,
         };

@@ -31,6 +31,16 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
 
     let selected = model.selected_peer();
     let selected_is_desktop = selected.is_some_and(crate::bridge::PeerDevice::is_desktop);
+    let peer_wp_key = selected
+        .map(|p| {
+            let mut key = String::from("peer_wp_");
+            key.push_str(&p.id);
+            key
+        })
+        .filter(|k| ctx.r.has_image(k));
+    let wp_key: Option<&str> = peer_wp_key
+        .as_deref()
+        .or_else(|| (!selected_is_desktop && ctx.r.has_image("wallpaper")).then_some("wallpaper"));
     let bezel_col = if ctx.paint.dark {
         crate::theme::Rgba::from_rgb(0x0b0d11)
     } else {
@@ -50,15 +60,20 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         let scr_y = mon_y + 4.0;
         let scr_w = mon_w - 8.0;
         let scr_h = mon_h - 8.0;
-        ctx.r
-            .fill_rounded_rect(scr_x, scr_y, scr_w, scr_h, 6.5, ctx.paint.card_secondary);
-        ctx.r.draw_icon(
-            &icons::MONITOR,
-            scr_x + (scr_w - 26.0) * 0.5,
-            scr_y + (scr_h - 26.0) * 0.5,
-            26.0,
-            ctx.paint.accent,
-        );
+        if !wp_key.is_some_and(|key| {
+            ctx.r
+                .draw_image_rounded(key, scr_x, scr_y, scr_w, scr_h, 6.5, true, false)
+        }) {
+            ctx.r
+                .fill_rounded_rect(scr_x, scr_y, scr_w, scr_h, 6.5, ctx.paint.card_secondary);
+            ctx.r.draw_icon(
+                &icons::MONITOR,
+                scr_x + (scr_w - 26.0) * 0.5,
+                scr_y + (scr_h - 26.0) * 0.5,
+                26.0,
+                ctx.paint.accent,
+            );
+        }
         let neck_w = 14.0;
         let neck_h = 12.0;
         ctx.r.fill_rect(
@@ -92,10 +107,10 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         let scr_y = phone_y + 3.5;
         let scr_w = phone_w - 7.0;
         let scr_h = phone_h - 7.0;
-        if !ctx
-            .r
-            .draw_image_rounded("wallpaper", scr_x, scr_y, scr_w, scr_h, 10.5, true, false)
-        {
+        if !wp_key.is_some_and(|key| {
+            ctx.r
+                .draw_image_rounded(key, scr_x, scr_y, scr_w, scr_h, 10.5, true, false)
+        }) {
             ctx.r
                 .fill_rounded_rect(scr_x, scr_y, scr_w, scr_h, 10.5, ctx.paint.card_secondary);
             ctx.r.draw_icon(

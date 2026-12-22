@@ -334,8 +334,37 @@ pub const OBSERVED_FILES: &[&str] = &[
 ];
 
 pub fn wallpaper_bytes() -> Option<Vec<u8>> {
-    let path = data_dir().join("wallpaper.jpg");
-    let len = fs::metadata(&path).ok()?.len();
+    read_jpeg_file(&data_dir().join("wallpaper.jpg"))
+}
+
+pub fn peer_wallpaper_name(peer_id: &str) -> String {
+    Sha256::digest(peer_id.as_bytes())[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        + ".jpg"
+}
+
+pub fn peer_wallpaper_stamp(peer_id: &str) -> Option<IconStamp> {
+    if peer_id.is_empty() || peer_id.len() > 256 {
+        return None;
+    }
+    let metadata = fs::metadata(data_dir().join("wallpapers").join(peer_wallpaper_name(peer_id))).ok()?;
+    (metadata.is_file() && metadata.len() > 0 && metadata.len() <= 1024 * 1024).then_some(IconStamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+pub fn peer_wallpaper_bytes(peer_id: &str) -> Option<Vec<u8>> {
+    if peer_id.is_empty() || peer_id.len() > 256 {
+        return None;
+    }
+    read_jpeg_file(&data_dir().join("wallpapers").join(peer_wallpaper_name(peer_id)))
+}
+
+fn read_jpeg_file(path: &Path) -> Option<Vec<u8>> {
+    let len = fs::metadata(path).ok()?.len();
     if len == 0 || len > 1024 * 1024 {
         return None;
     }
