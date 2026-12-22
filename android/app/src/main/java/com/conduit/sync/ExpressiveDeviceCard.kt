@@ -19,13 +19,19 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -79,6 +85,7 @@ internal fun ExpressiveDeviceCard(
     onSendFiles: () -> Unit,
     onSendPhoto: () -> Unit,
     devices: List<ConnectedDevice> = emptyList(),
+    onSelectDevice: (String) -> Unit = {},
 ) {
     val c = MaterialTheme.colorScheme
     val view = LocalView.current
@@ -162,64 +169,169 @@ internal fun ExpressiveDeviceCard(
                         )
                         StatusPill(stateLabel, active = linked || connecting, showDot = !connecting, loading = connecting)
                     }
+                    val canSwipe = devices.size > 1
+                    val pagerState = if (canSwipe) {
+                        val initialIndex = devices.indexOfFirst { it.id == pairedDeviceId }.coerceAtLeast(0)
+                        rememberPagerState(initialPage = initialIndex, pageCount = { devices.size })
+                    } else {
+                        null
+                    }
+                    if (pagerState != null) {
+                        val currentSelectedId by rememberUpdatedState(pairedDeviceId)
+                        val deviceIds = devices.map { it.id }
+                        LaunchedEffect(pairedDeviceId, deviceIds) {
+                            val target = devices.indexOfFirst { it.id == pairedDeviceId }
+                            if (target >= 0 && target != pagerState.currentPage && !pagerState.isScrollInProgress) {
+                                if (motion) pagerState.animateScrollToPage(target)
+                                else pagerState.scrollToPage(target)
+                            }
+                        }
+                        LaunchedEffect(pagerState, deviceIds) {
+                            snapshotFlow { pagerState.settledPage }
+                                .distinctUntilChanged()
+                                .collect { page ->
+                                    val target = devices.getOrNull(page) ?: return@collect
+                                    if (target.id != currentSelectedId) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                        onSelectDevice(target.id)
+                                    }
+                                }
+                        }
+                    }
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Box(
-                            Modifier
-                                .size(52.dp)
-                                .clip(FlClashScallopShape(lobes = 4, depth = 0.14f, progress = 1f))
-                                .background(if (linked) c.primaryContainer else ExpressiveSurface.blockContainer()),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                painterResource(R.drawable.ic_desktop),
-                                null,
-                                Modifier.size(24.dp),
-                                tint = if (linked) c.onPrimaryContainer else c.onSurfaceVariant,
-                            )
-                        }
-                        Column(
-                            Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                peerName ?: if (paired) "Your desktop" else "Add a desktop",
-                                style = MaterialTheme.typography.headlineMedium,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val subStatus =
-                                when {
-                                    allPaused -> "Paused"
-                                    linked -> ""
-                                    pairing -> "Pairing…"
-                                    connecting ->
-                                        if (cleanPath.isNotEmpty()) {
-                                            "Connecting via $cleanPath…"
-                                        } else {
-                                            "Connecting to desktop…"
-                                        }
-                                    paired -> "Offline"
-                                    else -> "Tap + to pair"
-                                }
-                            if ((paired && cleanPath.isNotEmpty()) || subStatus.isNotEmpty()) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    if (paired && cleanPath.isNotEmpty()) {
-                                        StatusPill(cleanPath, active = false)
+                        if (pagerState != null) {
+                            HorizontalPager(
+                                state = pagerState,
+                                modifier = Modifier.weight(1f),
+                                key = { index -> devices[index].id },
+                            ) { index ->
+                                val dev = devices[index]
+                                val devLinked = dev.state == LinkState.Connected
+                                val devPaused = dev.state == LinkState.Paused
+                                val devRequested = isLinkRequestedState(dev.state)
+                                val devCleanPath = cleanRouteLabel(dev.path)
+                                val devSubStatus =
+                                    when {
+                                        devPaused -> "Paused"
+                                        devLinked -> ""
+                                        devRequested ->
+                                            if (devCleanPath.isNotEmpty()) {
+                                                "Connecting via $devCleanPath…"
+                                            } else {
+                                                "Connecting…"
+                                            }
+                                        else -> "Offline"
                                     }
-                                    if (subStatus.isNotEmpty()) {
-                                        Text(
-                                            subStatus,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = c.onSurfaceVariant,
+                                Row(
+                                    Modifier.fillMaxWidth().padding(end = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(52.dp)
+                                            .clip(FlClashScallopShape(lobes = 4, depth = 0.14f, progress = 1f))
+                                            .background(if (devLinked) c.primaryContainer else ExpressiveSurface.blockContainer()),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            painterResource(if (dev.isPhone) R.drawable.ic_smartphone else R.drawable.ic_desktop),
+                                            null,
+                                            Modifier.size(24.dp),
+                                            tint = if (devLinked) c.onPrimaryContainer else c.onSurfaceVariant,
                                         )
+                                    }
+                                    Column(
+                                        Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            dev.name.ifBlank { "Your desktop" },
+                                            style = MaterialTheme.typography.headlineMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (devCleanPath.isNotEmpty() || devSubStatus.isNotEmpty()) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                if (devCleanPath.isNotEmpty()) {
+                                                    StatusPill(devCleanPath, active = false)
+                                                }
+                                                if (devSubStatus.isNotEmpty()) {
+                                                    Text(
+                                                        devSubStatus,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = c.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val singleIsPhone = devices.firstOrNull()?.isPhone == true
+                            Box(
+                                Modifier
+                                    .size(52.dp)
+                                    .clip(FlClashScallopShape(lobes = 4, depth = 0.14f, progress = 1f))
+                                    .background(if (linked) c.primaryContainer else ExpressiveSurface.blockContainer()),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painterResource(if (singleIsPhone) R.drawable.ic_smartphone else R.drawable.ic_desktop),
+                                    null,
+                                    Modifier.size(24.dp),
+                                    tint = if (linked) c.onPrimaryContainer else c.onSurfaceVariant,
+                                )
+                            }
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    peerName ?: if (paired) "Your desktop" else "Add a desktop",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val subStatus =
+                                    when {
+                                        allPaused -> "Paused"
+                                        linked -> ""
+                                        pairing -> "Pairing…"
+                                        connecting ->
+                                            if (cleanPath.isNotEmpty()) {
+                                                "Connecting via $cleanPath…"
+                                            } else {
+                                                "Connecting to desktop…"
+                                            }
+                                        paired -> "Offline"
+                                        else -> "Tap + to pair"
+                                    }
+                                if ((paired && cleanPath.isNotEmpty()) || subStatus.isNotEmpty()) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (paired && cleanPath.isNotEmpty()) {
+                                            StatusPill(cleanPath, active = false)
+                                        }
+                                        if (subStatus.isNotEmpty()) {
+                                            Text(
+                                                subStatus,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = c.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -324,6 +436,32 @@ internal fun ExpressiveDeviceCard(
                                         modifier = Modifier.size(if (connecting) 20.dp else 25.dp),
                                     )
                                 }
+                            }
+                        }
+                    }
+                    if (pagerState != null) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            repeat(devices.size) { index ->
+                                val active = pagerState.currentPage == index
+                                val dotW by animateDpAsState(
+                                    targetValue = if (active) 16.dp else 5.dp,
+                                    animationSpec = if (motion) tween(180) else snap(),
+                                    label = "Hero pager dot width",
+                                )
+                                Box(
+                                    Modifier
+                                        .padding(horizontal = 3.dp)
+                                        .height(5.dp)
+                                        .width(dotW)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (active) c.primary else c.outlineVariant.copy(alpha = 0.55f),
+                                        ),
+                                )
                             }
                         }
                     }

@@ -102,7 +102,17 @@ pub async fn discover_lan_peer(target_id: &str, timeout: Duration) -> Option<Soc
                     if info.get_property_val_str("id") != Some(target.as_str()) {
                         continue;
                     }
-                    let address = info.get_addresses().iter().next()?.to_ip_addr();
+                    let address = info
+                        .get_addresses()
+                        .iter()
+                        .map(|addr| addr.to_ip_addr())
+                        .find(|ip| matches!(ip, std::net::IpAddr::V4(v4) if v4.is_private()))
+                        .or_else(|| {
+                            info.get_addresses()
+                                .iter()
+                                .next()
+                                .map(|addr| addr.to_ip_addr())
+                        })?;
                     return Some(SocketAddr::new(address, info.get_port()));
                 }
                 Ok(_) => {}

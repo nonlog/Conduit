@@ -1692,11 +1692,68 @@ async fn run() -> Result<()> {
         }};
     }
     refresh!();
+    let mut lan_upgrade_tick = tokio::time::interval(Duration::from_secs(20));
+    lan_upgrade_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    lan_upgrade_tick.tick().await;
+    let mut lan_probes: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         let arrival = tokio::select! {
             Some(()) = tray_exit_rx.recv() => {
                 info!("exit requested from tray");
                 break;
+            }
+            _ = lan_upgrade_tick.tick() => {
+                lan_probes.retain(|id, handle| {
+                    let keep = !handle.is_finished()
+                        && link_enabled
+                        && active_sessions.get(id).is_some_and(|s| s.path == "relay");
+                    if !keep {
+                        handle.abort();
+                    }
+                    keep
+                });
+                if link_enabled {
+                    let peers_now = pairing::peers(&dir);
+                    for peer in peers_now {
+                        if peer.kind != pairing::PeerKind::Desktop || !peer.enabled {
+                            continue;
+                        }
+                        let on_relay = active_sessions
+                            .get(&peer.id)
+                            .is_some_and(|s| s.path == "relay");
+                        if !on_relay
+                            || desktop_status.transfers.has_active_for(&peer.id)
+                            || lan_probes.contains_key(&peer.id)
+                        {
+                            continue;
+                        }
+                        let peer_id = peer.id.clone();
+                        let local_id = device_id.clone();
+                        let private_key = identity.private.clone();
+                        let tx = dial_tx.clone();
+                        let probe = tokio::spawn(async move {
+                            if let Some(addr) = advert::discover_lan_peer(&peer_id, LAN_DIAL_TIMEOUT).await {
+                                if let Ok(Ok(stream)) = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    TcpStream::connect(addr),
+                                )
+                                .await
+                                {
+                                    match dial_stream(stream, "lan", None, &local_id, &private_key, None).await {
+                                        Ok(candidate) => {
+                                            let _ = tx.send(Ok(candidate)).await;
+                                        }
+                                        Err(error) => {
+                                            warn!(%peer_id, %addr, %error, "LAN upgrade handshake failed");
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        lan_probes.insert(peer.id, probe);
+                    }
+                }
+                continue;
             }
             Some(request) = reload_rx.recv() => {
                 let result = match config::Config::load(&dir) {

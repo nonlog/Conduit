@@ -212,6 +212,7 @@ internal class CompanionLinks(
         var pendingHandoff: Pair<InetSocketAddress, Network?>? = null
         var failedCrossSubnetHint: String? = null
         var relayLanRecheckDone = false
+        @Volatile private var handoffProbeInFlight = false
         private var lastDirectTarget: InetSocketAddress? = null
         private val failedDirectTargets = LinkedHashSet<InetSocketAddress>()
         private var connectedOnce = false
@@ -222,6 +223,22 @@ internal class CompanionLinks(
         private val retry = Runnable {
             resetDirectRetryState()
             redial()
+        }
+        private val relayLanRecheck = object : Runnable {
+            override fun run() {
+                if (closed || !Settings.linkWanted || !enabled || isPhoneResponder() ||
+                    state != LinkState.Connected || path != "Relay"
+                ) return
+                val lan = lanNetwork()
+                if (lan != null) {
+                    failedDirectTargets.clear()
+                    failedCrossSubnetHint = null
+                    if (!tryHintHandoff(lan)) {
+                        discover(lan)
+                    }
+                }
+                main.postDelayed(this, 20_000L)
+            }
         }
 
         fun resetDirectRetryState() {
@@ -311,16 +328,21 @@ internal class CompanionLinks(
                             connectedOnce = true
                             connectedAtMs = System.currentTimeMillis()
                             main.removeCallbacks(retry)
-                            if (!isPhoneResponder() && path == "Relay" && !relayLanRecheckDone) {
-                                relayLanRecheckDone = true
-                                if (!tryHintHandoff()) {
-                                    lanNetwork()?.let(::discover)
+                            main.removeCallbacks(relayLanRecheck)
+                            if (!isPhoneResponder() && path == "Relay") {
+                                if (!relayLanRecheckDone) {
+                                    relayLanRecheckDone = true
+                                    if (!tryHintHandoff()) {
+                                        lanNetwork()?.let(::discover)
+                                    }
                                 }
+                                main.postDelayed(relayLanRecheck, 20_000L)
                             }
                             onPeerConnected(id, link)
                         } else if (next == LinkState.Idle && Settings.linkWanted && enabled &&
                             networkAvailable()
                         ) {
+                            main.removeCallbacks(relayLanRecheck)
                             val wasConnected = connectedOnce
                             connectedOnce = false
                             val stayedUpMs = if (wasConnected) System.currentTimeMillis() - connectedAtMs else 0L
@@ -528,6 +550,36 @@ internal class CompanionLinks(
                 pendingHandoff = address to network
                 return
             }
+            if (state == LinkState.Connected && path == "Relay") {
+                if (handoffProbeInFlight) return
+                handoffProbeInFlight = true
+                Thread {
+                    val reachable = runCatching {
+                        val probe = network?.socketFactory?.createSocket() ?: Socket()
+                        probe.use { s ->
+                            s.connect(address, 1_500)
+                            true
+                        }
+                    }.getOrDefault(false)
+                    main.post {
+                        handoffProbeInFlight = false
+                        if (closed || !enabled || isPhoneResponder() ||
+                            state != LinkState.Connected || path != "Relay"
+                        ) return@post
+                        if (!reachable) {
+                            failedDirectTargets.add(address)
+                            return@post
+                        }
+                        if (!link.disconnectIfTransfersIdle()) {
+                            pendingHandoff = address to network
+                            return@post
+                        }
+                        main.removeCallbacks(relayLanRecheck)
+                        connectDirect(address, network)
+                    }
+                }.apply { isDaemon = true; name = "conduit-lan-probe" }.start()
+                return
+            }
             if (!link.disconnectIfTransfersIdle()) {
                 pendingHandoff = address to network
                 return
@@ -544,6 +596,7 @@ internal class CompanionLinks(
 
         fun close() {
             main.removeCallbacks(retry)
+            main.removeCallbacks(relayLanRecheck)
             discovery.stop()
             link.close()
         }

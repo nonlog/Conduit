@@ -1065,6 +1065,7 @@ private fun HomeTab(
                 onSendFiles = { pickFiles.launch("*/*") },
                 onSendPhoto = { pickPhoto.launch("image/*") },
                 devices = devices,
+                onSelectDevice = onSelectDevice,
             )
         }
         if (pairedDeviceId != null || devices.isNotEmpty()) {

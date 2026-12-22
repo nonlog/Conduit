@@ -424,6 +424,18 @@ class SyncService : Service() {
 
     /** Guards duplicate callbacks while one bounded Relay-to-LAN discovery window is active/done. */
     @Volatile private var relayLanRecheckDone = false
+    @Volatile private var lanHandoffProbeInFlight = false
+    private val relayLanUpgradeTick = object : Runnable {
+        override fun run() {
+            if (destroyed || !Settings.linkWanted || !relayAttemptConnected || pairingRemoteIsPhone) return
+            if (physicalLanNetwork() != null) {
+                relayLanRecheckDone = false
+                failedCrossSubnetHint = null
+                maybeRecheckLanAfterRelay()
+            }
+            main.postDelayed(this, 20_000L)
+        }
+    }
 
     /** The paired desktop's own LAN "ip:port", announced on the authenticated session. */
     @Volatile private var relayLanHint: String? = null
@@ -1019,6 +1031,10 @@ class SyncService : Service() {
                                     cancelOfflineDemotion()
                                     showLinkedNotification()
                                     maybeRecheckLanAfterRelay()
+                                    main.removeCallbacks(relayLanUpgradeTick)
+                                    if (relayAttemptConnected) {
+                                        main.postDelayed(relayLanUpgradeTick, 20_000L)
+                                    }
                                     knownPeer?.let { flushOfflineQueue(it, link) }
                                     sendBatterySnapshot(link, force = true)
                                     queueIo.execute {
@@ -2491,19 +2507,39 @@ class SyncService : Service() {
             Log.i(TAG, "deferring optional LAN handoff until file transfers finish")
             return
         }
-        deferredLanHandoff = null
-        if (!link.disconnectIfTransfersIdle()) {
-            deferredLanHandoff = target
-            return
-        }
-        Log.i(TAG, "LAN desktop appeared at ${target.address}; replacing idle Relay session")
-        discovery.stop()
-        LinkStatus.path = LanDiscoveryPolicy.routeLabel(target.address)
-        clearRelayPlan()
-        irohAttempted = false
-        // The new dial owns a distinct generation; any delayed old Idle callback
-        // cannot schedule a second retry or suppress fallback if this LAN dial fails.
-        link.connect(target.address, target.network)
+        if (lanHandoffProbeInFlight) return
+        lanHandoffProbeInFlight = true
+        Thread {
+            val reachable = runCatching {
+                val probe = target.network?.socketFactory?.createSocket() ?: java.net.Socket()
+                probe.use { s ->
+                    s.connect(target.address, 1_500)
+                    true
+                }
+            }.getOrDefault(false)
+            main.post {
+                lanHandoffProbeInFlight = false
+                if (destroyed || !Settings.linkWanted || (!networkUp && target.network != null) ||
+                    LinkStatus.state != LinkState.Connected || !relayAttemptConnected
+                ) return@post
+                if (!reachable) {
+                    Log.i(TAG, "LAN probe to ${target.address} failed; keeping Relay session")
+                    return@post
+                }
+                deferredLanHandoff = null
+                if (!link.disconnectIfTransfersIdle()) {
+                    deferredLanHandoff = target
+                    return@post
+                }
+                Log.i(TAG, "LAN desktop reachable at ${target.address}; replacing idle Relay session")
+                main.removeCallbacks(relayLanUpgradeTick)
+                discovery.stop()
+                LinkStatus.path = LanDiscoveryPolicy.routeLabel(target.address)
+                clearRelayPlan()
+                irohAttempted = false
+                link.connect(target.address, target.network)
+            }
+        }.apply { isDaemon = true; name = "conduit-primary-lan-probe" }.start()
     }
 
     private fun redial(net: Network? = null) {
@@ -2682,6 +2718,7 @@ class SyncService : Service() {
     }
 
     private fun clearRelayPlan() {
+        main.removeCallbacks(relayLanUpgradeTick)
         relayCandidates.clear()
         relayAttempt = null
         relayAttemptConnected = false
