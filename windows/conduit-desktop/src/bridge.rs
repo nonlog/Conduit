@@ -349,18 +349,29 @@ pub fn peer_wallpaper_stamp(peer_id: &str) -> Option<IconStamp> {
     if peer_id.is_empty() || peer_id.len() > 256 {
         return None;
     }
-    let metadata = fs::metadata(data_dir().join("wallpapers").join(peer_wallpaper_name(peer_id))).ok()?;
-    (metadata.is_file() && metadata.len() > 0 && metadata.len() <= 1024 * 1024).then_some(IconStamp {
-        size: metadata.len(),
-        modified: metadata.modified().ok(),
-    })
+    let metadata = fs::metadata(
+        data_dir()
+            .join("wallpapers")
+            .join(peer_wallpaper_name(peer_id)),
+    )
+    .ok()?;
+    (metadata.is_file() && metadata.len() > 0 && metadata.len() <= 1024 * 1024).then_some(
+        IconStamp {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+        },
+    )
 }
 
 pub fn peer_wallpaper_bytes(peer_id: &str) -> Option<Vec<u8>> {
     if peer_id.is_empty() || peer_id.len() > 256 {
         return None;
     }
-    read_jpeg_file(&data_dir().join("wallpapers").join(peer_wallpaper_name(peer_id)))
+    read_jpeg_file(
+        &data_dir()
+            .join("wallpapers")
+            .join(peer_wallpaper_name(peer_id)),
+    )
 }
 
 fn read_jpeg_file(path: &Path) -> Option<Vec<u8>> {
