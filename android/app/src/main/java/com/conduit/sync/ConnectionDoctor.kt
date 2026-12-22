@@ -83,7 +83,7 @@ object ConnectionDoctor {
                         DoctorSeverity.Warn,
                         "Clipboard sync",
                         clipboardMode.label,
-                        "Unlock Enhanced access in Settings or enable Conduit in Accessibility",
+                        "Unlock via Zygisk-Sui, Shizuku, or Root in Settings",
                     )
 
                 else ->

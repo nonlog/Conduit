@@ -259,12 +259,14 @@ internal object SuiClipboardBridge {
         ensureBinderListenersRegistered()
         cancelPendingRestart()
         ElevatedMode.ensureSuiInitialized(appCtx)
-        if (!ElevatedMode.hasSuiOrShizukuPermission(appCtx)) {
+        val suiGranted = ElevatedMode.hasSuiOrShizukuPermission(appCtx)
+        val viaRoot = !suiGranted && ElevatedMode.hasCachedRootGrant()
+        if (!suiGranted && !viaRoot) {
             scheduleRestart(generation.get(), readyAtMs = 0L)
             return false
         }
-        if (suiUid() == 0) {
-            return startShellWorkerAsync(appCtx, onChanged)
+        if (viaRoot || suiUid() == 0) {
+            return startShellWorkerAsync(appCtx, onChanged, viaRoot = viaRoot)
         }
         synchronized(lock) {
             if (activeListenerProxy != null) return true
@@ -321,7 +323,7 @@ internal object SuiClipboardBridge {
         return buf.joinToString("") { "%02x".format(it) }
     }
 
-    private fun startShellWorkerAsync(appCtx: Context, onChanged: (ClipData?) -> Unit): Boolean {
+    private fun startShellWorkerAsync(appCtx: Context, onChanged: (ClipData?) -> Unit, viaRoot: Boolean = false): Boolean {
         val gen: Long
         synchronized(lock) {
             if (shellSessionActive) return true
@@ -329,12 +331,12 @@ internal object SuiClipboardBridge {
             gen = generation.incrementAndGet()
         }
         io.execute {
-            runShellWorkerSession(appCtx, gen, onChanged)
+            runShellWorkerSession(appCtx, gen, onChanged, viaRoot)
         }
         return true
     }
 
-    private fun runShellWorkerSession(appCtx: Context, gen: Long, onChanged: (ClipData?) -> Unit) {
+    private fun runShellWorkerSession(appCtx: Context, gen: Long, onChanged: (ClipData?) -> Unit, viaRoot: Boolean) {
         val socketName = "conduit_clip_" + randomHex(12)
         val authToken = randomHex(16)
         val userId = currentUserId()
@@ -368,7 +370,11 @@ internal object SuiClipboardBridge {
         acceptThread.start()
 
         val (launched, launchDetail) =
-            ElevatedMode.startShellClipboardLauncherBlocking(appCtx, socketName, authToken, userId)
+            if (viaRoot) {
+                ElevatedMode.startShellClipboardViaRootBlocking(appCtx, socketName, authToken, userId)
+            } else {
+                ElevatedMode.startShellClipboardLauncherBlocking(appCtx, socketName, authToken, userId)
+            }
         if (!launched || generation.get() != gen) {
             Log.w(TAG, "Failed to launch uid 2000 clipboard worker: " + launchDetail)
             runCatching { server.close() }

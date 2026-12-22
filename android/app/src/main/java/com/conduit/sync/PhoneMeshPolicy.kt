@@ -85,6 +85,49 @@ internal object PhoneMeshPolicy {
             (hash == lastLocalHash && (nowMs - lastLocalAtMs) in 0L..windowMs)
         )
 
+    // Bounded multi-entry text cache so concurrent multi-peer relays never duplicate history.
+    class RecentTextCache(
+        private val capacity: Int = 8,
+        private val windowMs: Long = TEXT_WINDOW_MS,
+    ) {
+        private val entries = LinkedHashMap<String, Long>()
+
+        @Synchronized
+        fun recordIfFresh(text: String, nowMs: Long): Boolean {
+            if (text.isEmpty()) return false
+            prune(nowMs)
+            val at = entries[text]
+            if (at != null && (nowMs - at) in 0L..windowMs) return false
+            entries.remove(text)
+            entries[text] = nowMs
+            while (entries.size > capacity) {
+                val first = entries.keys.iterator().next()
+                entries.remove(first)
+            }
+            return true
+        }
+
+        @Synchronized
+        fun record(text: String, nowMs: Long) {
+            if (text.isEmpty()) return
+            prune(nowMs)
+            entries.remove(text)
+            entries[text] = nowMs
+            while (entries.size > capacity) {
+                val first = entries.keys.iterator().next()
+                entries.remove(first)
+            }
+        }
+
+        private fun prune(nowMs: Long) {
+            val it = entries.entries.iterator()
+            while (it.hasNext()) {
+                val delta = nowMs - it.next().value
+                if (delta !in 0L..windowMs) it.remove()
+            }
+        }
+    }
+
     // Bounded multi-entry image hash cache so alternating/re-encoded images never loop.
     class RecentImageCache(
         private val capacity: Int = 8,

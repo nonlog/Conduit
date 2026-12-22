@@ -389,6 +389,8 @@ class SyncService : Service() {
     @Volatile private var lastLocalImageAtMs = 0L
     @Volatile private var lastRemoteImageHash = ""
     @Volatile private var lastRemoteImageAtMs = 0L
+    private val remoteClipLock = Any()
+    private val recentTexts = PhoneMeshPolicy.RecentTextCache()
     private val recentImages = PhoneMeshPolicy.RecentImageCache()
     @Volatile private var pairingRemoteIsPhone = false
     @Volatile private var lastPairedPhoneId: String? = null
@@ -1918,8 +1920,12 @@ class SyncService : Service() {
             ACTION_PUSH_CLIP_TEXT -> {
                 val raw = intent.getStringExtra("text")?.replace("\r\n", "\n").orEmpty()
                 if (raw.isNotEmpty() && raw.length <= MAX_TEXT) {
-                    lastLocalText = raw
-                    lastLocalTextAtMs = SystemClock.elapsedRealtime()
+                    val now = SystemClock.elapsedRealtime()
+                    synchronized(remoteClipLock) {
+                        lastLocalText = raw
+                        lastLocalTextAtMs = now
+                        recentTexts.record(raw, now)
+                    }
                     clipboardLinks().forEach { (_, destination) -> destination.sendText(raw) }
                 }
                 if (!Settings.linkWanted) {
@@ -3172,8 +3178,12 @@ class SyncService : Service() {
                 return
             }
             // Recorded as our own send so duplicate local callbacks within the burst window drop.
-            lastLocalText = text
-            lastLocalTextAtMs = SystemClock.elapsedRealtime()
+            val now = SystemClock.elapsedRealtime()
+            synchronized(remoteClipLock) {
+                lastLocalText = text
+                lastLocalTextAtMs = now
+                recentTexts.record(text, now)
+            }
             History.record(Direction.Sent, text)
             destination.sendText(text)
             return
@@ -3281,7 +3291,7 @@ class SyncService : Service() {
         if (connectedLinks().isEmpty()) return
         val clip =
             clipboard.primaryClip
-                ?: if (ElevatedMode.hasSuiOrShizukuPermission(this)) {
+                ?: if (SuiClipboardBridge.isHealthy() || ElevatedMode.hasSuiOrShizukuPermission(this) || ElevatedMode.hasCachedRootGrant()) {
                     if (syncObserversActive) SuiClipboardBridge.ensureRunning()
                     SuiClipboardBridge.readPrimaryClip(this)
                 } else {
@@ -3293,9 +3303,10 @@ class SyncService : Service() {
     private fun reconcileSuiClipboardObserver() {
         val pref = Settings.clipboardModePreferenceFast()
         val suiGranted = ElevatedMode.hasSuiOrShizukuPermission(this)
+        val rootGranted = !suiGranted && ElevatedMode.hasCachedRootGrant()
         val wantSuiClip =
             syncObserversActive &&
-                suiGranted &&
+                (suiGranted || rootGranted) &&
                 (pref == "elevated" || pref == "auto")
         if (wantSuiClip) {
             SuiClipboardBridge.startListening(this) { clip ->
@@ -3381,8 +3392,11 @@ class SyncService : Service() {
             Log.w(TAG, "clip of ${text.length} chars is too large for one frame, skipped")
             return
         }
-        lastLocalText = text
-        lastLocalTextAtMs = now
+        synchronized(remoteClipLock) {
+            lastLocalText = text
+            lastLocalTextAtMs = now
+            recentTexts.record(text, now)
+        }
         History.record(Direction.Sent, text)
         clipboardLinks().forEach { (_, destination) -> destination.sendText(text) }
     }
@@ -3440,22 +3454,30 @@ class SyncService : Service() {
         if (!isClipboardEnabledFor(origin)) return
         val hash = PhoneMeshPolicy.imageDigestHex(png)
         val now = SystemClock.elapsedRealtime()
-        if (recentImages.seenRecently(hash, now) ||
-            PhoneMeshPolicy.shouldSuppressRecentImage(
-                hash,
-                lastRemoteImageHash,
-                lastRemoteImageAtMs,
-                lastLocalImageHash,
-                lastLocalImageAtMs,
-                now,
-            )
-        ) {
+        val acceptImage =
+            synchronized(remoteClipLock) {
+                if (recentImages.seenRecently(hash, now) ||
+                    PhoneMeshPolicy.shouldSuppressRecentImage(
+                        hash,
+                        lastRemoteImageHash,
+                        lastRemoteImageAtMs,
+                        lastLocalImageHash,
+                        lastLocalImageAtMs,
+                        now,
+                    )
+                ) {
+                    false
+                } else {
+                    recentImages.record(hash, now)
+                    lastRemoteImageHash = hash
+                    lastRemoteImageAtMs = now
+                    true
+                }
+            }
+        if (!acceptImage) {
             Log.d(TAG, "duplicate or echoed remote image dropped")
             return
         }
-        recentImages.record(hash, now)
-        lastRemoteImageHash = hash
-        lastRemoteImageAtMs = now
         Log.i(TAG, "clip image in: ${png.size} B")
         History.record(Direction.Received, "Image, ${png.size / 1024} kB", image = true)
         val originIsPhone = origin != null && desktopFeaturesSnapshot[origin]?.isPhone == true
@@ -3482,20 +3504,27 @@ class SyncService : Service() {
         if (!isClipboardEnabledFor(origin)) return
         val normalised = text.replace("\r\n", "\n")
         val now = SystemClock.elapsedRealtime()
-        if (PhoneMeshPolicy.shouldSuppressIncomingText(
-                normalised,
-                lastRemoteText,
-                lastRemoteTextAtMs,
-                lastLocalText,
-                lastLocalTextAtMs,
-                now,
-            )
-        ) return
+        val acceptText =
+            synchronized(remoteClipLock) {
+                if (!recentTexts.recordIfFresh(normalised, now) ||
+                    PhoneMeshPolicy.shouldSuppressIncomingText(
+                        normalised,
+                        lastRemoteText,
+                        lastRemoteTextAtMs,
+                        lastLocalText,
+                        lastLocalTextAtMs,
+                        now,
+                    )
+                ) {
+                    false
+                } else {
+                    lastRemoteText = normalised
+                    lastRemoteTextAtMs = now
+                    true
+                }
+            }
+        if (!acceptText) return
         Log.i(TAG, "clip text in: ${normalised.length} chars")
-        // Recorded before the write, because the listener fires on the main thread and
-        // may observe the change before setPrimaryClip has returned here.
-        lastRemoteText = normalised
-        lastRemoteTextAtMs = now
         History.record(Direction.Received, normalised)
         val originIsPhone = origin != null && desktopFeaturesSnapshot[origin]?.isPhone == true
         clipboardLinks().forEach { (id, destination) ->

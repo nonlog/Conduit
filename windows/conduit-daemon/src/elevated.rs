@@ -117,6 +117,7 @@ pub fn parse_appops_allowed(output: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub fn merge_accessibility_services(existing: &str, component: &str) -> String {
     let cleaned = existing.trim();
     if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("null") {
@@ -448,35 +449,29 @@ pub fn grant(dir: &Path, explicit_serial: Option<&str>) -> Result<ElevatedSnapsh
         ],
     );
 
-    // 2. Background clipboard read AppOp + All-files storage access for Remote Storage Browse.
-    let _ = run_adb(
-        &adb,
-        &[
-            "-s",
-            s,
-            "shell",
-            "cmd",
-            "appops",
-            "set",
-            ANDROID_PACKAGE,
-            "READ_CLIPBOARD",
-            "allow",
-        ],
-    );
-    let _ = run_adb(
-        &adb,
-        &[
-            "-s",
-            s,
-            "shell",
-            "cmd",
-            "appops",
-            "set",
-            ANDROID_PACKAGE,
-            "MANAGE_EXTERNAL_STORAGE",
-            "allow",
-        ],
-    );
+    // 2. Background clipboard read/write + background execution AppOps + All-files storage access.
+    for op in [
+        "READ_CLIPBOARD",
+        "WRITE_CLIPBOARD",
+        "RUN_ANY_IN_BACKGROUND",
+        "RUN_IN_BACKGROUND",
+        "MANAGE_EXTERNAL_STORAGE",
+    ] {
+        let _ = run_adb(
+            &adb,
+            &[
+                "-s",
+                s,
+                "shell",
+                "cmd",
+                "appops",
+                "set",
+                ANDROID_PACKAGE,
+                op,
+                "allow",
+            ],
+        );
+    }
 
     // 3. Runtime notification, telephony, SMS & camera permissions + Doze battery whitelist.
     for perm in [
@@ -520,47 +515,8 @@ pub fn grant(dir: &Path, explicit_serial: Option<&str>) -> Result<ElevatedSnapsh
         ],
     );
 
-    // 4. Preserve existing Accessibility services while enabling Conduit's lightweight fallback.
-    if let Ok(existing) = run_adb(
-        &adb,
-        &[
-            "-s",
-            s,
-            "shell",
-            "settings",
-            "get",
-            "secure",
-            "enabled_accessibility_services",
-        ],
-    ) {
-        let merged = merge_accessibility_services(&existing, ACCESSIBILITY_COMPONENT);
-        let _ = run_adb(
-            &adb,
-            &[
-                "-s",
-                s,
-                "shell",
-                "settings",
-                "put",
-                "secure",
-                "enabled_accessibility_services",
-                &merged,
-            ],
-        );
-        let _ = run_adb(
-            &adb,
-            &[
-                "-s",
-                s,
-                "shell",
-                "settings",
-                "put",
-                "secure",
-                "accessibility_enabled",
-                "1",
-            ],
-        );
-    }
+    // Accessibility stays strictly opt-in: never force-enable ClipboardAccessibilityService
+    // on devices using Sui/Shizuku/Root/LSPosed or plain ADB AppOps.
 
     Ok(inspect(dir))
 }

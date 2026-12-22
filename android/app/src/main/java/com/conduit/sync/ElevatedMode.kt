@@ -50,6 +50,8 @@ internal data class ElevatedStatusSnapshot(
     val shizukuRunning: Boolean = false,
     val shizukuInstalled: Boolean = false,
     val adbEnabled: Boolean = false,
+    val rootDetected: Boolean = false,
+    val rootGranted: Boolean = false,
 ) {
     val isElevated: Boolean
         get() = tier == ElevatedTier.SuiActive || tier == ElevatedTier.ShizukuActive ||
@@ -82,7 +84,103 @@ internal object ElevatedMode {
     private val suiInitialized = AtomicBoolean(false)
     @Volatile
     private var suiDetected = false
+    @Volatile
+    private var cachedRootGranted: Boolean? = null
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    fun hasSuBinary(): Boolean =
+        listOf("/system/bin/su", "/system/xbin/su", "/sbin/su").any { path ->
+            runCatching { java.io.File(path).exists() }.getOrDefault(false)
+        }
+
+    fun hasCachedRootGrant(): Boolean = cachedRootGranted == true
+
+    fun probeRootGrantBlocking(): Boolean {
+        cachedRootGranted?.let { return it }
+        if (!hasSuBinary()) {
+            cachedRootGranted = false
+            return false
+        }
+        val ok =
+            runCatching {
+                val p = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader().readText()
+                p.waitFor(4L, TimeUnit.SECONDS) && p.exitValue() == 0 && out.contains("uid=0")
+            }.getOrDefault(false)
+        cachedRootGranted = ok
+        return ok
+    }
+
+    fun grantViaRootBlocking(context: Context): Pair<Boolean, String> {
+        if (!probeRootGrantBlocking()) {
+            return false to "Root permission not granted for Conduit"
+        }
+        val pkg = context.packageName
+        if (pkg.isEmpty() || !pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' }) {
+            return false to "Invalid package name"
+        }
+        val cmd =
+            "cmd appops set $pkg RECEIVE_SENSITIVE_NOTIFICATIONS allow; " +
+                "cmd appops set $pkg READ_CLIPBOARD allow; " +
+                "cmd appops set $pkg WRITE_CLIPBOARD allow; " +
+                "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow; " +
+                "cmd appops set $pkg RUN_IN_BACKGROUND allow; " +
+                "cmd appops set $pkg MANAGE_EXTERNAL_STORAGE allow; " +
+                "dumpsys deviceidle whitelist +$pkg"
+        return runCatching {
+            val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText().trim()
+            val done = p.waitFor(10L, TimeUnit.SECONDS)
+            if (!done) {
+                p.destroyForcibly()
+                return false to "Root grant timed out"
+            }
+            val ok = p.exitValue() == 0
+            if (ok) cachedRootGranted = true
+            ok to if (ok) "Enhanced access granted via Root" else out.ifBlank { "Root grant failed (exit ${p.exitValue()})" }
+        }.getOrElse { err -> false to (err.message ?: "Root grant failed") }
+    }
+
+    fun grantViaRoot(
+        context: Context,
+        onComplete: (Boolean, String) -> Unit,
+    ) {
+        val appCtx = context.applicationContext
+        Thread({
+            val (ok, msg) = grantViaRootBlocking(appCtx)
+            mainHandler.post { onComplete(ok, msg) }
+        }, "conduit-root-grant").apply { isDaemon = true; start() }
+    }
+
+    fun startShellClipboardViaRootBlocking(
+        context: Context,
+        socketName: String,
+        authToken: String,
+        userId: Int,
+    ): Pair<Boolean, String> {
+        if (!probeRootGrantBlocking()) return false to "Root permission not granted"
+        val apkPath = context.applicationContext.applicationInfo?.sourceDir.orEmpty()
+        if (apkPath.isEmpty() || !apkPath.endsWith(".apk") || !java.io.File(apkPath).isFile ||
+            !apkPath.all { it.isLetterOrDigit() || it in "/._-+=" }
+        ) {
+            return false to "Invalid Conduit APK path"
+        }
+        if (socketName.isEmpty() || !socketName.all { it.isLetterOrDigit() || it == '_' }) {
+            return false to "Invalid socket name"
+        }
+        if (authToken.length < 16 || !authToken.all { it.isLetterOrDigit() }) {
+            return false to "Invalid auth token"
+        }
+        if (userId < 0) return false to "Invalid userId"
+        val shellCmd =
+            "CLASSPATH=$apkPath /system/bin/app_process /system/bin --nice-name=conduit_clip_shell " +
+                "com.conduit.sync.SuiShellClipboardMain $socketName $authToken $userId </dev/null >/dev/null 2>&1 &"
+        return runCatching {
+            val p = ProcessBuilder("su", "2000", "-c", shellCmd).redirectErrorStream(true).start()
+            val ok = p.waitFor(5L, TimeUnit.SECONDS) && p.exitValue() == 0
+            ok to if (ok) "Launched uid 2000 clipboard worker via Root" else "Root shell launch failed"
+        }.getOrElse { err -> false to (err.message ?: "Root shell launch failed") }
+    }
 
     /**
      * Probes Zygisk-Sui once per process. Safe to call in unit tests (falls back gracefully
@@ -156,6 +254,7 @@ internal object ElevatedMode {
 
     fun hasBackgroundClipboardOp(context: Context): Boolean =
         hasSuiOrShizukuPermission(context) ||
+            hasCachedRootGrant() ||
             runCatching {
                 context.checkSelfPermission("android.permission.READ_CLIPBOARD_IN_BACKGROUND") ==
                     PackageManager.PERMISSION_GRANTED
@@ -215,6 +314,8 @@ internal object ElevatedMode {
             shizukuRunning = shizukuRun,
             shizukuInstalled = shizukuPkg,
             adbEnabled = adbEnabled,
+            rootDetected = hasSuBinary(),
+            rootGranted = hasCachedRootGrant(),
         )
     }
 

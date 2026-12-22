@@ -42,6 +42,46 @@ class ElevatedModeAndIrohSafetyTest {
     }
 
     @Test
+    fun accessibilityFallbackHiddenWhenRootOrSuiOrLsposedAvailable() {
+        assertFalse(
+            shouldShowAccessibilityFallback(
+                currentPref = "auto",
+                elevatedOp = false,
+                lsposedActive = false,
+                binderReady = true,
+                rootDetected = true,
+            ),
+        )
+        assertFalse(
+            shouldShowAccessibilityFallback(
+                currentPref = "auto",
+                elevatedOp = false,
+                lsposedActive = false,
+                binderReady = false,
+                rootDetected = true,
+            ),
+        )
+        assertTrue(
+            shouldShowAccessibilityFallback(
+                currentPref = "auto",
+                elevatedOp = false,
+                lsposedActive = false,
+                binderReady = false,
+                rootDetected = false,
+            ),
+        )
+        assertTrue(
+            shouldShowAccessibilityFallback(
+                currentPref = "accessibility",
+                elevatedOp = false,
+                lsposedActive = false,
+                binderReady = true,
+                rootDetected = true,
+            ),
+        )
+    }
+
+    @Test
     fun irohBridgeStopAndNetworkChangedAreNonBlockingAndIdempotent() {
         val startNs = System.nanoTime()
         repeat(20) {

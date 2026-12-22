@@ -153,6 +153,12 @@ class PhoneMeshPolicyTest {
         assertTrue(cache.seenRecently(digest, 15_000L))
         assertFalse(cache.recordIfFresh(transcoded, 20_000L))
         assertTrue(cache.recordIfFresh(digest, 35_000L))
+        val textCache = PhoneMeshPolicy.RecentTextCache(capacity = 4, windowMs = 3_000L)
+        assertTrue(textCache.recordIfFresh("hello", 1_000L))
+        assertFalse(textCache.recordIfFresh("hello", 1_005L))
+        assertTrue(textCache.recordIfFresh("other", 1_010L))
+        assertFalse(textCache.recordIfFresh("hello", 2_500L))
+        assertTrue(textCache.recordIfFresh("hello", 4_500L))
     }
 
     @Test
