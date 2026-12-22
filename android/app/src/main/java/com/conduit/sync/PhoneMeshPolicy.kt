@@ -58,10 +58,10 @@ internal object PhoneMeshPolicy {
         hops < maxHops &&
         (originId.isEmpty() || targetId != originId)
 
-    /
+    /**
      * Resolves origin device id and hop count for an incoming clipboard frame.
      * Legacy peers omit `originId`, so treat the direct sender as origin at hop=1.
-     /
+     */
     fun resolveClipOrigin(originId: String, hops: Int, remoteId: String?): Pair<String, Int> =
         if (originId.isEmpty()) (remoteId.orEmpty() to 1) else (originId to hops)
 

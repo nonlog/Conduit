@@ -2925,7 +2925,7 @@ async fn serve(
                     timestamp_ms: now_ms(),
                     mime: "text/plain".into(),
                     text,
-                    origin_id: local_id.clone(),
+                    origin_id: local_id.to_owned(),
                     hops: 0,
                 };
                 let payload = clip.encode_to_vec();
@@ -3198,7 +3198,7 @@ async fn serve(
                 };
                 let effective_origin_id = origin_peer_id
                     .clone()
-                    .unwrap_or_else(|| local_id.clone());
+                    .unwrap_or_else(|| local_id.to_owned());
                 match local {
                     Ok(clip::Clip::Text(text)) => {
                         if origin_peer_id.is_none() {
