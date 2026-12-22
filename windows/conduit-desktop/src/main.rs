@@ -1096,6 +1096,9 @@ mod app {
                             if app.model.ringing_peers.len() != prev_ring {
                                 dirty = true;
                             }
+                            if app.model.tick_pending_reconnect() {
+                                dirty = true;
+                            }
                             if dirty {
                                 app.request_redraw();
                             }
@@ -1151,6 +1154,9 @@ mod app {
                         while let Ok(msg) = app.rx.try_recv() {
                             match msg {
                                 WorkerMessage::Notice(n) => {
+                                    if n.kind == crate::notices::Kind::Error {
+                                        app.model.pending_reconnect = None;
+                                    }
                                     app.model.notice = Some(n);
                                     changed = true;
                                 }

@@ -9,7 +9,8 @@ class RelaySelectionTest {
     @Test
     fun relayWaiterHasNoUserspaceReadDeadlineUntilNoiseIsUp() {
         assertEquals(150_000, initialReadDeadlineMs(null))
-        assertEquals(0, initialReadDeadlineMs("paired-desktop"))
+        assertEquals(0, initialReadDeadlineMs("paired-desktop", initiator = false))
+        assertEquals(45_000, initialReadDeadlineMs("paired-desktop", initiator = true))
     }
 
     private val tyo = RelayEndpoint("tyo", "tyo.example", 41113, "192.0.2.1")

@@ -219,7 +219,10 @@ internal class CompanionLinks(
         private var shortFlaps = 0
         @Volatile var relayLanHint: String? = null
         private val candidates = ArrayDeque<RelayEndpoint>()
-        private val retry = Runnable { redial() }
+        private val retry = Runnable {
+            resetDirectRetryState()
+            redial()
+        }
 
         fun resetDirectRetryState() {
             failedCrossSubnetHint = null
@@ -536,7 +539,7 @@ internal class CompanionLinks(
             if (closed || !Settings.linkWanted || !enabled || !networkAvailable()) return
             main.removeCallbacks(retry)
             main.postDelayed(retry, retryMs)
-            retryMs = (retryMs * 2).coerceAtMost(300_000L)
+            retryMs = (retryMs * 2).coerceAtMost(60_000L)
         }
 
         fun close() {

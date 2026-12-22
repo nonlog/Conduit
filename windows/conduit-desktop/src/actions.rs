@@ -260,15 +260,30 @@ pub fn dispatch(
             });
         }
         Action::ReconnectPeer(peer_id) => {
-            spawn_bridge_task(
-                hwnd_raw,
-                tx.clone(),
-                Some(ui::t("Reconnect")),
-                move || match peer_id {
-                    Some(id) if !id.is_empty() => bridge::daemon_command(&["peer", "connect", &id]),
-                    _ => bridge::daemon_command(&["link", "connect"]),
-                },
-            );
+            let target_info = peer_id.as_deref().and_then(|id| {
+                model
+                    .snap
+                    .peers
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| (p.id.clone(), p.name.clone(), p.kind == "desktop"))
+            });
+            if let Some((id, name, is_desktop)) = target_info {
+                model.start_pending_reconnect(id, name.clone(), is_desktop);
+                let msg = if is_desktop {
+                    format!("{} · {}", name, ui::t("Reconnecting..."))
+                } else {
+                    format!("{} · {}", name, ui::t("Waiting for phone to reconnect..."))
+                };
+                model.set_notice_progress(msg);
+            } else {
+                model.pending_reconnect = None;
+                model.set_notice_progress(ui::t("Reconnecting..."));
+            }
+            spawn_bridge_task(hwnd_raw, tx.clone(), None, move || match peer_id {
+                Some(id) if !id.is_empty() => bridge::daemon_command(&["peer", "connect", &id]),
+                _ => bridge::daemon_command(&["link", "connect"]),
+            });
         }
         Action::RingPhone(peer_id, stop) => {
             let key = peer_id.clone().unwrap_or_else(|| "default".to_owned());

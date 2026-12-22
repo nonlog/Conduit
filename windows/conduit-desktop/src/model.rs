@@ -7,7 +7,7 @@ use crate::surfaces::{ClipboardFilter, PaletteAction};
 use crate::text_input::TextInput;
 use crate::window_material::Material;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -342,6 +342,7 @@ pub struct Model {
     pub confirm: Option<ConfirmKind>,
     pub notice: Option<Notice>,
     pub notice_generation: u64,
+    pub pending_reconnect: Option<(String, String, bool, Instant)>,
     #[allow(dead_code)]
     pub busy: bool,
     pub last_window_w: f32,
@@ -415,6 +416,7 @@ impl Model {
             renaming_peer: None,
             rename_input: TextInput::new(""),
             ringing_peers: BTreeMap::new(),
+            pending_reconnect: None,
             doctor_open: false,
             palette_open: false,
             palette_query: TextInput::new(""),
@@ -464,6 +466,57 @@ impl Model {
         if settings_changed && !self.settings_dirty {
             self.sync_settings_from_snap();
         }
+        self.tick_pending_reconnect();
+    }
+
+    pub fn start_pending_reconnect(
+        &mut self,
+        peer_id: String,
+        peer_name: String,
+        is_desktop: bool,
+    ) {
+        self.pending_reconnect = Some((
+            peer_id,
+            peer_name,
+            is_desktop,
+            Instant::now() + Duration::from_secs(12),
+        ));
+    }
+
+    pub fn tick_pending_reconnect(&mut self) -> bool {
+        let Some((id, name, is_desktop, deadline)) = self.pending_reconnect.as_ref() else {
+            return false;
+        };
+        let connected = self
+            .snap
+            .peers
+            .iter()
+            .any(|p| p.id == *id && p.state == "connected");
+        if connected {
+            let label = format!("{} · {}", name, crate::ui::t("Connected"));
+            self.pending_reconnect = None;
+            self.set_notice_info(label);
+            return true;
+        }
+        if Instant::now() >= *deadline {
+            let msg = if *is_desktop {
+                format!(
+                    "{} — {}",
+                    name,
+                    crate::ui::t("Still offline — retrying in background")
+                )
+            } else {
+                format!(
+                    "{} — {}",
+                    name,
+                    crate::ui::t("Still offline — open Conduit on the phone to reconnect")
+                )
+            };
+            self.pending_reconnect = None;
+            self.set_notice_error(msg);
+            return true;
+        }
+        false
     }
 
     pub fn build_settings_draft(&self) -> bridge::Settings {
@@ -654,7 +707,11 @@ impl Model {
         let dt = dt_secs.clamp(0.004, 0.05);
         let alpha = 1.0 - (-18.0 * dt).exp();
         self.scroll_y = (self.scroll_y + diff * alpha).clamp(0.0, max);
-        (self.scroll_target_y - self.scroll_y).abs() >= 0.35
+        if (self.scroll_target_y - self.scroll_y).abs() < 0.35 {
+            self.scroll_y = self.scroll_target_y;
+            return false;
+        }
+        true
     }
 
     pub fn is_ringing(&self, peer_id: &str) -> bool {
@@ -939,5 +996,47 @@ mod tests {
         model.reset_scroll();
         assert_eq!(model.scroll_y, 0.0);
         assert_eq!(model.scroll_target_y, 0.0);
+    }
+
+    #[test]
+    fn pending_reconnect_only_reports_success_when_peer_connects() {
+        let mut model = Model::init(None);
+        model.snap.peers = vec![bridge::PeerDevice {
+            id: "p1".into(),
+            name: "OnePlus 12".into(),
+            kind: "phone".into(),
+            state: "offline".into(),
+            route: String::new(),
+            relay: String::new(),
+            enabled: true,
+            selected: true,
+            phone_route: String::new(),
+            notifications_muted: false,
+        }];
+        model.start_pending_reconnect("p1".into(), "OnePlus 12".into(), false);
+        assert!(!model.tick_pending_reconnect());
+        assert!(model.pending_reconnect.is_some());
+
+        model.snap.peers[0].state = "connected".into();
+        assert!(model.tick_pending_reconnect());
+        assert!(model.pending_reconnect.is_none());
+        assert_eq!(
+            model.notice.as_ref().map(|n| n.kind),
+            Some(crate::notices::Kind::Success)
+        );
+
+        model.snap.peers[0].state = "offline".into();
+        model.pending_reconnect = Some((
+            "p1".into(),
+            "OnePlus 12".into(),
+            false,
+            Instant::now() - Duration::from_secs(1),
+        ));
+        assert!(model.tick_pending_reconnect());
+        assert!(model.pending_reconnect.is_none());
+        assert_eq!(
+            model.notice.as_ref().map(|n| n.kind),
+            Some(crate::notices::Kind::Error)
+        );
     }
 }

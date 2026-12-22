@@ -80,7 +80,7 @@ const PONG_DEADLINE: Duration = Duration::from_secs(10);
 /// purpose: an mDNS hit is nearly immediate, and the Relay path is always available.
 const LAN_DIAL_TIMEOUT: Duration = Duration::from_millis(2500);
 const DIAL_BACKOFF_MIN: Duration = Duration::from_secs(5);
-const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(300);
+const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// How long a forgetting session may take to send its final PairResponse. One bounded wait on an
 /// explicit user action; nothing polls.
 const FORGET_GRACE: Duration = Duration::from_secs(2);
@@ -1548,6 +1548,7 @@ async fn run() -> Result<()> {
 
     let mut active_sessions: HashMap<String, ActiveSession> = HashMap::new();
     let mut dialers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut forced_dialers: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut candidates = tokio::task::JoinSet::<Result<CandidateSession>>::new();
     let mut admission_generation = admission::Generation::default();
     let mut generations: u64 = 0;
@@ -1568,6 +1569,7 @@ async fn run() -> Result<()> {
             let _ = roster_tx.send(());
             refresh_dialers(
                 &mut dialers,
+                &mut forced_dialers,
                 &peers_now,
                 &active_sessions,
                 &device_id,
@@ -2047,19 +2049,19 @@ async fn run() -> Result<()> {
                                 .map_err(|e| format!("{e:#}"));
                         }
                         if result.is_ok() {
-                            // Explicit connect dials even when this side would not win the
-                            // deterministic dialer election, so the command always acts.
-                            stop_dialers_for(&mut dialers, &id);
-                            let handle = tokio::spawn(run_dialer(
-                                id.clone(),
-                                device_id.clone(),
-                                identity.private.clone(),
-                                dir.clone(),
-                                relay_endpoints.clone(),
-                                relay_proxy.clone(),
-                                dial_tx.clone(),
-                            ));
-                            dialers.insert(id, handle);
+                            // Explicit connect on a paired desktop overrides the deterministic
+                            // dialer election and resets backoff so refresh!() keeps dialing.
+                            // Phones only connect inbound over LAN/Relay/iroh.
+                            let is_desktop = pairing::peers(&dir)
+                                .iter()
+                                .any(|peer| peer.id == id && peer.kind == pairing::PeerKind::Desktop);
+                            if is_desktop {
+                                forced_dialers.insert(id.clone());
+                                stop_dialers_for(&mut dialers, &id);
+                            } else {
+                                forced_dialers.remove(&id);
+                                stop_dialers_for(&mut dialers, &id);
+                            }
                         }
                         result
                     }
@@ -4489,17 +4491,28 @@ async fn stop_sessions(active: &mut HashMap<String, ActiveSession>, peer_id: Opt
 /// dialer at all, so a disconnected daemon performs no discovery.
 fn refresh_dialers(
     dialers: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    forced: &mut std::collections::HashSet<String>,
     peers: &[pairing::PairedPeer],
     active: &HashMap<String, ActiveSession>,
     local_id: &str,
     link_enabled: bool,
     mut spawn: impl FnMut(String) -> tokio::task::JoinHandle<()>,
 ) {
+    if !link_enabled {
+        forced.clear();
+    } else {
+        forced.retain(|id| {
+            !active.contains_key(id)
+                && peers.iter().any(|peer| {
+                    peer.id == *id && peer.kind == pairing::PeerKind::Desktop && peer.enabled
+                })
+        });
+    }
     let wanted: Vec<String> = if link_enabled {
         peers
             .iter()
             .filter(|peer| peer.kind == pairing::PeerKind::Desktop && peer.enabled)
-            .filter(|peer| local_id < peer.id.as_str())
+            .filter(|peer| local_id < peer.id.as_str() || forced.contains(&peer.id))
             .filter(|peer| !active.contains_key(&peer.id))
             .map(|peer| peer.id.clone())
             .collect()
@@ -5240,43 +5253,109 @@ mod peer_tests {
         ];
         let active: HashMap<String, ActiveSession> = HashMap::new();
         let mut dialers = HashMap::new();
+        let mut forced = std::collections::HashSet::new();
         let mut spawned = Vec::new();
-        refresh_dialers(&mut dialers, &peers, &active, "mmm", true, |id| {
-            spawned.push(id.clone());
-            tokio::spawn(async {})
-        });
+        refresh_dialers(
+            &mut dialers,
+            &mut forced,
+            &peers,
+            &active,
+            "mmm",
+            true,
+            |id| {
+                spawned.push(id.clone());
+                tokio::spawn(async {})
+            },
+        );
         assert_eq!(spawned, vec!["zzz".to_string()]);
         assert_eq!(dialers.len(), 1);
         // A refresh with the same state does not spawn a second dialer.
-        refresh_dialers(&mut dialers, &peers, &active, "mmm", true, |id| {
-            spawned.push(id.clone());
-            tokio::spawn(async {})
-        });
+        refresh_dialers(
+            &mut dialers,
+            &mut forced,
+            &peers,
+            &active,
+            "mmm",
+            true,
+            |id| {
+                spawned.push(id.clone());
+                tokio::spawn(async {})
+            },
+        );
         assert_eq!(spawned.len(), 1);
+
+        // Manual connect forces a dialer even when local_id > peer.id, and ignores phones.
+        forced.insert("aaa".to_string());
+        forced.insert("phone".to_string());
+        refresh_dialers(
+            &mut dialers,
+            &mut forced,
+            &peers,
+            &active,
+            "mmm",
+            true,
+            |id| {
+                spawned.push(id.clone());
+                tokio::spawn(async {})
+            },
+        );
+        assert!(dialers.contains_key("aaa"));
+        assert!(!dialers.contains_key("phone"));
+        assert!(forced.contains("aaa"));
+        assert!(!forced.contains("phone"));
 
         // Once that peer has a session, its dialer is gone; a disconnect brings it back.
         let mut active = HashMap::new();
         active.insert("zzz".to_string(), live_session());
-        refresh_dialers(&mut dialers, &peers, &active, "mmm", true, |id| {
-            spawned.push(id.clone());
-            tokio::spawn(async {})
-        });
+        active.insert("aaa".to_string(), live_session());
+        refresh_dialers(
+            &mut dialers,
+            &mut forced,
+            &peers,
+            &active,
+            "mmm",
+            true,
+            |id| {
+                spawned.push(id.clone());
+                tokio::spawn(async {})
+            },
+        );
         assert!(dialers.is_empty());
-        assert_eq!(spawned.len(), 1);
+        assert!(forced.is_empty());
+        assert_eq!(spawned.len(), 2);
         active.clear();
-        refresh_dialers(&mut dialers, &peers, &active, "mmm", true, |id| {
-            spawned.push(id.clone());
-            tokio::spawn(async {})
-        });
-        assert_eq!(spawned, vec!["zzz".to_string(), "zzz".to_string()]);
+        refresh_dialers(
+            &mut dialers,
+            &mut forced,
+            &peers,
+            &active,
+            "mmm",
+            true,
+            |id| {
+                spawned.push(id.clone());
+                tokio::spawn(async {})
+            },
+        );
+        assert_eq!(
+            spawned,
+            vec!["zzz".to_string(), "aaa".to_string(), "zzz".to_string()]
+        );
 
         // A paused link keeps no dialer and never starts one.
-        refresh_dialers(&mut dialers, &peers, &active, "mmm", false, |id| {
-            spawned.push(id.clone());
-            tokio::spawn(async {})
-        });
+        refresh_dialers(
+            &mut dialers,
+            &mut forced,
+            &peers,
+            &active,
+            "mmm",
+            false,
+            |id| {
+                spawned.push(id.clone());
+                tokio::spawn(async {})
+            },
+        );
         assert!(dialers.is_empty());
-        assert_eq!(spawned.len(), 2);
+        assert_eq!(spawned.len(), 3);
         stop_dialers(&mut dialers);
         assert!(dialers.is_empty());
     }

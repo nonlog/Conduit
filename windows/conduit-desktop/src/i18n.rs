@@ -382,6 +382,12 @@ fn exact_zh(s: &str) -> Option<&'static str> {
         "Connection & firewall doctor" => "连接与防火墙诊断",
         "Connection paused" => "连接已暂停",
         "Connection resumed" => "连接已恢复",
+        "Reconnecting..." => "正在重新连接…",
+        "Waiting for phone to reconnect..." => "正在等待手机重新连接…",
+        "Still offline — retrying in background" => "仍处于离线，正在后台持续重试",
+        "Still offline — open Conduit on the phone to reconnect" => {
+            "仍处于离线，请在手机端打开 Conduit 或手动重连"
+        }
         "Copied OTP:" => "已复制验证码：",
         "Copied text and images synced between your devices appear here." => {
             "设备间同步的文本和图片剪贴板记录将显示在这里。"

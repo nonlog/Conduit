@@ -682,6 +682,8 @@ class SyncService : Service() {
         Runnable {
             if (destroyed || !Settings.linkWanted || pairingActive()) return@Runnable
             Log.i(TAG, "retrying the link")
+            failedCrossSubnetHint = null
+            relayLanRecheckDone = false
             redial()
         }
 

@@ -66,7 +66,19 @@ private const val RELAY_READ_DEADLINE_MS = 600_000
  */
 private const val RELAY_PARK_READ_DEADLINE_MS = 0
 
-internal fun initialReadDeadlineMs(rendezvous: String?): Int = if (rendezvous == null) READ_DEADLINE_MS else RELAY_PARK_READ_DEADLINE_MS
+/**
+ * An active Relay initiator (phone dialling a desktop) must NOT block forever waiting for a
+ * partner that may be rebooting, unparked, or reachable on LAN right now. Falling back to
+ * Idle after 45s lets the phone advance to the next relay candidate and re-probe LAN.
+ */
+private const val RELAY_INITIATOR_WAIT_DEADLINE_MS = 45_000
+
+internal fun initialReadDeadlineMs(rendezvous: String?, initiator: Boolean = false): Int =
+    when {
+        rendezvous == null -> READ_DEADLINE_MS
+        initiator -> RELAY_INITIATOR_WAIT_DEADLINE_MS
+        else -> RELAY_PARK_READ_DEADLINE_MS
+    }
 
 private const val CONNECT_TIMEOUT_MS = 5_000
 private const val LAN_CONNECT_TIMEOUT_MS = 1_800
@@ -1111,7 +1123,7 @@ class Link(
                     sock.sendBufferSize =
                         if (rendezvous != null || irohPeerId != null) RELAY_SEND_BUFFER_BYTES else DIRECT_SEND_BUFFER_BYTES
                 }
-                sock.soTimeout = initialReadDeadlineMs(rendezvous)
+                sock.soTimeout = initialReadDeadlineMs(rendezvous, initiator)
                 val connectTimeout =
                     when {
                         rendezvous == null && irohPeerId == null && target.address?.isLoopbackAddress == true -> 1_200
