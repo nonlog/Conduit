@@ -583,6 +583,8 @@ mod tests {
                 text: "héllo → 世界".into(),
                 timestamp_ms: 42,
                 mime: "text/plain".into(),
+                origin_id: String::new(),
+                hops: 0,
             };
             s.send(&mut a, pb::Kind::ClipText, &clip.encode_to_vec())
                 .await

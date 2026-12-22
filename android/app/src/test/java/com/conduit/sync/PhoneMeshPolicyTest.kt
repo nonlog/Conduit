@@ -94,11 +94,41 @@ class PhoneMeshPolicyTest {
     }
 
     @Test
-    fun relayMatrixPreventsThreeNodeClipboardCycles() {
+    fun relayMatrixPreventsThreeAndFourNodeClipboardCycles() {
         assertTrue(PhoneMeshPolicy.shouldRelayClip(originIsPhone = false, targetIsPhone = false))
         assertFalse(PhoneMeshPolicy.shouldRelayClip(originIsPhone = false, targetIsPhone = true))
         assertFalse(PhoneMeshPolicy.shouldRelayClip(originIsPhone = true, targetIsPhone = false))
         assertFalse(PhoneMeshPolicy.shouldRelayClip(originIsPhone = true, targetIsPhone = true))
+        // Never bounce back to the originating desktop or exceed max hops.
+        assertFalse(
+            PhoneMeshPolicy.shouldRelayClip(
+                originIsPhone = false,
+                targetIsPhone = false,
+                originId = "pc-log",
+                targetId = "pc-log",
+                hops = 0,
+            ),
+        )
+        assertFalse(
+            PhoneMeshPolicy.shouldRelayClip(
+                originIsPhone = false,
+                targetIsPhone = false,
+                originId = "pc-log",
+                targetId = "pc-www",
+                hops = PhoneMeshPolicy.MAX_CLIP_HOPS,
+            ),
+        )
+        assertTrue(
+            PhoneMeshPolicy.shouldRelayClip(
+                originIsPhone = false,
+                targetIsPhone = false,
+                originId = "pc-log",
+                targetId = "pc-www",
+                hops = 1,
+            ),
+        )
+        assertEquals("pc-log" to 1, PhoneMeshPolicy.resolveClipOrigin("", 0, "pc-log"))
+        assertEquals("origin-pc" to 2, PhoneMeshPolicy.resolveClipOrigin("origin-pc", 2, "phone-a"))
     }
 
     @Test
@@ -120,7 +150,7 @@ class PhoneMeshPolicyTest {
                 lastRemoteAtMs = 0L,
                 lastLocalText = "hello",
                 lastLocalAtMs = 1_000L,
-                nowMs = 5_000L,
+                nowMs = 32_000L,
             ),
         )
         val bytes = byteArrayOf(1, 2, 3, 4)
@@ -143,7 +173,7 @@ class PhoneMeshPolicyTest {
                 lastRemoteAtMs = 0L,
                 lastLocalHash = digest,
                 lastLocalAtMs = 10_000L,
-                nowMs = 42_000L,
+                nowMs = 315_000L,
             ),
         )
         val cache = PhoneMeshPolicy.RecentImageCache(capacity = 4, windowMs = 30_000L)

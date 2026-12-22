@@ -27,8 +27,8 @@ internal class CompanionLinks(
     private val networkAvailable: () -> Boolean,
     private val localLanHint: () -> String = { "" },
     private val onChange: () -> Unit,
-    private val onIncomingText: (String, String) -> Unit,
-    private val onIncomingImage: (String, ByteArray, Boolean, Boolean) -> Unit,
+    private val onIncomingText: (String, String, String, Int) -> Unit,
+    private val onIncomingImage: (String, ByteArray, Boolean, Boolean, String, Int) -> Unit,
     private val onTransferEvent: (String, FileTransfer) -> Unit,
     private val onError: (String) -> Unit,
     private val onAction: (NotifAction) -> Unit,
@@ -388,9 +388,10 @@ internal class CompanionLinks(
                     }
                 }
 
-                override fun onText(text: String) = onIncomingText(id, text)
-                override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean) =
-                    onIncomingImage(id, png, photo, screenshot)
+                override fun onText(text: String, originId: String, hops: Int) =
+                    onIncomingText(id, text, originId, hops)
+                override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean, originId: String, hops: Int) =
+                    onIncomingImage(id, png, photo, screenshot, originId, hops)
                 override fun onTransfer(transfer: FileTransfer) = onTransferEvent(id, transfer)
                 override fun onSendRejected(reason: String) = onError(reason)
                 override fun onTransfersIdle() {

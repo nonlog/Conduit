@@ -1345,6 +1345,7 @@ async fn run() -> Result<()> {
                     Ok(clip::ClipEvent {
                         origin_peer_id: None,
                         clip: clip::Clip::Text(text),
+                        ..
                     }) => {
                         let selected = pairing::selected_peer(&oq_dir);
                         let phone = pairing::peer_id(&oq_dir);
@@ -1359,6 +1360,7 @@ async fn run() -> Result<()> {
                     Ok(clip::ClipEvent {
                         origin_peer_id: None,
                         clip: clip::Clip::Files(paths),
+                        ..
                     }) => {
                         let selected = pairing::selected_peer(&oq_dir);
                         let phone = pairing::peer_id(&oq_dir);
@@ -2923,6 +2925,8 @@ async fn serve(
                     timestamp_ms: now_ms(),
                     mime: "text/plain".into(),
                     text,
+                    origin_id: local_id.clone(),
+                    hops: 0,
                 };
                 let payload = clip.encode_to_vec();
                 if payload.len() <= wire::MAX_PLAINTEXT - 32 {
@@ -3182,13 +3186,19 @@ async fn serve(
                     continue;
             },
             local = clips.recv(), if !heartbeat.awaiting_pong() && control_ready => {
-                let (origin_peer_id, local) = match local {
+                let (origin_peer_id, hops, local) = match local {
+                    Ok(event) if event.hops > MAX_CLIP_HOPS => {
+                        continue;
+                    }
                     Ok(event) if event.origin_peer_id.as_deref() == Some(remote_id.as_str()) => {
                         continue;
                     }
-                    Ok(event) => (event.origin_peer_id, Ok(event.clip)),
-                    Err(e) => (None, Err(e)),
+                    Ok(event) => (event.origin_peer_id, event.hops, Ok(event.clip)),
+                    Err(e) => (None, 0, Err(e)),
                 };
+                let effective_origin_id = origin_peer_id
+                    .clone()
+                    .unwrap_or_else(|| local_id.clone());
                 match local {
                     Ok(clip::Clip::Text(text)) => {
                         if origin_peer_id.is_none() {
@@ -3199,6 +3209,8 @@ async fn serve(
                             timestamp_ms: now_ms(),
                             mime: "text/plain".into(),
                             text,
+                            origin_id: effective_origin_id,
+                            hops,
                         };
                         let payload = clip.encode_to_vec();
                         if payload.len() > wire::MAX_PLAINTEXT - 32 {
@@ -3211,13 +3223,13 @@ async fn serve(
                         metrics.frames_out.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(clip::Clip::Image(png)) => {
-                        info!(bytes = png.len(), "clip image out");
+                        info!(bytes = png.len(), hops, "clip image out");
                         if origin_peer_id.is_none() {
                             let peer_label = desktop_status.peer_name_for(&remote_id);
                             let _ = clipboard_history.record_image("out", &peer_label, png.len(), None);
                         }
                         // Keep the latest clipboard value behind an image already being sent.
-                        match image::Outgoing::new(png) {
+                        match image::Outgoing::new_relayed(png, effective_origin_id, hops) {
                             Ok(image) if outgoing_image.is_none() => outgoing_image = Some(image),
                             Ok(image) => next_image = Some(image),
                             Err(e) => warn!(error = %e, "local clipboard image refused"),
@@ -3667,11 +3679,16 @@ async fn serve(
                     warn!("malformed clipboard text dropped");
                     continue;
                 };
+                let (effective_origin, incoming_hops) = resolve_clip_origin(&clip.origin_id, clip.hops, &remote_id);
+                if effective_origin == local_id {
+                    tracing::debug!("echoed clip text from our own origin dropped");
+                    continue;
+                }
                 if !bridge.record_if_fresh_remote_text(&clip.text) {
                     tracing::debug!(bytes = clip.text.len(), "duplicate or echoed remote clip text dropped");
                     continue;
                 }
-                info!(bytes = clip.text.len(), mime = %clip.mime, "clip text in");
+                info!(bytes = clip.text.len(), mime = %clip.mime, hops = incoming_hops, "clip text in");
                 let relayed_text = clip.text.clone();
                 let peer_label = desktop_status.peer_name_for(&remote_id);
                 let _ = clipboard_history.record_text("in", &peer_label, &relayed_text);
@@ -3679,7 +3696,9 @@ async fn serve(
                 if let Err(e) = image_jobs.try_send(image::IncomingWork::Text(clip.text)) {
                     warn!(error = %e, "could not set the clipboard");
                 }
-                bridge.relay_from_peer(&remote_id, clip::Clip::Text(relayed_text));
+                if incoming_hops < MAX_CLIP_HOPS {
+                    bridge.relay_from_peer(&effective_origin, incoming_hops + 1, clip::Clip::Text(relayed_text));
+                }
             }
             // A bad image is dropped, never fatal — same rule as a bad notification.
             // The peer controls every field here, so a refused header must cost this
@@ -3728,19 +3747,30 @@ async fn serve(
                     Ok(Some(raw_bytes)) => {
                         let photo = assembly.is_photo();
                         let screenshot = assembly.is_screenshot();
+                        let (effective_origin, incoming_hops) = resolve_clip_origin(assembly.origin_id(), assembly.hops(), &remote_id);
                         incoming = None;
+                        if effective_origin == local_id {
+                            tracing::debug!(bytes = raw_bytes.len(), photo, screenshot, "echoed image from our own origin dropped");
+                            continue;
+                        }
                         let relay_to_peers = should_relay_incoming_image(photo, screenshot);
-                        if relay_to_peers && !bridge.record_if_fresh_remote_image(&raw_bytes) {
+                        if !photo && !screenshot && !bridge.record_if_fresh_remote_image(&raw_bytes) {
                             tracing::debug!(bytes = raw_bytes.len(), photo, screenshot, "duplicate or echoed remote image dropped");
                             continue;
                         }
-                        info!(bytes = raw_bytes.len(), photo, screenshot, "image complete");
+                        info!(bytes = raw_bytes.len(), photo, screenshot, hops = incoming_hops, "image complete");
                         if relay_to_peers {
                             let peer_label = desktop_status.peer_name_for(&remote_id);
-                            let label = if screenshot { Some("Screenshot") } else { None };
-                            let _ = clipboard_history.record_image("in", &peer_label, raw_bytes.len(), label);
+                            let _ = clipboard_history.record_image("in", &peer_label, raw_bytes.len(), None);
+                        } else if screenshot {
+                            let peer_label = desktop_status.peer_name_for(&remote_id);
+                            let _ = clipboard_history.record_image("in", &peer_label, raw_bytes.len(), Some("Screenshot"));
                         }
-                        let relay_source = if relay_to_peers { Some(raw_bytes.clone()) } else { None };
+                        let relay_source = if relay_to_peers && incoming_hops < MAX_CLIP_HOPS {
+                            Some(raw_bytes.clone())
+                        } else {
+                            None
+                        };
                         if let Err(e) = image_jobs.try_send(image::IncomingWork::Image {
                             bytes: raw_bytes,
                             photo,
@@ -3750,7 +3780,8 @@ async fn serve(
                         }
                         if let Some(relay_bytes) = relay_source {
                             let bridge_relay = bridge.clone();
-                            let origin = remote_id.clone();
+                            let origin = effective_origin;
+                            let next_hops = incoming_hops + 1;
                             tokio::task::spawn_blocking(move || match image::to_png(&relay_bytes) {
                                 Ok(png) => {
                                     let png_bytes = png.into_owned();
@@ -3764,6 +3795,7 @@ async fn serve(
                                     }
                                     bridge_relay.relay_from_peer(
                                         &origin,
+                                        next_hops,
                                         clip::Clip::Image(Arc::new(png_bytes)),
                                     );
                                 }
@@ -5091,10 +5123,25 @@ fn fail_send_request(
     request.finish(Err(detail.into()));
 }
 
-/// Clipboard images and phone screenshots are relayed to other connected peers.
-/// Camera photos (`photo == true && !screenshot`) are saved to disk without touching clipboards.
+/// Maximum relay hops for clipboard items; stops 4-node cycles even across slow relays.
+const MAX_CLIP_HOPS: u32 = 2;
+
+/// Resolves origin peer and hop count for an incoming clipboard frame.
+/// Legacy peers omit `origin_id`, so we treat the direct sender as origin with hop=1.
+fn resolve_clip_origin(origin_id: &str, hops: u32, remote_id: &str) -> (String, u32) {
+    if origin_id.is_empty() {
+        (remote_id.to_owned(), 1)
+    } else {
+        (origin_id.to_owned(), hops)
+    }
+}
+
+/// Only unflagged clipboard images are relayed as clipboard PNGs.
+/// Screenshots and camera photos (`photo || screenshot`) are captures delivered phone -> desktop
+/// directly; transcoding and re-broadcasting them as clipboard images creates duplicate copies and
+/// bounces them back onto the sending phone's clipboard.
 fn should_relay_incoming_image(photo: bool, screenshot: bool) -> bool {
-    !photo || screenshot
+    !photo && !screenshot
 }
 
 #[cfg(test)]
@@ -5604,10 +5651,19 @@ mod peer_tests {
     }
 
     #[test]
-    fn incoming_image_relay_policy_includes_screenshots_but_not_camera_photos() {
+    fn incoming_image_relay_policy_relays_only_clipboard_images() {
         assert!(should_relay_incoming_image(false, false));
-        assert!(should_relay_incoming_image(true, true));
-        assert!(should_relay_incoming_image(false, true));
+        assert!(!should_relay_incoming_image(true, true));
+        assert!(!should_relay_incoming_image(false, true));
         assert!(!should_relay_incoming_image(true, false));
+        assert_eq!(
+            resolve_clip_origin("", 0, "phone-a"),
+            ("phone-a".to_owned(), 1)
+        );
+        assert_eq!(
+            resolve_clip_origin("origin-pc", 2, "phone-a"),
+            ("origin-pc".to_owned(), 2)
+        );
+        assert_eq!(MAX_CLIP_HOPS, 2);
     }
 }

@@ -9,8 +9,9 @@ import java.util.Base64
 internal object PhoneMeshPolicy {
     const val PHONE_LAN_PORT = 41114
     private const val P2P_DOMAIN = "conduit-p2p-v1:"
-    private const val TEXT_WINDOW_MS = 3000L
-    internal const val IMAGE_WINDOW_MS = 30_000L
+    private const val TEXT_WINDOW_MS = 30_000L
+    internal const val IMAGE_WINDOW_MS = 300_000L
+    const val MAX_CLIP_HOPS = 2
     private val rng = SecureRandom()
     private val HEX = "0123456789abcdef".toCharArray()
 
@@ -46,8 +47,23 @@ internal object PhoneMeshPolicy {
     // between their connected phones. Allowing phone-origin -> desktop or desktop-origin -> phone
     // relaying on phones creates a 3-node cycle (PC -> Phone A -> Phone B -> PC), so phones only
     // bridge desktop-to-desktop (PC1 -> Phone -> PC2).
-    fun shouldRelayClip(originIsPhone: Boolean, targetIsPhone: Boolean): Boolean =
-        !originIsPhone && !targetIsPhone
+    fun shouldRelayClip(
+        originIsPhone: Boolean,
+        targetIsPhone: Boolean,
+        originId: String = "",
+        targetId: String = "",
+        hops: Int = 0,
+        maxHops: Int = MAX_CLIP_HOPS,
+    ): Boolean = !originIsPhone && !targetIsPhone &&
+        hops < maxHops &&
+        (originId.isEmpty() || targetId != originId)
+
+    /
+     * Resolves origin device id and hop count for an incoming clipboard frame.
+     * Legacy peers omit `originId`, so treat the direct sender as origin at hop=1.
+     /
+    fun resolveClipOrigin(originId: String, hops: Int, remoteId: String?): Pair<String, Int> =
+        if (originId.isEmpty()) (remoteId.orEmpty() to 1) else (originId to hops)
 
     fun shouldSuppressIncomingText(
         normalised: String,
@@ -87,7 +103,7 @@ internal object PhoneMeshPolicy {
 
     // Bounded multi-entry text cache so concurrent multi-peer relays never duplicate history.
     class RecentTextCache(
-        private val capacity: Int = 8,
+        private val capacity: Int = 64,
         private val windowMs: Long = TEXT_WINDOW_MS,
     ) {
         private val entries = LinkedHashMap<String, Long>()
@@ -130,7 +146,7 @@ internal object PhoneMeshPolicy {
 
     // Bounded multi-entry image hash cache so alternating/re-encoded images never loop.
     class RecentImageCache(
-        private val capacity: Int = 8,
+        private val capacity: Int = 64,
         private val windowMs: Long = IMAGE_WINDOW_MS,
     ) {
         private val entries = LinkedHashMap<String, Long>()

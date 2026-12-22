@@ -1287,13 +1287,16 @@ class SyncService : Service() {
                         }
                     }
 
-                    override fun onText(text: String) = onRemoteText(text, knownPeer)
+                    override fun onText(text: String, originId: String, hops: Int) =
+                        onRemoteText(text, knownPeer, originId, hops)
 
                     override fun onImage(
                         png: ByteArray,
                         photo: Boolean,
                         screenshot: Boolean,
-                    ) = onRemoteImage(png, photo, screenshot, knownPeer)
+                        originId: String,
+                        hops: Int,
+                    ) = onRemoteImage(png, photo, screenshot, knownPeer, originId, hops)
 
                     override fun onTransfer(transfer: FileTransfer) {
                         main.post {
@@ -1581,6 +1584,7 @@ class SyncService : Service() {
             links = { captureLinks().map { it.second } },
             phoneLinks = { phoneCaptureLinks().map { it.second } },
             onPayloadReady = ::recordLocalImageHash,
+            localDeviceId = { localDeviceId },
         )
         activeLink = null
         phonePeerListener = PhonePeerListener(
@@ -1608,9 +1612,9 @@ class SyncService : Service() {
                 networkAvailable = { networkUp },
                 localLanHint = { phonePeerListener.localLanHint() },
                 onChange = { publishPeerConnections() },
-                onIncomingText = { id, text -> onRemoteText(text, id) },
-                onIncomingImage = { id, png, photo, screenshot ->
-                    onRemoteImage(png, photo, screenshot, id)
+                onIncomingText = { id, text, originId, hops -> onRemoteText(text, id, originId, hops) },
+                onIncomingImage = { id, png, photo, screenshot, originId, hops ->
+                    onRemoteImage(png, photo, screenshot, id, originId, hops)
                 },
                 onTransferEvent = { peerId, transfer ->
                     main.post {
@@ -2893,8 +2897,8 @@ class SyncService : Service() {
                         }, 150L)
                     }
                 }
-                override fun onText(text: String) = Unit
-                override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean) = Unit
+                override fun onText(text: String, originId: String, hops: Int) = Unit
+                override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean, originId: String, hops: Int) = Unit
                 override fun onTransfer(transfer: FileTransfer) = Unit
                 override fun onSendRejected(reason: String) = Unit
                 override fun authorizePeer(deviceId: String, viaRelay: Boolean, remotePairing: Boolean): Boolean {
@@ -3185,7 +3189,7 @@ class SyncService : Service() {
                 recentTexts.record(text, now)
             }
             History.record(Direction.Sent, text)
-            destination.sendText(text)
+            destination.sendText(text, originId = localDeviceId, hops = 0)
             return
         }
         val clip = intent.clipData
@@ -3398,7 +3402,7 @@ class SyncService : Service() {
             recentTexts.record(text, now)
         }
         History.record(Direction.Sent, text)
-        clipboardLinks().forEach { (_, destination) -> destination.sendText(text) }
+        clipboardLinks().forEach { (_, destination) -> destination.sendText(text, originId = localDeviceId, hops = 0) }
     }
 
     /**
@@ -3434,7 +3438,7 @@ class SyncService : Service() {
                 loaded
             }
         clipboardLinks().forEach { (_, destination) ->
-            destination.sendImage("clip image", emptyIsNoop = true) { payload.value }
+            destination.sendImage("clip image", emptyIsNoop = true, originId = localDeviceId, hops = 0) { payload.value }
         }
     }
 
@@ -3442,7 +3446,9 @@ class SyncService : Service() {
         png: ByteArray,
         photo: Boolean,
         screenshot: Boolean,
-        origin: String?,
+        senderId: String?,
+        wireOriginId: String = "",
+        wireHops: Int = 0,
     ) {
         if (photo || screenshot) {
             // Capture images only ever travel phone -> desktop. The compatibility photo bit
@@ -3451,7 +3457,12 @@ class SyncService : Service() {
             Log.i(TAG, "$kind in: ${png.size} B, dropped; the desktop does not send captures")
             return
         }
-        if (!isClipboardEnabledFor(origin)) return
+        if (!isClipboardEnabledFor(senderId)) return
+        val (effectiveOrigin, incomingHops) = PhoneMeshPolicy.resolveClipOrigin(wireOriginId, wireHops, senderId)
+        if (effectiveOrigin == localDeviceId) {
+            Log.d(TAG, "echoed image from our own origin dropped")
+            return
+        }
         val hash = PhoneMeshPolicy.imageDigestHex(png)
         val now = SystemClock.elapsedRealtime()
         val acceptImage =
@@ -3478,13 +3489,13 @@ class SyncService : Service() {
             Log.d(TAG, "duplicate or echoed remote image dropped")
             return
         }
-        Log.i(TAG, "clip image in: ${png.size} B")
+        Log.i(TAG, "clip image in: " + png.size + " B (hops=" + incomingHops + ")")
         History.record(Direction.Received, "Image, ${png.size / 1024} kB", image = true)
-        val originIsPhone = origin != null && desktopFeaturesSnapshot[origin]?.isPhone == true
+        val originIsPhone = effectiveOrigin.isNotEmpty() && desktopFeaturesSnapshot[effectiveOrigin]?.isPhone == true
         clipboardLinks().forEach { (id, destination) ->
             val targetIsPhone = desktopFeaturesSnapshot[id]?.isPhone == true
-            if (id != origin && PhoneMeshPolicy.shouldRelayClip(originIsPhone, targetIsPhone)) {
-                destination.sendImage("clipboard image", emptyIsNoop = true) {
+            if (id != senderId && PhoneMeshPolicy.shouldRelayClip(originIsPhone, targetIsPhone, effectiveOrigin, id, incomingHops)) {
+                destination.sendImage("clipboard image", emptyIsNoop = true, originId = effectiveOrigin, hops = incomingHops + 1) {
                     Images.Payload(png, "image/png")
                 }
             }
@@ -3499,9 +3510,16 @@ class SyncService : Service() {
 
     private fun onRemoteText(
         text: String,
-        origin: String?,
+        senderId: String?,
+        wireOriginId: String = "",
+        wireHops: Int = 0,
     ) {
-        if (!isClipboardEnabledFor(origin)) return
+        if (!isClipboardEnabledFor(senderId)) return
+        val (effectiveOrigin, incomingHops) = PhoneMeshPolicy.resolveClipOrigin(wireOriginId, wireHops, senderId)
+        if (effectiveOrigin == localDeviceId) {
+            Log.d(TAG, "echoed text from our own origin dropped")
+            return
+        }
         val normalised = text.replace("\r\n", "\n")
         val now = SystemClock.elapsedRealtime()
         val acceptText =
@@ -3524,13 +3542,13 @@ class SyncService : Service() {
                 }
             }
         if (!acceptText) return
-        Log.i(TAG, "clip text in: ${normalised.length} chars")
+        Log.i(TAG, "clip text in: " + normalised.length + " chars (hops=" + incomingHops + ")")
         History.record(Direction.Received, normalised)
-        val originIsPhone = origin != null && desktopFeaturesSnapshot[origin]?.isPhone == true
+        val originIsPhone = effectiveOrigin.isNotEmpty() && desktopFeaturesSnapshot[effectiveOrigin]?.isPhone == true
         clipboardLinks().forEach { (id, destination) ->
             val targetIsPhone = desktopFeaturesSnapshot[id]?.isPhone == true
-            if (id != origin && PhoneMeshPolicy.shouldRelayClip(originIsPhone, targetIsPhone)) {
-                destination.sendText(normalised)
+            if (id != senderId && PhoneMeshPolicy.shouldRelayClip(originIsPhone, targetIsPhone, effectiveOrigin, id, incomingHops)) {
+                destination.sendText(normalised, originId = effectiveOrigin, hops = incomingHops + 1)
             }
         }
         main.post {

@@ -20,6 +20,7 @@ class Screenshots(
     private val links: () -> List<Link>,
     private val phoneLinks: () -> List<Link> = { emptyList() },
     private val onPayloadReady: (ByteArray) -> Unit = {},
+    private val localDeviceId: () -> String = { "" },
 ) {
     private var since = 0L
     private var active = false
@@ -36,13 +37,14 @@ class Screenshots(
         val payload = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
             next()?.also { onPayloadReady(it.bytes) }
         }
+        val originId = localDeviceId()
         desktops.forEach { link ->
-            link.sendImage("screenshot", photo = true, screenshot = true, emptyIsNoop = true) {
+            link.sendImage("screenshot", photo = true, screenshot = true, emptyIsNoop = true, originId = originId, hops = 0) {
                 payload.value
             }
         }
         phones.forEach { link ->
-            link.sendImage("screenshot", photo = false, screenshot = false, emptyIsNoop = true) {
+            link.sendImage("screenshot", photo = false, screenshot = false, emptyIsNoop = true, originId = originId, hops = 0) {
                 payload.value
             }
         }

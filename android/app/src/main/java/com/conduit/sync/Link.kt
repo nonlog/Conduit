@@ -177,7 +177,7 @@ class Link(
             peer: String?,
         )
 
-        fun onText(text: String)
+        fun onText(text: String, originId: String = "", hops: Int = 0)
 
         /**
          * A complete image. [photo] is the backward-compatible non-clipboard marker;
@@ -187,6 +187,8 @@ class Link(
             png: ByteArray,
             photo: Boolean,
             screenshot: Boolean,
+            originId: String = "",
+            hops: Int = 0,
         )
 
         /** A real bulk payload completed; used only for passive Relay quality learning. */
@@ -475,6 +477,8 @@ class Link(
         photo: Boolean = false,
         screenshot: Boolean = false,
         emptyIsNoop: Boolean = false,
+        originId: String = "",
+        hops: Int = 0,
         load: () -> Images.Payload?,
     ) {
         val owner = current?.takeIf { it.authenticated && usable(it) }
@@ -508,7 +512,7 @@ class Link(
                     if (!usable(owner)) return@bulk false
                     size = payload.bytes.size.toLong()
                     started = SystemClock.elapsedRealtime()
-                    outgoing = Images.Outgoing(payload, photo, screenshot)
+                    outgoing = Images.Outgoing(payload, photo, screenshot, originId, hops)
                 }
                 try {
                     val done = requireNotNull(outgoing).step { kind, bytes -> wire(owner, kind, bytes) }
@@ -891,6 +895,8 @@ class Link(
     fun sendText(
         text: String,
         reportOffline: Boolean = false,
+        originId: String = "",
+        hops: Int = 0,
     ) {
         val clip =
             ClipText
@@ -898,6 +904,8 @@ class Link(
                 .setText(text)
                 .setMime("text/plain")
                 .setTimestampMs(System.currentTimeMillis())
+                .setOriginId(originId)
+                .setHops(hops)
                 .build()
         send(Kind.CLIP_TEXT, clip.toByteArray(), "clip", reportOffline = reportOffline, priority = true)
     }
@@ -1301,7 +1309,8 @@ class Link(
             }
 
             Kind.CLIP_TEXT -> {
-                events.onText(ClipText.parseFrom(envelope.payload).text)
+                val clip = ClipText.parseFrom(envelope.payload)
+                events.onText(clip.text, clip.originId, clip.hops)
             }
 
             Kind.NOTIF_ACTION -> {
@@ -1335,7 +1344,7 @@ class Link(
                     assembly.push(chunk)?.let { bytes ->
                         owner.image = null
                         events.onBulkTransfer(bytes.size.toLong(), (SystemClock.elapsedRealtime() - owner.imageStarted).coerceAtLeast(1L))
-                        events.onImage(bytes, assembly.photo, assembly.screenshot)
+                        events.onImage(bytes, assembly.photo, assembly.screenshot, assembly.originId, assembly.hops)
                     }
                 } catch (e: Exception) {
                     owner.image = null

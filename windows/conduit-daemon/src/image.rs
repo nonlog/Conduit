@@ -309,11 +309,20 @@ pub fn processor(
 pub struct Outgoing {
     png: std::sync::Arc<Vec<u8>>,
     id: Vec<u8>,
+    origin_id: String,
+    hops: u32,
     next: usize,
     header: bool,
 }
 impl Outgoing {
     pub fn new(png: impl Into<std::sync::Arc<Vec<u8>>>) -> Result<Self> {
+        Self::new_relayed(png, String::new(), 0)
+    }
+    pub fn new_relayed(
+        png: impl Into<std::sync::Arc<Vec<u8>>>,
+        origin_id: String,
+        hops: u32,
+    ) -> Result<Self> {
         let png = png.into();
         if png.is_empty() || png.len() > crate::clip::MAX_IMAGE {
             return Err(anyhow!("invalid image length"));
@@ -321,6 +330,8 @@ impl Outgoing {
         Ok(Self {
             png,
             id: crate::transfer::new_id()?,
+            origin_id,
+            hops,
             next: 0,
             header: false,
         })
@@ -340,6 +351,8 @@ impl Outgoing {
                 header_id: self.id.clone(),
                 photo: false,
                 screenshot: false,
+                origin_id: self.origin_id.clone(),
+                hops: self.hops,
             };
             return Some((pb::Kind::ClipImageHeader, header.encode_to_vec()));
         }
@@ -371,6 +384,8 @@ pub struct Assembly {
     id: Vec<u8>,
     photo: bool,
     screenshot: bool,
+    origin_id: String,
+    hops: u32,
     expect: u32,
     next: u32,
     total: usize,
@@ -409,6 +424,8 @@ impl Assembly {
             id: header.header_id.clone(),
             photo: header.photo,
             screenshot: header.screenshot,
+            origin_id: header.origin_id.clone(),
+            hops: header.hops,
             expect,
             next: 0,
             total,
@@ -471,6 +488,14 @@ impl Assembly {
     /// a new desktop label and handle the capture correctly.
     pub fn is_screenshot(&self) -> bool {
         self.screenshot
+    }
+
+    pub fn origin_id(&self) -> &str {
+        &self.origin_id
+    }
+
+    pub fn hops(&self) -> u32 {
+        self.hops
     }
 }
 
@@ -594,6 +619,8 @@ mod tests {
             header_id: vec![7; 16],
             photo: false,
             screenshot: false,
+            origin_id: String::new(),
+            hops: 0,
         }
     }
 

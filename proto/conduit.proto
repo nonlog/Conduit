@@ -112,6 +112,8 @@ message ClipText {
   string text         = 1;  // normalized CRLF -> LF before send
   uint64 timestamp_ms = 2;
   string mime         = 3;  // "text/plain"
+  string origin_id    = 4;  // originating device_id; empty from legacy peers
+  uint32 hops         = 5;  // 0 = direct from origin; relays increment and stop at max_hops
 }
 
 message ClipImageHeader {
@@ -130,6 +132,8 @@ message ClipImageHeader {
   // alongside this field for backward-safe behaviour; this flag only changes the toast's
   // meaning/text and lets future capture-specific behaviour stay unambiguous.
   bool   screenshot   = 9;
+  string origin_id    = 10; // originating device_id; empty from legacy peers
+  uint32 hops         = 11; // 0 = direct from origin; relays increment and stop at max_hops
 }
 
 message ClipImageChunk {

@@ -103,7 +103,13 @@ object Images {
     }
 
     /** Clipboard/photo buffers are capped at MAX_IMAGE; only one is loaded by the bulk lane. */
-    class Outgoing(payload: Payload, photo: Boolean, screenshot: Boolean) {
+    class Outgoing(
+        payload: Payload,
+        photo: Boolean,
+        screenshot: Boolean,
+        originId: String = "",
+        hops: Int = 0,
+    ) {
         private val bytes = payload.bytes
         private val id = ByteString.copyFrom(transferIdBytes(newTransferId()))
         private val count = (bytes.size + CHUNK - 1) / CHUNK
@@ -118,6 +124,8 @@ object Images {
             .setHeaderId(id)
             .setPhoto(photo)
             .setScreenshot(screenshot)
+            .setOriginId(originId)
+            .setHops(hops)
             .build()
         /** Returns true after the final frame, never queues thousands of frame objects. */
         fun step(send: (Kind, ByteArray) -> Unit): Boolean {
@@ -174,6 +182,8 @@ object Images {
         val photo: Boolean,
         /** Explicit screenshot marker. It takes precedence over [photo] semantically. */
         val screenshot: Boolean,
+        val originId: String,
+        val hops: Int,
         private val expect: Int,
         private val total: Int,
         private val chunkSize: Int,
@@ -211,7 +221,7 @@ object Images {
                     "header claims ${header.chunkCount} chunks, $total B in $chunk B needs $expect"
                 }
                 require(header.headerId.size() in 1..64) { "invalid image id" }
-                return Assembly(header.headerId, header.photo, header.screenshot, expect, total, chunk)
+                return Assembly(header.headerId, header.photo, header.screenshot, header.originId, header.hops, expect, total, chunk)
             }
         }
     }
