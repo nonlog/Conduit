@@ -2598,7 +2598,7 @@ class SyncService : Service() {
             return
         }
         val hinted = resolveLocalTetherTarget(hint)
-            ?: if (!onTailscale) LanDiscoveryPolicy.tailscaleTarget(hint) else null
+            ?: (if (!onTailscale) LanDiscoveryPolicy.tailscaleTarget(hint) else null)
             ?: return
         relayLanRecheckDone = true
         Log.i(TAG, "upgradable route with direct target; dialling desktop at $hinted")

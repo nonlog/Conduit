@@ -111,7 +111,7 @@ enum Preamble {
 }
 
 enum WaitOutcome {
-    Spliced(TcpStream),
+    Spliced(TcpStream, TcpStream),
     Parked(bool),
 }
 
@@ -190,7 +190,7 @@ async fn arrive(
     let outcome = {
         let mut map = waiting.lock().await;
         match map.remove(&(id.clone(), want)) {
-            Some(waiter) => WaitOutcome::Spliced(waiter),
+            Some(waiter) => WaitOutcome::Spliced(waiter, stream),
             None => {
                 if map.len() >= MAX_WAITING {
                     bail!("{} peers already waiting, refusing this one", map.len());
@@ -216,8 +216,8 @@ async fn arrive(
             }
         }
     };
-    let mut waiter = match outcome {
-        WaitOutcome::Spliced(waiter) => waiter,
+    let (mut waiter, mut stream) = match outcome {
+        WaitOutcome::Spliced(waiter, stream) => (waiter, stream),
         WaitOutcome::Parked(is_responder) => {
             if is_responder {
                 notify_watchers(watchers, &id).await;
