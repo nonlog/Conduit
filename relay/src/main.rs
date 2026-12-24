@@ -267,8 +267,8 @@ async fn arrive(
 /// any Noise byte. Role markers deliberately sit outside the base64url alphabet, so byte five
 /// is an unambiguous discriminator and no version field is needed for this transition.
 fn waiter_is_stale(parked: &Parked, role: u8) -> bool {
-    if role == INITIATOR && parked.parked_at.elapsed() > INITIATOR_MAX_WAIT {
-        return true;
+    if role == INITIATOR {
+        return parked.parked_at.elapsed() > INITIATOR_MAX_WAIT;
     }
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
@@ -899,7 +899,9 @@ mod tests {
         let dead_phone = dial_as(addr, ID, INITIATOR).await;
         await_waiter_as(&waiting, ID, INITIATOR).await;
         drop(dead_phone);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(p) = waiting.lock().await.get_mut(&(ID.to_owned(), INITIATOR)) {
+            p.parked_at = Instant::now() - INITIATOR_MAX_WAIT - Duration::from_secs(1);
+        }
 
         let mut watcher = dial_presence(addr).await;
         let mut set = vec![PRESENCE_SET, 1];
