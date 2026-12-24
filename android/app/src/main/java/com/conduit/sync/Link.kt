@@ -149,6 +149,50 @@ internal fun shouldRetryLanThroughSystemRoute(
         !ip.isMulticastAddress && !isVpnFakeIp(ip) && isNetworkBindingDenied(error)
 }
 
+internal fun probeDirectTcpReachableWith(
+    address: InetSocketAddress,
+    hasNetwork: Boolean,
+    connectAttempt: (useNetwork: Boolean) -> Unit,
+): Boolean {
+    if (!hasNetwork) {
+        return runCatching {
+            connectAttempt(false)
+            true
+        }.getOrDefault(false)
+    }
+    return try {
+        connectAttempt(true)
+        true
+    } catch (denied: SocketException) {
+        if (!shouldRetryLanThroughSystemRoute(address, denied)) return false
+        runCatching {
+            connectAttempt(false)
+            true
+        }.getOrDefault(false)
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+/**
+ * Probes whether a paired LAN peer is directly reachable over TCP, mirroring [Link]'s own
+ * VPN `EPERM` fallback: if explicit physical-network binding is denied by a non-bypass VPN,
+ * retry once on the system route rather than falsely failing LAN upgrade probes in 5 ms.
+ */
+internal fun probeDirectTcpReachable(
+    address: InetSocketAddress,
+    network: Network?,
+    timeoutMs: Int = 1_500,
+): Boolean =
+    probeDirectTcpReachableWith(address, hasNetwork = network != null) { useNetwork ->
+        Socket().use { s ->
+            if (useNetwork && network != null) {
+                network.bindSocket(s)
+            }
+            s.connect(address, timeoutMs)
+        }
+    }
+
 /**
  * Each connection owns its reader and receive state. One blocked scheduler thread owns all
  * Noise application writes, taking one bulk frame per turn. Controls can run between chunks.
@@ -820,7 +864,8 @@ class Link(
         rendezvous: String,
         fallbackIp: String? = null,
         initiator: Boolean = true,
-    ) = dial(relay, rendezvous, fallbackIp, null, null, initiator)
+        waitDeadlineMs: Int? = null,
+    ) = dial(relay, rendezvous, fallbackIp, null, null, initiator, waitDeadlineMs)
 
     fun connectViaIroh(peerIrohId: String) =
         dial(InetSocketAddress.createUnresolved("127.0.0.1", 1), null, null, null, peerIrohId, true)
@@ -835,7 +880,16 @@ class Link(
             if (spent) return false
             val existing = current
             if (existing != null && existing.authenticated && !existing.viaRelay && usable(existing)) {
-                return false
+                val existingRoute = runCatching {
+                    LanDiscoveryPolicy.routeLabel(InetSocketAddress(existing.socket.inetAddress, existing.socket.port))
+                }.getOrDefault("LAN")
+                val incomingRoute = runCatching {
+                    LanDiscoveryPolicy.routeLabel(InetSocketAddress(socket.inetAddress, socket.port))
+                }.getOrDefault("LAN")
+                val isTailscaleToLanUpgrade = existingRoute == "Tailscale" && incomingRoute == "LAN"
+                if (!isTailscaleToLanUpgrade) {
+                    return false
+                }
             }
             if (existing != null && hasActiveFileTransfers) {
                 return false
@@ -857,13 +911,14 @@ class Link(
         network: Network?,
         irohPeerId: String?,
         initiator: Boolean = true,
+        waitDeadlineMs: Int? = null,
     ) {
         synchronized(connectionLock) {
             if (spent || current?.socket?.isClosed == false) return
             val owner = Connection(opened.incrementAndGet(), network, viaRelay = rendezvous != null || irohPeerId != null)
             current = owner
             events.onState(LinkState.Discovering, null)
-            Thread({ pump(owner, address, rendezvous, fallbackIp, network, irohPeerId, initiator) }, "conduit-recv").start()
+            Thread({ pump(owner, address, rendezvous, fallbackIp, network, irohPeerId, initiator, waitDeadlineMs) }, "conduit-recv").start()
         }
     }
 
@@ -1099,6 +1154,7 @@ class Link(
         network: Network?,
         irohPeerId: String?,
         initiator: Boolean = true,
+        waitDeadlineMs: Int? = null,
     ) {
         var established = false
         try {
@@ -1131,7 +1187,7 @@ class Link(
                     sock.sendBufferSize =
                         if (rendezvous != null || irohPeerId != null) RELAY_SEND_BUFFER_BYTES else DIRECT_SEND_BUFFER_BYTES
                 }
-                sock.soTimeout = initialReadDeadlineMs(rendezvous, initiator)
+                sock.soTimeout = waitDeadlineMs ?: initialReadDeadlineMs(rendezvous, initiator)
                 val connectTimeout =
                     when {
                         rendezvous == null && irohPeerId == null && target.address?.isLoopbackAddress == true -> 1_200

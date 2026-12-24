@@ -424,12 +424,40 @@ class SyncService : Service() {
     /** Set from the network callback, so a re-dial never has to ask the platform. */
     @Volatile private var networkUp = false
 
-    /** Guards duplicate callbacks while one bounded Relay-to-LAN discovery window is active/done. */
+    /** Guards duplicate callbacks while one bounded Relay/Tailscale-to-LAN discovery window is active/done. */
     @Volatile private var relayLanRecheckDone = false
     @Volatile private var lanHandoffProbeInFlight = false
+    @Volatile private var primarySleepingForPresence = false
+    private lateinit var presenceClient: RelayPresenceClient
+
+    private fun isUpgradeablePrimaryRoute(): Boolean =
+        relayAttemptConnected || LinkStatus.path == "Tailscale"
+
+    private fun isPresenceActive(): Boolean =
+        ::presenceClient.isInitialized && presenceClient.isAvailable && relayEndpoints.isNotEmpty()
+
+    private fun syncPresenceWatch() {
+        if (destroyed || !::presenceClient.isInitialized) return
+        if (!Settings.linkWanted || !networkUp) {
+            presenceClient.setWatchedIds(emptySet())
+            return
+        }
+        val ids = LinkedHashSet<String>()
+        val peer = knownPeer
+        if (primarySleepingForPresence && peer != null && !primaryPaused() &&
+            !pairingActive() && LinkStatus.state != LinkState.Connected
+        ) {
+            ids.add(peer)
+        }
+        if (::companions.isInitialized) {
+            ids.addAll(companions.presenceWatchIds())
+        }
+        presenceClient.setWatchedIds(ids)
+    }
+
     private val relayLanUpgradeTick = object : Runnable {
         override fun run() {
-            if (destroyed || !Settings.linkWanted || !relayAttemptConnected || pairingRemoteIsPhone) return
+            if (destroyed || !Settings.linkWanted || !isUpgradeablePrimaryRoute() || pairingRemoteIsPhone) return
             if (physicalLanNetwork() != null) {
                 relayLanRecheckDone = false
                 failedCrossSubnetHint = null
@@ -740,6 +768,7 @@ class SyncService : Service() {
                     if (previousDefault != null && previousDefault != net) {
                         consecutiveShortSessions = 0
                         IrohBridge.networkChanged()
+                        if (::presenceClient.isInitialized) presenceClient.onNetworkChanged()
                     }
                     cancelRetry()
                     // onAvailable can repeat the current default. Only a new default
@@ -792,6 +821,10 @@ class SyncService : Service() {
                     // alternate network is already up; otherwise it may look connected for
                     // ten minutes. Keep an independently bound physical LAN stream intact.
                     IrohBridge.networkChanged()
+                    if (::presenceClient.isInitialized) {
+                        presenceClient.onNetworkChanged()
+                        syncPresenceWatch()
+                    }
                     if (!isLocalUnboundDirectSession() && (link.boundNetwork == null || link.isBoundTo(net) || !networkUp)) {
                         Log.i(TAG, "default network lost: $net; closing obsolete session")
                         relayLanRecheckDone = false
@@ -925,7 +958,7 @@ class SyncService : Service() {
                 lanHintAttemptNetwork = null
                 immediateRedialOnIdle = true
                 link.disconnect()
-            } else if (LinkStatus.state == LinkState.Connected && relayAttemptConnected) {
+            } else if (LinkStatus.state == LinkState.Connected && isUpgradeablePrimaryRoute()) {
                 maybeRecheckLanAfterRelay(net)
             } else if (LinkStatus.state != LinkState.Connected) {
                 if (pairingActive()) retryPairing(net) else redial(net)
@@ -1026,15 +1059,21 @@ class SyncService : Service() {
                                     relayAttemptConnected = true
                                     relayLanRecheckDone = false
                                     relayConnectedAtMs = nowElapsed
+                                } else if (LinkStatus.path == "Tailscale") {
+                                    relayLanRecheckDone = false
                                 }
                                 cancelRetry()
                                 main.post {
+                                    if (primarySleepingForPresence) {
+                                        primarySleepingForPresence = false
+                                        syncPresenceWatch()
+                                    }
                                     if (pairingRemoteIsPhone) return@post
                                     cancelOfflineDemotion()
                                     showLinkedNotification()
                                     maybeRecheckLanAfterRelay()
                                     main.removeCallbacks(relayLanUpgradeTick)
-                                    if (relayAttemptConnected) {
+                                    if (isUpgradeablePrimaryRoute()) {
                                         main.postDelayed(relayLanUpgradeTick, 20_000L)
                                     }
                                     knownPeer?.let { flushOfflineQueue(it, link) }
@@ -1471,7 +1510,7 @@ class SyncService : Service() {
                         relayLanHint = normalized
                         if (normalized != null) {
                             main.post {
-                                if (!destroyed && relayAttemptConnected) {
+                                if (!destroyed && isUpgradeablePrimaryRoute()) {
                                     if (changed) relayLanRecheckDone = false
                                     if (!relayLanRecheckDone) maybeRecheckLanAfterRelay()
                                 }
@@ -1496,6 +1535,7 @@ class SyncService : Service() {
                             if (!changed) return@post
                             RelayCatalog.save(filesDir, parsed)
                             relayEndpoints = parsed
+                            if (::presenceClient.isInitialized) presenceClient.updateEndpoints()
                             Log.i(
                                 TAG,
                                 "synced ${parsed.size} relay(s) from desktop: ${parsed.joinToString { "${it.id}(${it.host}:${it.port})" }}",
@@ -1539,7 +1579,7 @@ class SyncService : Service() {
                             return@post
                         }
                         if (target.network?.let(::isPhysicalLanNetwork) == false) return@post
-                        if (LinkStatus.state == LinkState.Connected && relayAttemptConnected) {
+                        if (LinkStatus.state == LinkState.Connected && isUpgradeablePrimaryRoute()) {
                             beginLanHandoff(target)
                         } else if (LinkStatus.state != LinkState.Connected) {
                             LinkStatus.path = "LAN"
@@ -1549,7 +1589,7 @@ class SyncService : Service() {
                     }
                 },
                 onEmpty = {
-                    if (LinkStatus.state == LinkState.Connected && relayAttemptConnected) {
+                    if (LinkStatus.state == LinkState.Connected && isUpgradeablePrimaryRoute()) {
                         Log.i(TAG, "post-relay LAN recheck found nothing; keeping Relay")
                     } else if (pairingActive()) {
                         LinkStatus.state = LinkState.Pairing
@@ -1601,6 +1641,42 @@ class SyncService : Service() {
                 }
             },
         )
+        presenceClient =
+            RelayPresenceClient(
+                endpointsProvider = { relayEndpoints },
+                networkAvailable = { networkUp },
+                onPeerOnline = { rendezvousId ->
+                    main.post {
+                        if (destroyed || !Settings.linkWanted || !networkUp) return@post
+                        if (rendezvousId == knownPeer && primarySleepingForPresence &&
+                            !primaryPaused() && !pairingActive() &&
+                            LinkStatus.state != LinkState.Connected && !link.hasOpenSocket
+                        ) {
+                            Log.i(TAG, "relay presence woke offline primary desktop ${rendezvousId.take(8)}")
+                            primarySleepingForPresence = false
+                            syncPresenceWatch()
+                            cancelRetry()
+                            redial()
+                        } else if (::companions.isInitialized) {
+                            companions.wakeByPresence(rendezvousId)
+                        }
+                    }
+                },
+                onAvailabilityChanged = { available ->
+                    main.post {
+                        if (destroyed) return@post
+                        if (!available && primarySleepingForPresence && Settings.linkWanted &&
+                            networkUp && !primaryPaused() && !pairingActive() &&
+                            LinkStatus.state != LinkState.Connected && !link.hasOpenSocket
+                        ) {
+                            primarySleepingForPresence = false
+                            retryMs = RETRY_MAX_MS
+                            scheduleRetry()
+                        }
+                        if (::companions.isInitialized) companions.onPresenceAvailabilityChanged(available)
+                    }
+                },
+            )
         companions =
             CompanionLinks(
                 context = this,
@@ -1678,6 +1754,8 @@ class SyncService : Service() {
                 onPeerRoster = { peerId, roster -> main.post { if (!destroyed) updateDesktopRoster(peerId, roster) } },
                 onPeerKind = { peerId, isPhone -> PairedDesktops.setIsPhone(filesDir, peerId, isPhone) },
                 resolveHintTarget = { hint, net, skipCross -> resolveDirectHintTarget(hint, net, skipCross) },
+                presenceAvailable = { isPresenceActive() },
+                onPresenceWatchChanged = { syncPresenceWatch() },
             )
         companions.reconcile(knownPeer)
 
@@ -1762,7 +1840,7 @@ class SyncService : Service() {
                 if (intent?.action != ACTION_TETHER_STATE_CHANGED) return
                 main.post {
                     if (destroyed || !Settings.linkWanted) return@post
-                    if (LinkStatus.state == LinkState.Connected && relayAttemptConnected) {
+                    if (LinkStatus.state == LinkState.Connected && isUpgradeablePrimaryRoute()) {
                         relayLanRecheckDone = false
                         maybeRecheckLanAfterRelay()
                     } else if (isLocalUnboundDirectSession() && LinkStatus.path == "LAN") {
@@ -2173,6 +2251,7 @@ class SyncService : Service() {
         PluginBoundary.unbindAll(this)
         PeerCapabilities.reset()
         discovery.stop()
+        if (::presenceClient.isInitialized) presenceClient.close()
         queueIo.shutdownNow()
         link.close()
         IrohBridge.stop()
@@ -2205,6 +2284,8 @@ class SyncService : Service() {
         main.removeCallbacks(pairingRetry)
         cancelOfflineDemotion()
         discovery.stop()
+        primarySleepingForPresence = false
+        syncPresenceWatch()
         clearRelayPlan()
         link.disconnect()
         if (::phonePeerListener.isInitialized) phonePeerListener.stop()
@@ -2278,6 +2359,16 @@ class SyncService : Service() {
                 showPairingNotification()
                 return@post
             }
+            if (isPresenceActive() && knownPeer != null) {
+                primarySleepingForPresence = true
+                LinkStatus.state = LinkState.Idle
+                LinkStatus.path = null
+                hideLinkNotification()
+                publishPeerConnections()
+                syncPresenceWatch()
+                Log.i(TAG, "primary peer offline; sleeping quietly on relay presence")
+                return@post
+            }
             LinkStatus.state = LinkState.Retrying
             hideLinkNotification()
             val ceiling = retryCeilingMs(SystemClock.uptimeMillis(), recoveryUntilUptimeMs)
@@ -2315,6 +2406,8 @@ class SyncService : Service() {
             cancelRetry()
         } else if (id == knownPeer) {
             main.removeCallbacks(retry)
+            primarySleepingForPresence = false
+            syncPresenceWatch()
             recoveryUntilUptimeMs = 0L
             discovery.stop()
             clearRelayPlan()
@@ -2353,6 +2446,8 @@ class SyncService : Service() {
         retryMs = RETRY_MIN_MS
         recoveryUntilUptimeMs = 0L
         discovery.stop()
+        primarySleepingForPresence = false
+        syncPresenceWatch()
         clearRelayPlan()
         link.disconnect()
         cancelPhonePairHost()
@@ -2463,13 +2558,14 @@ class SyncService : Service() {
      * multicast/advertisement race without turning discovery into a periodic background activity.
      */
     private fun maybeRecheckLanAfterRelay(preferredLan: Network? = null) {
-        val viaRelay = relayAttemptConnected && (relayAttempt != null || irohAttempted)
-        if (!shouldRecheckLanAfterRelay(viaRelay, true, relayLanRecheckDone)) return
+        val onTailscale = LinkStatus.state == LinkState.Connected && LinkStatus.path == "Tailscale"
+        val viaUpgradeable = (relayAttemptConnected && (relayAttempt != null || irohAttempted)) || onTailscale
+        if (!shouldRecheckLanAfterRelay(viaUpgradeable, true, relayLanRecheckDone)) return
         val hint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
         val lan = physicalLanNetwork(preferredLan)
         if (lan != null) {
             relayLanRecheckDone = true
-            Log.i(TAG, "relay linked with physical LAN available; opening bounded direct-handoff discovery on $lan")
+            Log.i(TAG, "upgradable route linked with physical LAN available; opening bounded direct-handoff discovery on $lan")
             discovery.burst(lan, RELAY_LAN_HANDOFF_DISCOVERY_MS)
             // The desktop's own address beats waiting for multicast. The burst above stays armed as the
             // one-shot fallback: a stale hint fails one dial and the same window can still answer.
@@ -2482,33 +2578,40 @@ class SyncService : Service() {
             // A phone on foreign/campus Wi-Fi may also be tethered over USB to its laptop.
             val tethered = resolveLocalTetherTarget(hint)
             if (tethered != null) {
-                Log.i(TAG, "relay linked with USB/hotspot tether route alongside Wi-Fi; dialling $tethered")
+                Log.i(TAG, "upgradable route with USB/hotspot tether alongside Wi-Fi; dialling $tethered")
                 beginLanHandoff(LanTarget(tethered, null))
                 return
             }
             val cross = if (hint != failedCrossSubnetHint) LanDiscoveryPolicy.crossSubnetLanTarget(hint, lanSubnets(lan)) else null
             if (cross != null) {
-                Log.i(TAG, "relay linked with routed cross-subnet LAN hint; dialling $cross")
+                Log.i(TAG, "upgradable route with routed cross-subnet LAN hint; dialling $cross")
                 beginLanHandoff(LanTarget(cross, lan))
                 return
             }
-            val ts = LanDiscoveryPolicy.tailscaleTarget(hint)
-            if (ts != null) {
-                Log.i(TAG, "relay linked with Tailscale route; dialling $ts")
-                beginLanHandoff(LanTarget(ts, null))
+            if (!onTailscale) {
+                val ts = LanDiscoveryPolicy.tailscaleTarget(hint)
+                if (ts != null) {
+                    Log.i(TAG, "relay linked with Tailscale route; dialling $ts")
+                    beginLanHandoff(LanTarget(ts, null))
+                }
             }
             return
         }
-        val hinted = resolveLocalTetherTarget(hint) ?: LanDiscoveryPolicy.tailscaleTarget(hint) ?: return
+        val hinted = resolveLocalTetherTarget(hint)
+            ?: if (!onTailscale) LanDiscoveryPolicy.tailscaleTarget(hint) else null
+            ?: return
         relayLanRecheckDone = true
-        Log.i(TAG, "relay linked with direct route; dialling desktop at $hinted")
+        Log.i(TAG, "upgradable route with direct target; dialling desktop at $hinted")
         beginLanHandoff(LanTarget(hinted, null))
     }
 
     private fun beginLanHandoff(target: LanTarget) {
         if (!Settings.linkWanted || (!networkUp && target.network != null) ||
-            LinkStatus.state != LinkState.Connected || !relayAttemptConnected
+            LinkStatus.state != LinkState.Connected || !isUpgradeablePrimaryRoute()
         ) {
+            return
+        }
+        if (LinkStatus.path == "Tailscale" && LanDiscoveryPolicy.routeLabel(target.address) == "Tailscale") {
             return
         }
         if (target.network?.let(::isPhysicalLanNetwork) == false) return
@@ -2520,20 +2623,14 @@ class SyncService : Service() {
         if (lanHandoffProbeInFlight) return
         lanHandoffProbeInFlight = true
         Thread {
-            val reachable = runCatching {
-                val probe = target.network?.socketFactory?.createSocket() ?: java.net.Socket()
-                probe.use { s ->
-                    s.connect(target.address, 1_500)
-                    true
-                }
-            }.getOrDefault(false)
+            val reachable = probeDirectTcpReachable(target.address, target.network, 1_500)
             main.post {
                 lanHandoffProbeInFlight = false
                 if (destroyed || !Settings.linkWanted || (!networkUp && target.network != null) ||
-                    LinkStatus.state != LinkState.Connected || !relayAttemptConnected
+                    LinkStatus.state != LinkState.Connected || !isUpgradeablePrimaryRoute()
                 ) return@post
                 if (!reachable) {
-                    Log.i(TAG, "LAN probe to ${target.address} failed; keeping Relay session")
+                    Log.i(TAG, "LAN probe to ${target.address} failed; keeping ${LinkStatus.path ?: "Relay"} session")
                     return@post
                 }
                 deferredLanHandoff = null
@@ -2541,7 +2638,7 @@ class SyncService : Service() {
                     deferredLanHandoff = target
                     return@post
                 }
-                Log.i(TAG, "LAN desktop reachable at ${target.address}; replacing idle Relay session")
+                Log.i(TAG, "LAN desktop reachable at ${target.address}; replacing idle ${LinkStatus.path ?: "Relay"} session")
                 main.removeCallbacks(relayLanUpgradeTick)
                 discovery.stop()
                 LinkStatus.path = LanDiscoveryPolicy.routeLabel(target.address)
@@ -2586,6 +2683,10 @@ class SyncService : Service() {
                 stopSelf()
             }
             return
+        }
+        if (primarySleepingForPresence) {
+            primarySleepingForPresence = false
+            syncPresenceWatch()
         }
         val rememberedHint = relayLanHint ?: knownPeer?.let { PairedDesktops.lanHint(filesDir, it) }
         val lan = physicalLanNetwork(net)
@@ -2695,10 +2796,12 @@ class SyncService : Service() {
                     "Relay · ${endpoint.id.uppercase()}"
                 }
             Log.i(TAG, "trying relay ${endpoint.id} at ${endpoint.host}:${endpoint.port}")
+            val waitMs = if (pairingRendezvous == null && isPresenceActive()) PRESENCE_RELAY_WAIT_DEADLINE_MS else null
             link.connectVia(
                 InetSocketAddress.createUnresolved(endpoint.host, endpoint.port),
                 rendezvous,
                 endpoint.fallbackIpv4,
+                waitDeadlineMs = waitMs,
             )
             return
         }
@@ -3027,6 +3130,8 @@ class SyncService : Service() {
         main.removeCallbacks(pairingTimeout)
         main.removeCallbacks(pairingRetry)
         main.removeCallbacks(retry)
+        primarySleepingForPresence = false
+        syncPresenceWatch()
         discovery.stop()
         clearRelayPlan()
         val remainingPeers = PairedDesktops.list(filesDir)

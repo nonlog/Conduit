@@ -43,6 +43,8 @@ internal class CompanionLinks(
     private val onPeerRoster: (String, PeerRoster) -> Unit = { _, _ -> },
     private val onPeerKind: (String, Boolean) -> Unit = { _, _ -> },
     private val resolveHintTarget: (String?, Network?, Boolean) -> Pair<InetSocketAddress, Network?>? = { _, _, _ -> null },
+    private val presenceAvailable: () -> Boolean = { false },
+    private val onPresenceWatchChanged: () -> Unit = {},
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val peers = LinkedHashMap<String, Peer>()
@@ -97,7 +99,40 @@ internal class CompanionLinks(
                 if (Settings.linkWanted && networkAvailable()) created.redial()
             }
         }
+        onPresenceWatchChanged()
         onChange()
+    }
+
+    fun presenceWatchIds(): Set<String> =
+        peers.values
+            .asSequence()
+            .filter { it.enabled && !it.isPhoneResponder() && it.sleepingForPresence && it.state != LinkState.Connected }
+            .map { it.presenceRendezvousId() }
+            .toSet()
+
+    fun wakeByPresence(rendezvousId: String) {
+        if (closed || !Settings.linkWanted || !networkAvailable()) return
+        val target = peers.values.firstOrNull {
+            it.enabled && !it.isPhoneResponder() && it.presenceRendezvousId() == rendezvousId &&
+                it.state != LinkState.Connected && !it.link.hasOpenSocket
+        } ?: return
+        Log.i(EXTRA_TAG, "relay presence woke offline peer ${target.id.take(8)}")
+        target.sleepingForPresence = false
+        target.resetDirectRetryState()
+        onPresenceWatchChanged()
+        target.redial()
+    }
+
+    fun onPresenceAvailabilityChanged(available: Boolean) {
+        if (closed || available || !Settings.linkWanted || !networkAvailable()) return
+        for (peer in peers.values) {
+            if (peer.enabled && !peer.isPhoneResponder() && peer.sleepingForPresence &&
+                peer.state != LinkState.Connected && !peer.link.hasOpenSocket
+            ) {
+                peer.sleepingForPresence = false
+                peer.scheduleFallbackRetry()
+            }
+        }
     }
 
     fun reconnectPeer(id: String) {
@@ -142,7 +177,7 @@ internal class CompanionLinks(
                 peer.link.disconnect()
             } else if (peer.isPhoneResponder()) {
                 if (!peer.link.hasOpenSocket) peer.redial(network)
-            } else if (peer.state == LinkState.Connected && peer.path == "Relay") {
+            } else if (peer.state == LinkState.Connected && peer.isUpgradeableRoute()) {
                 if (!peer.tryHintHandoff(network)) peer.discover(network)
             } else if (peer.state != LinkState.Connected && !peer.link.hasOpenSocket) {
                 peer.redial(network)
@@ -169,7 +204,7 @@ internal class CompanionLinks(
                 if (!peer.link.hasOpenSocket) peer.redial()
                 continue
             }
-            if (peer.state == LinkState.Connected && peer.path == "Relay") {
+            if (peer.state == LinkState.Connected && peer.isUpgradeableRoute()) {
                 peer.tryHintHandoff()
             } else if (peer.state == LinkState.Connected && peer.path == "LAN" && peer.link.boundNetwork == null) {
                 val hint = peer.relayLanHint ?: PairedDesktops.lanHint(context.filesDir, peer.id)
@@ -181,7 +216,11 @@ internal class CompanionLinks(
     }
 
     fun stopSockets() {
-        peers.values.forEach { it.link.disconnect() }
+        peers.values.forEach {
+            it.sleepingForPresence = false
+            it.link.disconnect()
+        }
+        onPresenceWatchChanged()
     }
 
     fun cancelTransfer(id: String) {
@@ -212,6 +251,7 @@ internal class CompanionLinks(
         var pendingHandoff: Pair<InetSocketAddress, Network?>? = null
         var failedCrossSubnetHint: String? = null
         var relayLanRecheckDone = false
+        var sleepingForPresence = false
         @Volatile private var handoffProbeInFlight = false
         private var lastDirectTarget: InetSocketAddress? = null
         private val failedDirectTargets = LinkedHashSet<InetSocketAddress>()
@@ -224,10 +264,15 @@ internal class CompanionLinks(
             resetDirectRetryState()
             redial()
         }
+        fun isUpgradeableRoute(): Boolean = path == "Relay" || path == "Tailscale"
+
+        fun presenceRendezvousId(): String =
+            if (isPhone) PhoneMeshPolicy.phonePairRendezvous(localId, id) else id
+
         private val relayLanRecheck = object : Runnable {
             override fun run() {
                 if (closed || !Settings.linkWanted || !enabled || isPhoneResponder() ||
-                    state != LinkState.Connected || path != "Relay"
+                    state != LinkState.Connected || !isUpgradeableRoute()
                 ) return
                 val lan = lanNetwork()
                 if (lan != null) {
@@ -327,9 +372,13 @@ internal class CompanionLinks(
                         if (next == LinkState.Connected) {
                             connectedOnce = true
                             connectedAtMs = System.currentTimeMillis()
+                            if (sleepingForPresence) {
+                                sleepingForPresence = false
+                                onPresenceWatchChanged()
+                            }
                             main.removeCallbacks(retry)
                             main.removeCallbacks(relayLanRecheck)
-                            if (!isPhoneResponder() && path == "Relay") {
+                            if (!isPhoneResponder() && isUpgradeableRoute()) {
                                 if (!relayLanRecheckDone) {
                                     relayLanRecheckDone = true
                                     if (!tryHintHandoff()) {
@@ -418,7 +467,7 @@ internal class CompanionLinks(
                     relayLanHint = normalized
                     if (normalized != null && !isPhoneResponder()) {
                         main.post {
-                            if (!closed && peers[id] === this@Peer && state == LinkState.Connected && path == "Relay") {
+                            if (!closed && peers[id] === this@Peer && state == LinkState.Connected && isUpgradeableRoute()) {
                                 tryHintHandoff()
                             }
                         }
@@ -452,7 +501,7 @@ internal class CompanionLinks(
                         return@post
                     }
                     if (state == LinkState.Connected) {
-                        if (path == "Relay") handoff(address, network)
+                        if (isUpgradeableRoute()) handoff(address, network)
                     } else {
                         link.disconnect()
                         connectDirect(address, network)
@@ -486,6 +535,7 @@ internal class CompanionLinks(
             val rawHint = relayLanHint ?: PairedDesktops.lanHint(context.filesDir, id) ?: return false
             val filtered = LanDiscoveryPolicy.filterHint(rawHint, failedDirectTargets) ?: return false
             val target = resolveHintTarget(filtered, network, rawHint == failedCrossSubnetHint) ?: return false
+            if (path == "Tailscale" && LanDiscoveryPolicy.routeLabel(target.first) == "Tailscale") return false
             if (target.first in failedDirectTargets) return false
             handoff(target.first, target.second)
             return true
@@ -493,6 +543,10 @@ internal class CompanionLinks(
 
         fun redial(preferredLan: Network? = lanNetwork()) {
             if (closed || !Settings.linkWanted || !enabled) return
+            if (sleepingForPresence) {
+                sleepingForPresence = false
+                onPresenceWatchChanged()
+            }
             main.removeCallbacks(retry)
             if (isPhoneResponder()) {
                 if (networkAvailable() && !link.hasOpenSocket) tryRelay()
@@ -535,13 +589,15 @@ internal class CompanionLinks(
                 return
             }
             path = "Relay"
-            val rendezvous = if (isPhone) PhoneMeshPolicy.phonePairRendezvous(localId, id) else id
+            val rendezvous = presenceRendezvousId()
             val initiator = !isPhoneResponder()
+            val waitMs = if (initiator && presenceAvailable()) PRESENCE_RELAY_WAIT_DEADLINE_MS else null
             link.connectVia(
                 InetSocketAddress.createUnresolved(endpoint.host, endpoint.port),
                 rendezvous,
                 endpoint.fallbackIpv4,
                 initiator = initiator,
+                waitDeadlineMs = waitMs,
             )
         }
 
@@ -551,24 +607,20 @@ internal class CompanionLinks(
                 pendingHandoff = address to network
                 return
             }
-            if (state == LinkState.Connected && path == "Relay") {
+            if (path == "Tailscale" && LanDiscoveryPolicy.routeLabel(address) == "Tailscale") return
+            if (state == LinkState.Connected && isUpgradeableRoute()) {
                 if (handoffProbeInFlight) return
                 handoffProbeInFlight = true
                 Thread {
-                    val reachable = runCatching {
-                        val probe = network?.socketFactory?.createSocket() ?: Socket()
-                        probe.use { s ->
-                            s.connect(address, 1_500)
-                            true
-                        }
-                    }.getOrDefault(false)
+                    val reachable = probeDirectTcpReachable(address, network, 1_500)
                     main.post {
                         handoffProbeInFlight = false
                         if (closed || !enabled || isPhoneResponder() ||
-                            state != LinkState.Connected || path != "Relay"
+                            state != LinkState.Connected || !isUpgradeableRoute()
                         ) return@post
                         if (!reachable) {
                             failedDirectTargets.add(address)
+                            if (network != null) discover(network)
                             return@post
                         }
                         if (!link.disconnectIfTransfersIdle()) {
@@ -591,11 +643,27 @@ internal class CompanionLinks(
         private fun scheduleRetry() {
             if (closed || !Settings.linkWanted || !enabled || !networkAvailable()) return
             main.removeCallbacks(retry)
+            if (!isPhoneResponder() && presenceAvailable() && relayEndpoints().isNotEmpty()) {
+                if (!sleepingForPresence) {
+                    Log.i(EXTRA_TAG, "peer ${id.take(8)} offline; sleeping quietly on relay presence")
+                    sleepingForPresence = true
+                    path = ""
+                    onPresenceWatchChanged()
+                    onChange()
+                }
+                return
+            }
             main.postDelayed(retry, retryMs)
-            retryMs = (retryMs * 2).coerceAtMost(60_000L)
+            retryMs = (retryMs * 2).coerceAtMost(300_000L)
+        }
+
+        fun scheduleFallbackRetry() {
+            retryMs = 300_000L
+            scheduleRetry()
         }
 
         fun close() {
+            sleepingForPresence = false
             main.removeCallbacks(retry)
             main.removeCallbacks(relayLanRecheck)
             discovery.stop()

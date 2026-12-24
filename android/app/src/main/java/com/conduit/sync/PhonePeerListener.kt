@@ -3,12 +3,14 @@ package com.conduit.sync
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.util.Log
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -17,6 +19,19 @@ import java.util.concurrent.Executors
 private const val PHONE_LISTEN_TAG = "conduit.p2p.listen"
 private const val NSD_SERVICE_TYPE = "_conduit._tcp."
 private const val HANDSHAKE_TIMEOUT_MS = 10_000
+
+internal fun isLanCandidateInterface(name: String): Boolean {
+    val lower = name.lowercase()
+    return !(lower.startsWith("rmnet") ||
+        lower.startsWith("r_rmnet") ||
+        lower.startsWith("v4-rmnet") ||
+        lower.startsWith("ccmni") ||
+        lower.startsWith("pdp") ||
+        lower.startsWith("tun") ||
+        lower.startsWith("vgate") ||
+        lower.startsWith("dummy") ||
+        lower == "lo")
+}
 
 internal class PhonePeerListener(
     private val context: Context,
@@ -90,10 +105,16 @@ internal class PhonePeerListener(
         val addrs = ArrayList<InetAddress>()
         runCatching {
             connectivity.allNetworks.forEach { net ->
+                val caps = connectivity.getNetworkCapabilities(net)
+                val isCellularOrVpn =
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ||
+                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
                 val props = connectivity.getLinkProperties(net) ?: return@forEach
                 props.linkAddresses.forEach { la ->
                     val a = la.address
-                    if (a is Inet4Address) addrs.add(a)
+                    if (a is Inet4Address && (!isCellularOrVpn || LanDiscoveryPolicy.routeLabel(InetSocketAddress(a, 1)) == "Tailscale")) {
+                        addrs.add(a)
+                    }
                 }
             }
         }
@@ -102,10 +123,13 @@ internal class PhonePeerListener(
             while (ifaces != null && ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
                 if (!iface.isUp || iface.isLoopback) continue
+                val lanIface = isLanCandidateInterface(iface.name.orEmpty())
                 val e = iface.inetAddresses
                 while (e.hasMoreElements()) {
                     val a = e.nextElement()
-                    if (a is Inet4Address) addrs.add(a)
+                    if (a is Inet4Address && (lanIface || LanDiscoveryPolicy.routeLabel(InetSocketAddress(a, 1)) == "Tailscale")) {
+                        addrs.add(a)
+                    }
                 }
             }
         }

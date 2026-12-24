@@ -217,7 +217,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         .filter(|r| !r.is_empty())
         .unwrap_or(model.snap.connection.route.as_str());
     if linked && !active_route.is_empty() {
-        meta_parts.push(active_route.to_uppercase());
+        meta_parts.push(ui::route_label(active_route));
     }
     if show_live_telemetry && model.snap.battery.known {
         let charge = if model.snap.battery.charging { "+" } else { "" };

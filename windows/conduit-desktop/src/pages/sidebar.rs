@@ -199,7 +199,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, window_w: f32, window_h: f32) 
             if model.snap.connection.route.is_empty() {
                 dev
             } else {
-                format!("{dev} · {}", model.snap.connection.route.to_uppercase())
+                format!("{dev} · {}", ui::route_label(&model.snap.connection.route))
             }
         } else {
             ui::t("Disconnected")

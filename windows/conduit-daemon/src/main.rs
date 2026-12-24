@@ -80,7 +80,12 @@ const PONG_DEADLINE: Duration = Duration::from_secs(10);
 /// purpose: an mDNS hit is nearly immediate, and the Relay path is always available.
 const LAN_DIAL_TIMEOUT: Duration = Duration::from_millis(2500);
 const DIAL_BACKOFF_MIN: Duration = Duration::from_secs(5);
-const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const DIAL_FALLBACK_POLL: Duration = Duration::from_secs(5 * 60);
+const PRESENCE_WAKE_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn is_upgradeable_route(path: &str) -> bool {
+    path.starts_with("relay") || path == "tailscale"
+}
 /// How long a forgetting session may take to send its final PairResponse. One bounded wait on an
 /// explicit user action; nothing polls.
 const FORGET_GRACE: Duration = Duration::from_secs(2);
@@ -1556,6 +1561,8 @@ async fn run() -> Result<()> {
     let mut generations: u64 = 0;
     let (dial_tx, mut dial_rx) = mpsc::channel::<Result<CandidateSession>>(4);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<DaemonEvent>();
+    let (presence_hub, presence_task) =
+        PresenceHub::start(relay_endpoints.clone(), relay_proxy.clone());
     info!(
         peers = pairing::peers(&dir).len(),
         selected = pairing::selected_peer(&dir).as_deref().unwrap_or("-"),
@@ -1586,6 +1593,8 @@ async fn run() -> Result<()> {
                         relay_endpoints.clone(),
                         relay_proxy.clone(),
                         dial_tx.clone(),
+                        desktop_status.clone(),
+                        presence_hub.clone(),
                     ))
                 },
             );
@@ -1708,7 +1717,9 @@ async fn run() -> Result<()> {
                 lan_probes.retain(|id, handle| {
                     let keep = !handle.is_finished()
                         && link_enabled
-                        && active_sessions.get(id).is_some_and(|s| s.path == "relay");
+                        && active_sessions
+                            .get(id)
+                            .is_some_and(|s| is_upgradeable_route(s.path));
                     if !keep {
                         handle.abort();
                     }
@@ -1720,10 +1731,10 @@ async fn run() -> Result<()> {
                         if peer.kind != pairing::PeerKind::Desktop || !peer.enabled {
                             continue;
                         }
-                        let on_relay = active_sessions
+                        let can_upgrade = active_sessions
                             .get(&peer.id)
-                            .is_some_and(|s| s.path == "relay");
-                        if !on_relay
+                            .is_some_and(|s| is_upgradeable_route(s.path));
+                        if !can_upgrade
                             || desktop_status.transfers.has_active_for(&peer.id)
                             || lan_probes.contains_key(&peer.id)
                         {
@@ -1848,6 +1859,7 @@ async fn run() -> Result<()> {
                             relay_rx = rx;
                             relay_endpoints = new_relays;
                             relay_proxy = new_proxy;
+                            presence_hub.update_config(relay_endpoints.clone(), relay_proxy.clone());
                             iroh_proxy = new_iroh_proxy;
                             iroh_enabled = new_iroh_enabled;
                             iroh_relays = new_iroh_relays;
@@ -2496,6 +2508,8 @@ async fn run() -> Result<()> {
     candidates.shutdown().await;
     stop_sessions(&mut active_sessions, None).await;
     stop_dialers(&mut dialers);
+    presence_task.abort();
+    let _ = presence_task.await;
     stop_workers(&mut pairing_relay_tasks).await;
     stop_workers(&mut relay_tasks).await;
     desktop_status.set_peers(
@@ -2852,7 +2866,7 @@ async fn serve(
     let (mut reader, socket_writer) = stream.into_split();
     let mut stream = transfer::Writer::start(socket_writer);
     let mut pending_resume: Option<(control::SendRequest, tokio::time::Instant)> = None;
-    let mut last_sent_lan_hint = if phone && path.starts_with("relay") {
+    let mut last_sent_lan_hint = if phone && is_upgradeable_route(path) {
         tokio::task::spawn_blocking(|| current_relay_lan_hint(PORT))
             .await
             .ok()
@@ -3618,7 +3632,7 @@ async fn serve(
                 }
                 continue;
             }
-            _ = relay_lan_watch.tick(), if phone && path.starts_with("relay") && !heartbeat.awaiting_pong() && control_ready => {
+            _ = relay_lan_watch.tick(), if phone && is_upgradeable_route(path) && !heartbeat.awaiting_pong() && control_ready => {
                 let next_hint = tokio::task::spawn_blocking(|| current_relay_lan_hint(PORT))
                     .await
                     .ok()
@@ -4792,8 +4806,14 @@ fn format_lan_hints(
     listen_port: u16,
 ) -> Option<String> {
     let mut hints = Vec::new();
-    if let Some(first) = local.and_then(|addr| lan_hint_for(addr, listen_port)) {
-        hints.push(first);
+    let local_ip = local.and_then(|addr| match addr.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    });
+    // Always advertise RFC1918 LAN addresses ahead of Tailscale 100.64/10, even if the current
+    // session itself arrived over Tailscale, so peers prefer direct LAN whenever reachable.
+    if let Some(ip) = local_ip.filter(|ip| ip.is_private()) {
+        hints.push(format!("{ip}:{listen_port}"));
     }
     for &ip in adapters {
         if ip.is_private() {
@@ -4801,6 +4821,12 @@ fn format_lan_hints(
             if !hints.contains(&candidate) && hints.len() < 8 {
                 hints.push(candidate);
             }
+        }
+    }
+    if let Some(ip) = local_ip.filter(|ip| is_tailscale_v4(*ip)) {
+        let candidate = format!("{ip}:{listen_port}");
+        if !hints.contains(&candidate) && hints.len() < 8 {
+            hints.push(candidate);
         }
     }
     for &ip in adapters {
@@ -4988,8 +5014,215 @@ async fn dial_peer_once(
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no route to the paired device")))
 }
 
-/// Automatic dialer for one paired desktop. It exits when main aborts it, which happens as soon as
-/// that peer has a live session or stops being an eligible target, so it never runs while connected.
+/// Shared single-socket Relay Presence hub for offline paired desktops.
+/// Holds zero sockets when every enabled peer is online; opens one `CDT1?` connection when at
+/// least one peer is sleeping offline so peers wake within <1s when they return on the relay.
+struct PresenceHub {
+    watched: std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<()>>>,
+    config: std::sync::Mutex<(Vec<String>, Option<String>)>,
+    config_version: std::sync::atomic::AtomicU64,
+    available: std::sync::atomic::AtomicBool,
+    dirty: tokio::sync::Notify,
+}
+
+impl PresenceHub {
+    fn start(
+        endpoints: Vec<String>,
+        proxy: Option<String>,
+    ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+        let hub = Arc::new(Self {
+            watched: std::sync::Mutex::new(HashMap::new()),
+            config: std::sync::Mutex::new((endpoints, proxy)),
+            config_version: std::sync::atomic::AtomicU64::new(1),
+            available: std::sync::atomic::AtomicBool::new(true),
+            dirty: tokio::sync::Notify::new(),
+        });
+        let worker = hub.clone();
+        let task = tokio::spawn(async move {
+            worker.run().await;
+        });
+        (hub, task)
+    }
+
+    fn watch(&self, peer_id: String, wake_tx: mpsc::UnboundedSender<()>) {
+        if let Ok(mut map) = self.watched.lock() {
+            map.insert(peer_id, wake_tx);
+        }
+        self.dirty.notify_one();
+    }
+
+    fn unwatch(&self, peer_id: &str) {
+        let removed = self
+            .watched
+            .lock()
+            .ok()
+            .is_some_and(|mut map| map.remove(peer_id).is_some());
+        if removed {
+            self.dirty.notify_one();
+        }
+    }
+
+    fn update_config(&self, endpoints: Vec<String>, proxy: Option<String>) {
+        if let Ok(mut cfg) = self.config.lock() {
+            *cfg = (endpoints, proxy);
+        }
+        self.config_version.fetch_add(1, Ordering::Relaxed);
+        self.available.store(true, Ordering::Relaxed);
+        self.dirty.notify_one();
+    }
+
+    fn is_available(&self) -> bool {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    fn watched_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .watched
+            .lock()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    fn notify_peer_online(&self, peer_id: &str) {
+        if let Ok(map) = self.watched.lock() {
+            if let Some(tx) = map.get(peer_id) {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    async fn run(self: Arc<Self>) {
+        let mut backoff = Duration::from_secs(5);
+        loop {
+            let ids = self.watched_ids();
+            if ids.is_empty() {
+                self.dirty.notified().await;
+                continue;
+            }
+            let cfg_ver = self.config_version.load(Ordering::Relaxed);
+            let (endpoints, proxy) = self
+                .config
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or_else(|_| (Vec::new(), None));
+            if endpoints.is_empty() {
+                self.available.store(false, Ordering::Relaxed);
+                self.dirty.notified().await;
+                continue;
+            }
+
+            let mut connected_stream = None;
+            let mut connected_endpoint = String::new();
+            let mut unsupported_count = 0usize;
+            for endpoint in &endpoints {
+                match wire::connect_presence(endpoint, proxy.as_deref()).await {
+                    Ok(Some(stream)) => {
+                        connected_stream = Some(stream);
+                        connected_endpoint = endpoint.clone();
+                        break;
+                    }
+                    Ok(None) => {
+                        unsupported_count += 1;
+                    }
+                    Err(error) => {
+                        warn!(%endpoint, %error, "relay presence connect failed");
+                    }
+                }
+            }
+
+            let Some(stream) = connected_stream else {
+                if unsupported_count == endpoints.len() {
+                    self.available.store(false, Ordering::Relaxed);
+                    info!("relays do not advertise Presence yet; falling back to quiet 5-minute checks");
+                    tokio::select! {
+                        _ = tokio::time::sleep(DIAL_FALLBACK_POLL) => {}
+                        _ = self.dirty.notified() => {}
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {
+                            backoff = (backoff * 2).min(Duration::from_secs(60));
+                        }
+                        _ = self.dirty.notified() => {
+                            backoff = Duration::from_secs(5);
+                        }
+                    }
+                }
+                continue;
+            };
+
+            self.available.store(true, Ordering::Relaxed);
+            backoff = Duration::from_secs(5);
+            info!(endpoint = %connected_endpoint, watching = ids.len(), "relay presence channel active");
+            let (mut reader, mut writer) = stream.into_split();
+            let mut sent_ids = self.watched_ids();
+            if sent_ids.is_empty() {
+                continue;
+            }
+            if let Err(error) = wire::write_presence_set(&mut writer, &sent_ids).await {
+                warn!(endpoint = %connected_endpoint, %error, "relay presence initial subscribe failed");
+                continue;
+            }
+
+            loop {
+                tokio::select! {
+                    _ = self.dirty.notified() => {
+                        if self.config_version.load(Ordering::Relaxed) != cfg_ver {
+                            break;
+                        }
+                        let next_ids = self.watched_ids();
+                        if next_ids.is_empty() {
+                            info!(endpoint = %connected_endpoint, "no offline peers left; closing presence channel");
+                            break;
+                        }
+                        if next_ids != sent_ids {
+                            if let Err(error) = wire::write_presence_set(&mut writer, &next_ids).await {
+                                warn!(endpoint = %connected_endpoint, %error, "relay presence update failed");
+                                break;
+                            }
+                            sent_ids = next_ids;
+                        }
+                    }
+                    event = wire::read_presence_event(&mut reader) => {
+                        match event {
+                            Ok(Some(wire::PresenceEvent::PeerOnline(id))) => {
+                                info!(endpoint = %connected_endpoint, peer = %id, "relay presence woke offline peer");
+                                self.notify_peer_online(&id);
+                            }
+                            Ok(Some(wire::PresenceEvent::Pong)) => {}
+                            Ok(None) => {
+                                info!(endpoint = %connected_endpoint, "relay presence channel closed by server");
+                                break;
+                            }
+                            Err(error) => {
+                                warn!(endpoint = %connected_endpoint, %error, "relay presence channel failed");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PresenceUnwatch {
+    hub: Arc<PresenceHub>,
+    peer_id: String,
+}
+
+impl Drop for PresenceUnwatch {
+    fn drop(&mut self) {
+        self.hub.unwatch(&self.peer_id);
+    }
+}
+
+/// Automatic dialer for one paired desktop. After an initial attempt finds the peer away, it
+/// transitions the peer to `offline` and sleeps quietly on the shared Relay Presence channel
+/// instead of polling every 30 seconds. Exits immediately when main aborts it.
+#[allow(clippy::too_many_arguments)]
 async fn run_dialer(
     peer_id: String,
     local_id: String,
@@ -4998,9 +5231,19 @@ async fn run_dialer(
     endpoints: Vec<String>,
     proxy: Option<String>,
     tx: mpsc::Sender<Result<CandidateSession>>,
+    status: Arc<status::StatusFile>,
+    presence: Arc<PresenceHub>,
 ) {
-    let mut backoff = DIAL_BACKOFF_MIN;
+    let _unwatch = PresenceUnwatch {
+        hub: presence.clone(),
+        peer_id: peer_id.clone(),
+    };
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
+    let mut watching = false;
+    let mut last_attempt: Option<Instant> = None;
+
     loop {
+        last_attempt = Some(Instant::now());
         match dial_peer_once(
             &peer_id,
             &local_id,
@@ -5017,12 +5260,55 @@ async fn run_dialer(
                 }
                 // Refused candidates (duplicate socket, changed trust) retry soon.
                 tokio::time::sleep(DIAL_BACKOFF_MIN).await;
-                backoff = DIAL_BACKOFF_MIN;
             }
             Err(error) => {
-                warn!(peer = %peer_id, error = %error, "outbound dial failed");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(DIAL_BACKOFF_MAX);
+                warn!(peer = %peer_id, error = %error, "outbound dial failed; sleeping on relay presence");
+                status.offline(&peer_id);
+                if !watching {
+                    presence.watch(peer_id.clone(), wake_tx.clone());
+                    watching = true;
+                }
+                loop {
+                    tokio::select! {
+                        Some(()) = wake_rx.recv() => {
+                            while wake_rx.try_recv().is_ok() {}
+                            if let Some(prev) = last_attempt {
+                                let since = prev.elapsed();
+                                if since < PRESENCE_WAKE_COOLDOWN {
+                                    tokio::time::sleep(PRESENCE_WAKE_COOLDOWN - since).await;
+                                }
+                            }
+                            status.connecting(&peer_id);
+                            break;
+                        }
+                        _ = tokio::time::sleep(DIAL_FALLBACK_POLL) => {
+                            if !presence.is_available() {
+                                // Legacy relay fallback: one quiet dial every 5 minutes.
+                                status.connecting(&peer_id);
+                                break;
+                            }
+                            // Presence is active: avoid any WAN relay traffic; only check LAN mDNS.
+                            if let Some(addr) = advert::discover_lan_peer(&peer_id, LAN_DIAL_TIMEOUT).await {
+                                if let Ok(stream) = TcpStream::connect(addr).await {
+                                    if let Ok(candidate) = dial_stream(
+                                        stream,
+                                        "lan",
+                                        None,
+                                        &local_id,
+                                        &private_key,
+                                        None,
+                                    ).await {
+                                        if tx.send(Ok(candidate)).await.is_err() {
+                                            return;
+                                        }
+                                        tokio::time::sleep(DIAL_BACKOFF_MIN).await;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -5333,6 +5619,12 @@ mod peer_tests {
         assert_eq!(
             format_lan_hints(Some(direct), &adapters, PORT),
             Some("10.86.68.97:41112,192.168.56.1:41112,100.74.12.90:41112".to_string()),
+        );
+        let tailscale: SocketAddr = "100.74.12.90:41112".parse().unwrap();
+        assert_eq!(
+            format_lan_hints(Some(tailscale), &adapters, PORT),
+            Some("192.168.56.1:41112,10.86.68.97:41112,100.74.12.90:41112".to_string()),
+            "RFC1918 LAN hints must stay ahead of Tailscale even when connected over Tailscale",
         );
         assert_eq!(format_lan_hints(Some(loopback), &[], PORT), None);
     }

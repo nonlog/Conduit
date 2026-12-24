@@ -103,7 +103,7 @@ fn draw_peer_group(
             let kind_label = ui::t(if desktop { "Computer" } else { "Phone" });
             let mut parts = vec![kind_label, ui::t(&peer.state)];
             if connected && !peer.route.is_empty() {
-                parts.push(peer.route.to_uppercase());
+                parts.push(ui::route_label(&peer.route));
             }
             ctx.r.draw_text(
                 &parts.join(" · "),

@@ -33,14 +33,14 @@
 //! short, migration-only legacy-role inference window; explicit-role peers never pay it.
 
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
 const MAGIC: [u8; 4] = *b"CDT1";
@@ -51,6 +51,17 @@ const MAGIC: [u8; 4] = *b"CDT1";
 /// rather than stalling until the deadline on a byte that never comes.
 const INITIATOR: u8 = b'>';
 const RESPONDER: u8 = b'<';
+/// Single-connection presence watch channel (`CDT1?` -> `CDTP1`). Also outside base64url so an
+/// older relay closes cleanly on the unknown marker and clients fall back to slow retries.
+const PRESENCE: u8 = b'?';
+const PRESENCE_ACK: [u8; 5] = *b"CDTP1";
+const PRESENCE_SET: u8 = b'S';
+const PRESENCE_PING: u8 = b'P';
+const PRESENCE_PONG: u8 = b'p';
+const PRESENCE_ONLINE: u8 = b'+';
+const MAX_PRESENCE_WATCHERS: usize = 512;
+const MAX_WATCH_IDS: usize = 32;
+const PRESENCE_CHANNEL_CAP: usize = 64;
 
 /// The phone is the battery-sensitive half. Five minutes keeps a parked NAT mapping fresh
 /// without forcing the radio awake every minute while the desktop is away.
@@ -87,6 +98,23 @@ type Key = (String, u8);
 
 type Waiting = Mutex<HashMap<Key, TcpStream>>;
 
+struct WatcherEntry {
+    ids: HashSet<String>,
+    tx: mpsc::Sender<String>,
+}
+
+type Watchers = Mutex<HashMap<u64, WatcherEntry>>;
+
+enum Preamble {
+    Presence,
+    Rendezvous { id: String, role: u8, legacy: bool },
+}
+
+enum WaitOutcome {
+    Spliced(TcpStream),
+    Parked(bool),
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -104,6 +132,8 @@ async fn main() -> Result<()> {
     info!(port, "relay listening");
 
     let waiting: Arc<Waiting> = Arc::new(Mutex::new(HashMap::new()));
+    let watchers: Arc<Watchers> = Arc::new(Mutex::new(HashMap::new()));
+    let next_watcher = Arc::new(AtomicU64::new(1));
     let pairs = Arc::new(AtomicU64::new(0));
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -116,9 +146,11 @@ async fn main() -> Result<()> {
             }
         };
         let waiting = waiting.clone();
+        let watchers = watchers.clone();
+        let next_watcher = next_watcher.clone();
         let pairs = pairs.clone();
         tokio::spawn(async move {
-            if let Err(e) = arrive(stream, peer, &waiting, &pairs).await {
+            if let Err(e) = arrive(stream, peer, &waiting, &watchers, &next_watcher, &pairs).await {
                 warn!(%peer, error = %e, "dropped");
             }
         });
@@ -133,11 +165,18 @@ async fn arrive(
     mut stream: TcpStream,
     peer: SocketAddr,
     waiting: &Waiting,
+    watchers: &Watchers,
+    next_watcher: &AtomicU64,
     pairs: &AtomicU64,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
 
-    let (id, role, legacy) = read_preamble(&mut stream).await?;
+    let (id, role, legacy) = match read_preamble(&mut stream).await? {
+        Preamble::Presence => {
+            return serve_presence(stream, peer, waiting, watchers, next_watcher).await;
+        }
+        Preamble::Rendezvous { id, role, legacy } => (id, role, legacy),
+    };
     keepalive(&stream, role)?;
     let want = match role {
         INITIATOR => RESPONDER,
@@ -148,10 +187,10 @@ async fn arrive(
         ),
     };
 
-    let mut waiter = {
+    let outcome = {
         let mut map = waiting.lock().await;
         match map.remove(&(id.clone(), want)) {
-            Some(waiter) => waiter,
+            Some(waiter) => WaitOutcome::Spliced(waiter),
             None => {
                 if map.len() >= MAX_WAITING {
                     bail!("{} peers already waiting, refusing this one", map.len());
@@ -173,8 +212,17 @@ async fn arrive(
                     waiting = map.len(),
                     "waiting for a partner"
                 );
-                return Ok(());
+                WaitOutcome::Parked(role == RESPONDER)
             }
+        }
+    };
+    let mut waiter = match outcome {
+        WaitOutcome::Spliced(waiter) => waiter,
+        WaitOutcome::Parked(is_responder) => {
+            if is_responder {
+                notify_watchers(watchers, &id).await;
+            }
+            return Ok(());
         }
     };
 
@@ -193,7 +241,144 @@ async fn arrive(
 /// Reads either the current role-aware preamble or the deployed legacy one without consuming
 /// any Noise byte. Role markers deliberately sit outside the base64url alphabet, so byte five
 /// is an unambiguous discriminator and no version field is needed for this transition.
-async fn read_preamble(stream: &mut TcpStream) -> Result<(String, u8, bool)> {
+async fn notify_watchers(watchers: &Watchers, id: &str) {
+    let map = watchers.lock().await;
+    for entry in map.values() {
+        if entry.ids.contains(id) {
+            let _ = entry.tx.try_send(id.to_owned());
+        }
+    }
+}
+
+async fn serve_presence(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    waiting: &Waiting,
+    watchers: &Watchers,
+    next_watcher: &AtomicU64,
+) -> Result<()> {
+    // Low-power 5-minute keepalive so sleeping phones can share one socket without radio churn.
+    keepalive(&stream, INITIATOR)?;
+    stream.write_all(&PRESENCE_ACK).await?;
+    stream.flush().await?;
+
+    let watcher_id = next_watcher.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<String>(PRESENCE_CHANNEL_CAP);
+    {
+        let mut map = watchers.lock().await;
+        if map.len() >= MAX_PRESENCE_WATCHERS {
+            bail!(
+                "{} presence watchers already connected, refusing this one",
+                map.len()
+            );
+        }
+        map.insert(
+            watcher_id,
+            WatcherEntry {
+                ids: HashSet::new(),
+                tx,
+            },
+        );
+        info!(%peer, watcher_id, watchers = map.len(), "presence watcher connected");
+    }
+
+    let result = run_presence_loop(stream, watcher_id, rx, waiting, watchers).await;
+    let remaining = {
+        let mut map = watchers.lock().await;
+        map.remove(&watcher_id);
+        map.len()
+    };
+    info!(%peer, watcher_id, watchers = remaining, "presence watcher closed");
+    result
+}
+
+async fn run_presence_loop(
+    stream: TcpStream,
+    watcher_id: u64,
+    mut rx: mpsc::Receiver<String>,
+    waiting: &Waiting,
+    watchers: &Watchers,
+) -> Result<()> {
+    let (mut reader, mut writer) = stream.into_split();
+    loop {
+        tokio::select! {
+            Some(online_id) = rx.recv() => {
+                write_presence_online(&mut writer, &online_id).await?;
+                writer.flush().await?;
+            }
+            cmd = reader.read_u8() => {
+                match cmd {
+                    Ok(PRESENCE_PING) => {
+                        writer.write_all(&[PRESENCE_PONG]).await?;
+                        writer.flush().await?;
+                    }
+                    Ok(PRESENCE_SET) => {
+                        let count = tokio::time::timeout(PREAMBLE_DEADLINE, reader.read_u8())
+                            .await
+                            .context("presence set count timed out")?? as usize;
+                        if count > MAX_WATCH_IDS {
+                            bail!("presence watch count {count} exceeds {MAX_WATCH_IDS}");
+                        }
+                        let mut raw = vec![0u8; count * ID_LEN];
+                        if !raw.is_empty() {
+                            tokio::time::timeout(PREAMBLE_DEADLINE, reader.read_exact(&mut raw))
+                                .await
+                                .context("presence watch ids timed out")??;
+                        }
+                        let mut ids = HashSet::with_capacity(count);
+                        for chunk in raw.chunks_exact(ID_LEN) {
+                            if !chunk.iter().copied().all(id_byte) {
+                                bail!("presence watch id is not base64url");
+                            }
+                            let id = std::str::from_utf8(chunk)
+                                .context("presence watch id is not utf-8")?
+                                .to_owned();
+                            ids.insert(id);
+                        }
+                        // Update watchers BEFORE scanning waiting so no concurrent responder park
+                        // can slip between the two locks without notifying this watcher.
+                        {
+                            let mut map = watchers.lock().await;
+                            if let Some(entry) = map.get_mut(&watcher_id) {
+                                entry.ids = ids.clone();
+                            } else {
+                                return Ok(());
+                            }
+                        }
+                        let already_online: Vec<String> = {
+                            let map = waiting.lock().await;
+                            ids.into_iter()
+                                .filter(|id| map.contains_key(&(id.clone(), RESPONDER)))
+                                .collect()
+                        };
+                        if !already_online.is_empty() {
+                            for id in &already_online {
+                                write_presence_online(&mut writer, id).await?;
+                            }
+                            writer.flush().await?;
+                        }
+                    }
+                    Ok(other) => bail!("unknown presence command {other:#04x}"),
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+}
+
+async fn write_presence_online(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    id: &str,
+) -> Result<()> {
+    let mut frame = [0u8; 1 + ID_LEN];
+    frame[0] = PRESENCE_ONLINE;
+    frame[1..].copy_from_slice(id.as_bytes());
+    writer.write_all(&frame).await?;
+    Ok(())
+}
+
+async fn read_preamble(stream: &mut TcpStream) -> Result<Preamble> {
     let mut head = [0u8; HEAD];
     tokio::time::timeout(PREAMBLE_DEADLINE, stream.read_exact(&mut head))
         .await
@@ -203,6 +388,9 @@ async fn read_preamble(stream: &mut TcpStream) -> Result<(String, u8, bool)> {
     }
 
     let marker = head[MAGIC.len()];
+    if marker == PRESENCE {
+        return Ok(Preamble::Presence);
+    }
     let (role, id, legacy) = match marker {
         INITIATOR | RESPONDER => {
             let mut id = [0u8; ID_LEN];
@@ -232,7 +420,7 @@ async fn read_preamble(stream: &mut TcpStream) -> Result<(String, u8, bool)> {
     let id = std::str::from_utf8(&id)
         .context("rendezvous id is not utf-8")?
         .to_owned();
-    Ok((id, role, legacy))
+    Ok(Preamble::Rendezvous { id, role, legacy })
 }
 
 async fn read_deadlined(stream: &mut TcpStream, buf: &mut [u8], what: &'static str) -> Result<()> {
@@ -287,7 +475,6 @@ fn keepalive(stream: &TcpStream, role: u8) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
 
     /// 43 characters, like every real device id.
     const ID: &str = "0123456789012345678901234567890123456789abc";
@@ -295,20 +482,33 @@ mod tests {
     /// A relay on an ephemeral port. The map comes back too, because a test that dials
     /// twice has to know the first arrival landed.
     async fn relay() -> (SocketAddr, Arc<Waiting>) {
+        let (addr, waiting, _watchers) = relay_with_watchers().await;
+        (addr, waiting)
+    }
+
+    async fn relay_with_watchers() -> (SocketAddr, Arc<Waiting>, Arc<Watchers>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let waiting: Arc<Waiting> = Arc::new(Mutex::new(HashMap::new()));
+        let watchers: Arc<Watchers> = Arc::new(Mutex::new(HashMap::new()));
+        let next_watcher = Arc::new(AtomicU64::new(1));
         let pairs = Arc::new(AtomicU64::new(0));
         let served = waiting.clone();
+        let served_watchers = watchers.clone();
         tokio::spawn(async move {
             while let Ok((stream, peer)) = listener.accept().await {
-                let (waiting, pairs) = (served.clone(), pairs.clone());
+                let (waiting, watchers, next_watcher, pairs) = (
+                    served.clone(),
+                    served_watchers.clone(),
+                    next_watcher.clone(),
+                    pairs.clone(),
+                );
                 tokio::spawn(async move {
-                    let _ = arrive(stream, peer, &waiting, &pairs).await;
+                    let _ = arrive(stream, peer, &waiting, &watchers, &next_watcher, &pairs).await;
                 });
             }
         });
-        (addr, waiting)
+        (addr, waiting, watchers)
     }
 
     async fn dial(addr: SocketAddr, id: &str) -> TcpStream {
@@ -566,5 +766,81 @@ mod tests {
         desktop.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hello");
         assert!(waiting.lock().await.is_empty());
+    }
+
+    async fn dial_presence(addr: SocketAddr) -> TcpStream {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&MAGIC).await.unwrap();
+        s.write_all(&[PRESENCE]).await.unwrap();
+        let mut ack = [0u8; 5];
+        s.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack, PRESENCE_ACK);
+        s
+    }
+
+    #[tokio::test]
+    async fn presence_notifies_immediately_when_responder_already_parked() {
+        let (addr, waiting, _watchers) = relay_with_watchers().await;
+        let _desktop = dial_as(addr, ID, RESPONDER).await;
+        await_waiter_as(&waiting, ID, RESPONDER).await;
+
+        let mut watcher = dial_presence(addr).await;
+        let mut set = vec![PRESENCE_SET, 1];
+        set.extend_from_slice(ID.as_bytes());
+        watcher.write_all(&set).await.unwrap();
+
+        let mut push = [0u8; 1 + ID_LEN];
+        watcher.read_exact(&mut push).await.unwrap();
+        assert_eq!(push[0], PRESENCE_ONLINE);
+        assert_eq!(&push[1..], ID.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn presence_pushes_when_responder_arrives_later_and_answers_ping() {
+        let (addr, _waiting, watchers) = relay_with_watchers().await;
+        let mut watcher = dial_presence(addr).await;
+        let mut set = vec![PRESENCE_SET, 1];
+        set.extend_from_slice(ID.as_bytes());
+        watcher.write_all(&set).await.unwrap();
+        watcher.write_all(&[PRESENCE_PING]).await.unwrap();
+        let mut pong = [0u8; 1];
+        watcher.read_exact(&mut pong).await.unwrap();
+        assert_eq!(pong[0], PRESENCE_PONG);
+        assert_eq!(watchers.lock().await.len(), 1);
+
+        let _desktop = dial_as(addr, ID, RESPONDER).await;
+        let mut push = [0u8; 1 + ID_LEN];
+        tokio::time::timeout(Duration::from_secs(2), watcher.read_exact(&mut push))
+            .await
+            .expect("presence push arrived promptly")
+            .unwrap();
+        assert_eq!(push[0], PRESENCE_ONLINE);
+        assert_eq!(&push[1..], ID.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn presence_ignores_initiator_and_cleans_up_on_disconnect() {
+        let (addr, waiting, watchers) = relay_with_watchers().await;
+        let mut watcher = dial_presence(addr).await;
+        let mut set = vec![PRESENCE_SET, 1];
+        set.extend_from_slice(ID.as_bytes());
+        watcher.write_all(&set).await.unwrap();
+
+        let _phone = dial_as(addr, ID, INITIATOR).await;
+        await_waiter_as(&waiting, ID, INITIATOR).await;
+
+        watcher.write_all(&[PRESENCE_PING]).await.unwrap();
+        let mut byte = [0u8; 1];
+        watcher.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte[0], PRESENCE_PONG, "initiator must not emit a '+' push");
+
+        drop(watcher);
+        for _ in 0..200 {
+            if watchers.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("presence watcher was not cleaned up on disconnect");
     }
 }

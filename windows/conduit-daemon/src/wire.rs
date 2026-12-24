@@ -36,6 +36,13 @@ pub const PROLOGUE: &[u8] = b"conduit/1";
 pub const RELAY_MAGIC: &[u8; 4] = b"CDT1";
 const RELAY_INITIATOR: u8 = b'>';
 const RELAY_RESPONDER: u8 = b'<';
+pub const RELAY_PRESENCE: u8 = b'?';
+pub const RELAY_PRESENCE_ACK: &[u8; 5] = b"CDTP1";
+pub const RELAY_PRESENCE_SET: u8 = b'S';
+pub const RELAY_PRESENCE_PING: u8 = b'P';
+pub const RELAY_PRESENCE_PONG: u8 = b'p';
+pub const RELAY_PRESENCE_ONLINE: u8 = b'+';
+pub const MAX_PRESENCE_WATCH_IDS: usize = 32;
 const RENDEZVOUS_LEN: usize = 43;
 
 /// Parks an outbound connection at the relay, returning it once a partner is spliced in.
@@ -77,6 +84,100 @@ pub async fn dial_relay(
     stream.write_all(&preamble).await?;
     stream.flush().await?;
     Ok(stream)
+}
+
+/// Opens a shared Presence watch channel (`CDT1?` -> `CDTP1`) to the relay.
+/// Returns `Ok(None)` when the relay does not support Presence (for example an older relay that
+/// closes the connection on the unknown `?` role marker) so callers fall back cleanly.
+pub async fn connect_presence(
+    endpoint: &str,
+    relay_proxy: Option<&str>,
+) -> Result<Option<tokio::net::TcpStream>> {
+    let mut stream = relay_connect(endpoint, relay_proxy).await?;
+    let mut hello = [0u8; 5];
+    hello[..4].copy_from_slice(RELAY_MAGIC);
+    hello[4] = RELAY_PRESENCE;
+    stream.write_all(&hello).await?;
+    stream.flush().await?;
+    let mut ack = [0u8; 5];
+    match tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut ack)).await {
+        Ok(Ok(_)) if &ack == RELAY_PRESENCE_ACK => Ok(Some(stream)),
+        Ok(Ok(_)) => Ok(None),
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(None)
+        }
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => bail!("relay presence ack timed out"),
+    }
+}
+
+/// Encodes a Presence `SET` frame (`'S' + count + count * 43B`), ignoring invalid or duplicate IDs.
+pub fn encode_presence_set<S: AsRef<str>>(ids: &[S]) -> Vec<u8> {
+    let mut unique: Vec<&str> = Vec::new();
+    for id in ids {
+        let s = id.as_ref();
+        if s.len() == RENDEZVOUS_LEN && s.bytes().all(relay_id_byte) && !unique.contains(&s) {
+            unique.push(s);
+            if unique.len() >= MAX_PRESENCE_WATCH_IDS {
+                break;
+            }
+        }
+    }
+    let mut buf = Vec::with_capacity(2 + unique.len() * RENDEZVOUS_LEN);
+    buf.push(RELAY_PRESENCE_SET);
+    buf.push(unique.len() as u8);
+    for s in unique {
+        buf.extend_from_slice(s.as_bytes());
+    }
+    buf
+}
+
+pub async fn write_presence_set<W, S>(writer: &mut W, ids: &[S]) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    S: AsRef<str>,
+{
+    let frame = encode_presence_set(ids);
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresenceEvent {
+    PeerOnline(String),
+    Pong,
+}
+
+pub async fn read_presence_event<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<PresenceEvent>> {
+    let mut tag = [0u8; 1];
+    match reader.read_exact(&mut tag).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    match tag[0] {
+        RELAY_PRESENCE_PONG => Ok(Some(PresenceEvent::Pong)),
+        RELAY_PRESENCE_ONLINE => {
+            let mut raw = [0u8; RENDEZVOUS_LEN];
+            reader.read_exact(&mut raw).await?;
+            if !raw.iter().copied().all(relay_id_byte) {
+                bail!("relay presence sent non-base64url rendezvous id");
+            }
+            let id = std::str::from_utf8(&raw)?.to_owned();
+            Ok(Some(PresenceEvent::PeerOnline(id)))
+        }
+        other => bail!("unknown relay presence frame {other:#04x}"),
+    }
 }
 
 /// The parts of a relay dial both roles share: reach it (optionally through a SOCKS5 proxy),
@@ -935,5 +1036,34 @@ mod tests {
             assert_eq!(pair, &results[0]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn presence_framing_encodes_unique_ids_and_decodes_events() {
+        let id_a = "A".repeat(43);
+        let id_b = "B".repeat(43);
+        let frame = encode_presence_set(&[id_a.as_str(), "bad", id_a.as_str(), id_b.as_str()]);
+        assert_eq!(frame[0], RELAY_PRESENCE_SET);
+        assert_eq!(frame[1], 2);
+        assert_eq!(&frame[2..45], id_a.as_bytes());
+        assert_eq!(&frame[45..88], id_b.as_bytes());
+
+        let (mut client, mut server) = tokio::io::duplex(256);
+        server
+            .write_all(&[RELAY_PRESENCE_PONG, RELAY_PRESENCE_ONLINE])
+            .await
+            .unwrap();
+        server.write_all(id_b.as_bytes()).await.unwrap();
+        drop(server);
+
+        assert_eq!(
+            read_presence_event(&mut client).await.unwrap(),
+            Some(PresenceEvent::Pong)
+        );
+        assert_eq!(
+            read_presence_event(&mut client).await.unwrap(),
+            Some(PresenceEvent::PeerOnline(id_b))
+        );
+        assert_eq!(read_presence_event(&mut client).await.unwrap(), None);
     }
 }

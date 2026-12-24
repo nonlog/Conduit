@@ -104,6 +104,8 @@ impl StatusFile {
                     "relay"
                 } else if path == "usb" {
                     "usb"
+                } else if path == "tailscale" {
+                    "tailscale"
                 } else {
                     "lan"
                 };
@@ -132,6 +134,21 @@ impl StatusFile {
             if let Some(row) = snapshot.peers.iter_mut().find(|row| row.id == peer_id) {
                 if row.state != "connected" {
                     row.state = "connecting";
+                }
+            }
+        });
+    }
+
+    /// Marks a peer that is not currently connected back to `offline` (for example after an
+    /// initial dial round finds it away and the dialer enters quiet Presence sleep).
+    pub fn offline(&self, peer_id: &str) {
+        self.update(|snapshot| {
+            if snapshot.paused {
+                return;
+            }
+            if let Some(row) = snapshot.peers.iter_mut().find(|row| row.id == peer_id) {
+                if row.state == "connecting" {
+                    row.state = "offline";
                 }
             }
         });
@@ -195,6 +212,8 @@ impl StatusFile {
                     "usb".into()
                 } else if entry.route.eq_ignore_ascii_case("lan") {
                     "lan".into()
+                } else if entry.route.eq_ignore_ascii_case("tailscale") {
+                    "tailscale".into()
                 } else if entry.route.eq_ignore_ascii_case("relay") {
                     "relay".into()
                 } else {
@@ -538,6 +557,35 @@ mod tests {
             body.lines().all(|line| line.contains("\toffline\t")),
             "{body}"
         );
+        // Tailscale routes are reported honestly instead of being collapsed into LAN.
+        status.linked("studio", "tailscale", None);
+        assert!(
+            read_peers(&dir).contains("studio\tStudio\tdesktop\tconnected\ttailscale\t"),
+            "tailscale route should be preserved in peers.tsv"
+        );
+        status.phone_roster(&crate::wire::pb::PeerRoster {
+            peers: vec![crate::wire::pb::PeerInfo {
+                device_id: "studio".into(),
+                online: true,
+                route: "Tailscale".into(),
+                ..Default::default()
+            }],
+        });
+        assert!(
+            read_peers(&dir)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with("\ttailscale\t1"),
+            "phone_roster should preserve tailscale route"
+        );
+        // Transitioning connecting -> offline clears stale connecting state without disturbing connected peers.
+        status.connecting("phone");
+        assert!(read_peers(&dir).contains("phone\tMy phone\tphone\tconnecting\t"));
+        status.offline("phone");
+        assert!(read_peers(&dir).contains("phone\tMy phone\tphone\toffline\t"));
+        status.offline("studio");
+        assert!(read_peers(&dir).contains("studio\tStudio\tdesktop\tconnected\ttailscale\t"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

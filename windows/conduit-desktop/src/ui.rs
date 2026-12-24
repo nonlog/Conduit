@@ -51,6 +51,14 @@ pub fn t(en: &str) -> String {
     i18n::translate_active(en).into_owned()
 }
 
+pub fn route_label(route: &str) -> String {
+    if route.eq_ignore_ascii_case("tailscale") {
+        "Tailscale".to_string()
+    } else {
+        route.to_uppercase()
+    }
+}
+
 /// Crisp full-color Microsoft Phone Link-inspired Fluent brand icon rendered natively in Direct2D.
 /// Always legible on both dark and light surfaces without monochrome theme swapping.
 pub fn draw_phone_link_brand_icon(r: &mut D2dRenderer, x: f32, y: f32, size: f32) {
