@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
@@ -90,13 +90,22 @@ const LEGACY_ROLE_GRACE: Duration = Duration::from_secs(1);
 /// rationing a real resource. Far past any plausible number of paired devices.
 const MAX_WAITING: usize = 256;
 
+/// Initiators only wait during an active dial (12 s with Presence, 45 s legacy); any
+/// older parked initiator is guaranteed to be a dead client whose FIN has not been read.
+const INITIATOR_MAX_WAIT: Duration = Duration::from_secs(50);
+
 const DEFAULT_PORT: u16 = 41113;
 
 /// Rendezvous id and role. Keyed by both, because at most one waiter per role per id is
 /// exactly what stops a peer from being spliced to a stale copy of itself.
 type Key = (String, u8);
 
-type Waiting = Mutex<HashMap<Key, TcpStream>>;
+struct Parked {
+    stream: TcpStream,
+    parked_at: Instant,
+}
+
+type Waiting = Mutex<HashMap<Key, Parked>>;
 
 struct WatcherEntry {
     ids: HashSet<String>,
@@ -189,9 +198,21 @@ async fn arrive(
 
     let outcome = {
         let mut map = waiting.lock().await;
-        match map.remove(&(id.clone(), want)) {
+        let matched = match map.remove(&(id.clone(), want)) {
+            Some(parked) if !waiter_is_stale(&parked, want) => Some(parked.stream),
+            Some(stale) => {
+                info!(id = %short(&id), role = %want as char, "discarded stale opposite waiter");
+                drop(stale);
+                None
+            }
+            None => None,
+        };
+        match matched {
             Some(waiter) => WaitOutcome::Spliced(waiter, stream),
             None => {
+                if map.len() >= MAX_WAITING {
+                    map.retain(|(_, r), p| !waiter_is_stale(p, *r));
+                }
                 if map.len() >= MAX_WAITING {
                     bail!("{} peers already waiting, refusing this one", map.len());
                 }
@@ -200,7 +221,11 @@ async fn arrive(
                 // Dropping it here is the correct outcome either way: if it really was dead
                 // this costs nothing, and if the peer is somehow live it redials — where
                 // leaving it would have wedged the id until one end restarted.
-                if let Some(stale) = map.insert((id.clone(), role), stream) {
+                let parked = Parked {
+                    stream,
+                    parked_at: Instant::now(),
+                };
+                if let Some(stale) = map.insert((id.clone(), role), parked) {
                     info!(id = %short(&id), role = %role as char, "displaced a stale waiter");
                     drop(stale);
                 }
@@ -241,6 +266,20 @@ async fn arrive(
 /// Reads either the current role-aware preamble or the deployed legacy one without consuming
 /// any Noise byte. Role markers deliberately sit outside the base64url alphabet, so byte five
 /// is an unambiguous discriminator and no version field is needed for this transition.
+fn waiter_is_stale(parked: &Parked, role: u8) -> bool {
+    if role == INITIATOR && parked.parked_at.elapsed() > INITIATOR_MAX_WAIT {
+        return true;
+    }
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut byte = [0u8; 1];
+    let mut buf = tokio::io::ReadBuf::new(&mut byte);
+    matches!(
+        parked.stream.poll_peek(&mut cx, &mut buf),
+        std::task::Poll::Ready(Ok(0)) | std::task::Poll::Ready(Err(_))
+    )
+}
+
 async fn notify_watchers(watchers: &Watchers, id: &str) {
     let map = watchers.lock().await;
     for entry in map.values() {
@@ -346,9 +385,19 @@ async fn run_presence_loop(
                             }
                         }
                         let already_online: Vec<String> = {
-                            let map = waiting.lock().await;
+                            let mut map = waiting.lock().await;
                             ids.into_iter()
-                                .filter(|id| map.contains_key(&(id.clone(), RESPONDER)))
+                                .filter(|id| {
+                                    let key = (id.clone(), RESPONDER);
+                                    match map.get(&key) {
+                                        Some(p) if !waiter_is_stale(p, RESPONDER) => true,
+                                        Some(_) => {
+                                            map.remove(&key);
+                                            false
+                                        }
+                                        None => false,
+                                    }
+                                })
                                 .collect()
                         };
                         if !already_online.is_empty() {
@@ -842,5 +891,33 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("presence watcher was not cleaned up on disconnect");
+    }
+
+    #[tokio::test]
+    async fn presence_wakes_even_when_dead_initiator_was_parked() {
+        let (addr, waiting, _watchers) = relay_with_watchers().await;
+        let dead_phone = dial_as(addr, ID, INITIATOR).await;
+        await_waiter_as(&waiting, ID, INITIATOR).await;
+        drop(dead_phone);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut watcher = dial_presence(addr).await;
+        let mut set = vec![PRESENCE_SET, 1];
+        set.extend_from_slice(ID.as_bytes());
+        watcher.write_all(&set).await.unwrap();
+        watcher.write_all(&[PRESENCE_PING]).await.unwrap();
+        let mut pong = [0u8; 1];
+        watcher.read_exact(&mut pong).await.unwrap();
+        assert_eq!(pong[0], PRESENCE_PONG);
+
+        let _desktop = dial_as(addr, ID, RESPONDER).await;
+        let mut push = [0u8; 1 + ID_LEN];
+        tokio::time::timeout(Duration::from_secs(2), watcher.read_exact(&mut push))
+            .await
+            .expect("stale initiator must not swallow responder presence wakeup")
+            .unwrap();
+        assert_eq!(push[0], PRESENCE_ONLINE);
+        assert_eq!(&push[1..], ID.as_bytes());
+        await_waiter_as(&waiting, ID, RESPONDER).await;
     }
 }
