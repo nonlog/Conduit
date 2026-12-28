@@ -116,16 +116,9 @@ impl Advert {
 
         // Empty address list plus addr_auto: the daemon fills in and maintains LAN IPv4 addresses
         // while `configure_mdns_daemon` excludes Tailscale/VPN, IPv6, and loopback interfaces.
-        let service = ServiceInfo::new(
-            SERVICE_TYPE,
-            &host,
-            &mdns_host,
-            (),
-            port,
-            properties,
-        )
-        .context("building the mDNS service record")?
-        .enable_addr_auto();
+        let service = ServiceInfo::new(SERVICE_TYPE, &host, &mdns_host, (), port, properties)
+            .context("building the mDNS service record")?
+            .enable_addr_auto();
 
         let daemon = ServiceDaemon::new().context("starting the mDNS daemon")?;
         configure_mdns_daemon(&daemon, &host);
