@@ -10,15 +10,82 @@
 //! Noise static key; a spoofed advert only wastes one handshake.
 
 use anyhow::{Context, Result};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::info;
 
 const SERVICE_TYPE: &str = "_conduit._tcp.local.";
 static ADVERT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const IGNORED_MDNS_INTERFACES: &[&str] = &[
+    "Tailscale",
+    "tailscale0",
+    "Mihomo",
+    "Clash",
+    "wintun",
+    "WireGuard",
+];
+
+fn is_non_lan_v4(ip: Ipv4Addr) -> bool {
+    !ip.is_private()
+}
+
+fn non_lan_ipv4_addrs(host: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Ok(addrs) = (host, 0u16).to_socket_addrs() {
+        for addr in addrs {
+            if let IpAddr::V4(ip) = addr.ip() {
+                if is_non_lan_v4(ip) && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Restricts mDNS to private IPv4 LAN interfaces so virtual/VPN adapters (e.g. Tailscale
+/// `100.64.0.0/10`), IPv6, and loopback cannot trigger multi-interface RFC 6762 probe loops.
+fn configure_mdns_daemon(daemon: &ServiceDaemon, host: &str) {
+    let _ = daemon.disable_interface(IfKind::IPv6);
+    let _ = daemon.disable_interface(IfKind::LoopbackV4);
+    let _ = daemon.disable_interface(IfKind::LoopbackV6);
+    for name in IGNORED_MDNS_INTERFACES {
+        let _ = daemon.disable_interface(IfKind::Name((*name).to_string()));
+    }
+    for ip in non_lan_ipv4_addrs(host) {
+        let _ = daemon.disable_interface(IfKind::Addr(IpAddr::V4(ip)));
+    }
+}
+
+/// Builds a Conduit-exclusive `.local.` SRV target hostname so `mdns-sd` never claims the OS
+/// hostname (e.g. `Log.local.`) owned by Windows `Dnscache` or other local mDNS responders.
+fn mdns_hostname(host: &str, device_id: &str) -> String {
+    let id_slug: String = device_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !id_slug.is_empty() {
+        return format!("conduit-{id_slug}.local.");
+    }
+    let host_slug: String = host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(24)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let trimmed = host_slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "conduit-desktop.local.".to_string()
+    } else {
+        format!("conduit-{trimmed}.local.")
+    }
+}
 
 fn next_instance_nonce() -> String {
     let seq = ADVERT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -38,6 +105,7 @@ pub struct Advert {
 impl Advert {
     pub fn start(port: u16, device_id: &str, fingerprint: &str) -> Result<Self> {
         let host = hostname();
+        let mdns_host = mdns_hostname(&host, device_id);
         let instance_nonce = next_instance_nonce();
         let properties = HashMap::from([
             ("id".to_string(), device_id.to_string()),
@@ -46,11 +114,12 @@ impl Advert {
             ("v".to_string(), "1".to_string()),
         ]);
 
-        // Empty address list plus addr_auto: the daemon fills in and maintains them.
+        // Empty address list plus addr_auto: the daemon fills in and maintains LAN IPv4 addresses
+        // while `configure_mdns_daemon` excludes Tailscale/VPN, IPv6, and loopback interfaces.
         let service = ServiceInfo::new(
             SERVICE_TYPE,
             &host,
-            &format!("{host}.local."),
+            &mdns_host,
             (),
             port,
             properties,
@@ -59,8 +128,9 @@ impl Advert {
         .enable_addr_auto();
 
         let daemon = ServiceDaemon::new().context("starting the mDNS daemon")?;
+        configure_mdns_daemon(&daemon, &host);
         daemon.register(service).context("registering over mDNS")?;
-        info!(%host, port, "advertising {SERVICE_TYPE}");
+        info!(%host, %mdns_host, port, "advertising {SERVICE_TYPE}");
         Ok(Self {
             daemon,
             instance_nonce,
@@ -88,6 +158,7 @@ impl Drop for Advert {
 /// A stale or spoofed advert only yields an address whose Noise handshake then fails.
 pub async fn discover_lan_peer(target_id: &str, timeout: Duration) -> Option<SocketAddr> {
     let daemon = ServiceDaemon::new().ok()?;
+    configure_mdns_daemon(&daemon, &hostname());
     let receiver = daemon.browse(SERVICE_TYPE).ok()?;
     let target = target_id.to_owned();
     let found = tokio::task::spawn_blocking(move || {
@@ -155,10 +226,11 @@ fn foreign_duplicate_host(
         }
     }
     let own_norm = normalize_mdns_host(own_host);
+    let own_mdns_norm = normalize_mdns_host(&mdns_hostname(own_host, own_device_id));
     let host_norm = normalize_mdns_host(remote_hostname);
     let raw_instance = remote_fullname.split('.').next().unwrap_or("").trim();
     let inst_norm = raw_instance.to_ascii_lowercase();
-    if !host_norm.is_empty() && host_norm != own_norm {
+    if !host_norm.is_empty() && host_norm != own_norm && host_norm != own_mdns_norm {
         let label = if !raw_instance.is_empty() {
             raw_instance
         } else {
@@ -182,9 +254,10 @@ pub async fn detect_duplicate_lan_id(
     timeout: Duration,
 ) -> Option<String> {
     let daemon = ServiceDaemon::new().ok()?;
+    let own_host = hostname();
+    configure_mdns_daemon(&daemon, &own_host);
     let receiver = daemon.browse(SERVICE_TYPE).ok()?;
     let target = own_device_id.to_owned();
-    let own_host = hostname();
     let own_nonce = own_instance_nonce.map(str::to_owned);
     let found = tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + timeout;
@@ -317,5 +390,33 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            foreign_duplicate_host(
+                id,
+                "Log",
+                Some("mine-1"),
+                Some(id),
+                None,
+                &mdns_hostname("Log", id),
+                "Log._conduit._tcp.local.",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mdns_hostname_uses_conduit_namespace_and_excludes_non_lan_v4() {
+        let host = mdns_hostname("Log", "udl2sZ0ZNnbx2nBbTmAKhDOYEQP64qVYt4AcA0pH-6k");
+        assert_eq!(host, "conduit-udl2sz0znnbx.local.");
+        assert_ne!(host, "Log.local.");
+        assert_eq!(mdns_hostname("Log", "---"), "conduit-log.local.");
+        assert_eq!(mdns_hostname("!!!", ""), "conduit-desktop.local.");
+
+        assert!(is_non_lan_v4(Ipv4Addr::new(100, 74, 12, 90)));
+        assert!(is_non_lan_v4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(is_non_lan_v4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_non_lan_v4(Ipv4Addr::new(192, 168, 31, 10)));
+        assert!(!is_non_lan_v4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(!is_non_lan_v4(Ipv4Addr::new(172, 16, 1, 2)));
     }
 }
