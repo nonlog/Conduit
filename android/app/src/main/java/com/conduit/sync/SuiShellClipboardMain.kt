@@ -148,7 +148,28 @@ internal data class ShellScreenshotWirePayload(
 
 internal object ShellScreenshotPolicy {
     const val MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+    const val MAX_SCREENSHOT_AGE_MS = 30_000L
+    const val STARTUP_GRACE_MS = 5_000L
+    const val CREATE_TRACK_TTL_MS = 30_000L
     private const val PENDING_PREFIX = ".pending-"
+
+    fun isFreshScreenshotTimestamp(
+        lastModifiedMs: Long,
+        nowMs: Long,
+        observerStartedAtMs: Long,
+    ): Boolean {
+        if (lastModifiedMs <= 0L) return false
+        if (lastModifiedMs < observerStartedAtMs - STARTUP_GRACE_MS) return false
+        if (nowMs - lastModifiedMs > MAX_SCREENSHOT_AGE_MS) return false
+        return true
+    }
+
+    fun shouldProcessFileEvent(maskedEvent: Int, seenCreateRecently: Boolean): Boolean {
+        val isCreate = (maskedEvent and FileObserver.CREATE) != 0
+        val isMovedTo = (maskedEvent and FileObserver.MOVED_TO) != 0
+        val isCloseWrite = (maskedEvent and FileObserver.CLOSE_WRITE) != 0
+        return isCreate || isMovedTo || (isCloseWrite && seenCreateRecently)
+    }
 
     fun canonicalScreenshotName(fileName: String?): String? {
         val raw = fileName?.trim().orEmpty()
@@ -400,18 +421,39 @@ object SuiShellClipboardMain {
                 .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
         if (dirs.isEmpty()) return emptyList()
 
+        val observerStartedAtMs = System.currentTimeMillis()
         val seenLock = Any()
         val sentCanonical = LinkedHashSet<String>()
         val inFlight = HashSet<String>()
+        val recentlyCreated = LinkedHashMap<String, Long>()
         val mask = FileObserver.CREATE or FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO
 
-        fun handleEvent(dir: File, path: String?) {
+        fun handleEvent(dir: File, event: Int, path: String?) {
+            val masked = event and FileObserver.ALL_EVENTS
             val rawName = path?.trim().orEmpty()
             val canonical = ShellScreenshotPolicy.canonicalScreenshotName(rawName) ?: return
             val key = canonical.lowercase(Locale.ROOT)
+            val nowMs = System.currentTimeMillis()
             val accepted =
                 synchronized(seenLock) {
-                    if (sentCanonical.contains(key) || inFlight.contains(key)) {
+                    val it = recentlyCreated.entries.iterator()
+                    while (it.hasNext()) {
+                        if (nowMs - it.next().value > ShellScreenshotPolicy.CREATE_TRACK_TTL_MS) {
+                            it.remove()
+                        }
+                    }
+                    if ((masked and FileObserver.CREATE) != 0) {
+                        recentlyCreated.remove(key)
+                        recentlyCreated[key] = nowMs
+                        while (recentlyCreated.size > RECENT_SCREENSHOT_CAP) {
+                            val first = recentlyCreated.keys.iterator().next()
+                            recentlyCreated.remove(first)
+                        }
+                    }
+                    val seenCreateRecently = recentlyCreated.containsKey(key)
+                    if (!ShellScreenshotPolicy.shouldProcessFileEvent(masked, seenCreateRecently)) {
+                        false
+                    } else if (sentCanonical.contains(key) || inFlight.contains(key)) {
                         false
                     } else {
                         inFlight.add(key)
@@ -423,7 +465,7 @@ object SuiShellClipboardMain {
             worker.execute {
                 try {
                     val mime = ShellScreenshotPolicy.mimeForFileName(canonical)
-                    val bytes = readCompleteScreenshot(dir, rawName, canonical, mime) ?: return@execute
+                    val bytes = readCompleteScreenshot(dir, rawName, canonical, mime, observerStartedAtMs) ?: return@execute
                     val shouldSend =
                         synchronized(seenLock) {
                             if (sentCanonical.contains(key)) {
@@ -456,14 +498,14 @@ object SuiShellClipboardMain {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     object : FileObserver(dir, mask) {
                         override fun onEvent(event: Int, path: String?) {
-                            handleEvent(dir, path)
+                            handleEvent(dir, event, path)
                         }
                     }
                 } else {
                     @Suppress("DEPRECATION")
                     object : FileObserver(dir.absolutePath, mask) {
                         override fun onEvent(event: Int, path: String?) {
-                            handleEvent(dir, path)
+                            handleEvent(dir, event, path)
                         }
                     }
                 }
@@ -480,6 +522,7 @@ object SuiShellClipboardMain {
         rawName: String,
         canonicalName: String,
         mime: String,
+        observerStartedAtMs: Long,
     ): ByteArray? {
         val backoffMs = longArrayOf(0L, 40L, 60L, 80L, 100L, 120L, 150L, 200L, 250L, 300L, 300L)
         for (delay in backoffMs) {
@@ -500,6 +543,15 @@ object SuiShellClipboardMain {
                     }
                 }
             if (target != null) {
+                val lastMod = target.lastModified()
+                if (!ShellScreenshotPolicy.isFreshScreenshotTimestamp(
+                        lastMod,
+                        System.currentTimeMillis(),
+                        observerStartedAtMs,
+                    )
+                ) {
+                    return null
+                }
                 val len = target.length()
                 if (len in 32L..ShellScreenshotPolicy.MAX_SCREENSHOT_BYTES.toLong()) {
                     val bytes = runCatching { target.readBytes() }.getOrNull()

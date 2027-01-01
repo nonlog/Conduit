@@ -107,4 +107,26 @@ class SuiShellClipboardCodecTest {
         assertEquals("image/jpeg", decoded.mime)
         assertTrue(validJpeg.contentEquals(decoded.bytes))
     }
+
+    @Test
+    fun rejectsStrayCloseWriteAndStaleScreenshotTimestamps() {
+        val startedAt = 1_798_776_103_000L
+        val now = startedAt + 120_000L
+
+        // Brand-new screenshot created right now passes.
+        assertTrue(ShellScreenshotPolicy.isFreshScreenshotTimestamp(now - 200L, now, startedAt))
+        // Pre-existing screenshot from hours earlier (e.g. opened O_RDWR by Gallery or restored from Trash) is rejected.
+        assertFalse(ShellScreenshotPolicy.isFreshScreenshotTimestamp(startedAt - 600_000L, now, startedAt))
+        // Screenshot older than 30s even after observer started is rejected.
+        assertFalse(ShellScreenshotPolicy.isFreshScreenshotTimestamp(now - 45_000L, now, startedAt))
+        assertFalse(ShellScreenshotPolicy.isFreshScreenshotTimestamp(0L, now, startedAt))
+
+        // Stray CLOSE_WRITE on an existing file without a prior CREATE is rejected.
+        assertFalse(ShellScreenshotPolicy.shouldProcessFileEvent(android.os.FileObserver.CLOSE_WRITE, seenCreateRecently = false))
+        // CLOSE_WRITE for a newly created file is accepted.
+        assertTrue(ShellScreenshotPolicy.shouldProcessFileEvent(android.os.FileObserver.CLOSE_WRITE, seenCreateRecently = true))
+        // CREATE and MOVED_TO are accepted (MOVED_TO is still gated by isFreshScreenshotTimestamp).
+        assertTrue(ShellScreenshotPolicy.shouldProcessFileEvent(android.os.FileObserver.CREATE, seenCreateRecently = false))
+        assertTrue(ShellScreenshotPolicy.shouldProcessFileEvent(android.os.FileObserver.MOVED_TO, seenCreateRecently = false))
+    }
 }
