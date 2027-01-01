@@ -50,6 +50,7 @@ pub struct Settings {
     pub tray_icon: bool,
     pub auto_copy_otp: bool,
     pub clipboard_files: bool,
+    pub image_preview_toasts: bool,
     pub localsend_enabled: bool,
     pub autostart: bool,
     pub explorer: bool,
@@ -386,6 +387,52 @@ fn read_jpeg_file(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() <= 1024 * 1024 && bytes.starts_with(&[0xff, 0xd8, 0xff])).then_some(bytes)
+}
+
+fn is_safe_clipboard_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn clipboard_thumb_stamp(id: &str) -> Option<IconStamp> {
+    if !is_safe_clipboard_id(id) {
+        return None;
+    }
+    let metadata = fs::metadata(
+        data_dir()
+            .join("clipboard-thumbs")
+            .join(format!("{id}.jpg")),
+    )
+    .ok()?;
+    (metadata.is_file() && metadata.len() > 0 && metadata.len() <= 64 * 1024).then_some(
+        IconStamp {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+        },
+    )
+}
+
+pub fn clipboard_thumb_bytes(id: &str) -> Option<Vec<u8>> {
+    if !is_safe_clipboard_id(id) {
+        return None;
+    }
+    let path = data_dir()
+        .join("clipboard-thumbs")
+        .join(format!("{id}.jpg"));
+    let len = fs::metadata(&path).ok()?.len();
+    if len == 0 || len > 64 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    File::open(&path)
+        .ok()?
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= 64 * 1024 && bytes.starts_with(&[0xff, 0xd8, 0xff])).then_some(bytes)
 }
 
 pub fn icon_cache_name(package: &str) -> String {
@@ -1072,6 +1119,45 @@ fn decode_b64_url(input: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+fn decode_b64_url_strict(input: &str) -> Option<String> {
+    if input.is_empty() {
+        return Some(String::new());
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 6 {
+        return None;
+    }
+    if bits > 0 && (buf & ((1u32 << bits) - 1)) != 0 {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_clipboard_preview(raw: &str) -> String {
+    decode_b64_url_strict(raw).unwrap_or_else(|| raw.to_owned())
+}
+
 fn parse_clipboard_history(raw: &str) -> Vec<ClipboardItem> {
     raw.lines()
         .take(200)
@@ -1087,7 +1173,7 @@ fn parse_clipboard_history(raw: &str) -> Vec<ClipboardItem> {
                 peer_name: cols[3].to_owned(),
                 kind: cols[4].to_owned(),
                 bytes: cols[5].parse().unwrap_or(0),
-                preview: cols[6].to_owned(),
+                preview: decode_clipboard_preview(cols[6]),
                 text: decode_b64_url(cols[7]),
             })
         })
@@ -1283,6 +1369,10 @@ pub fn snapshot() -> Snapshot {
                 .get("clipboard_files")
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
                 .unwrap_or(false),
+            image_preview_toasts: config
+                .get("image_preview_toasts")
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+                .unwrap_or(true),
             localsend_enabled: config
                 .get("localsend_enabled")
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
@@ -1924,6 +2014,10 @@ pub fn save_settings(settings: Settings) -> Result<(), String> {
         ("tray_icon", settings.tray_icon.to_string()),
         ("auto_copy_otp", settings.auto_copy_otp.to_string()),
         ("clipboard_files", settings.clipboard_files.to_string()),
+        (
+            "image_preview_toasts",
+            settings.image_preview_toasts.to_string(),
+        ),
         ("localsend_enabled", settings.localsend_enabled.to_string()),
         ("receive_dir", settings.receive_dir.trim().into()),
         (
@@ -2574,6 +2668,23 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn clipboard_history_decodes_base64_preview_and_preserves_legacy_plain_preview() {
+        let tsv = concat!(
+            "clip-1-0\t1700000000000\tin\tOnePlus 12\timage\t241664\tSW1hZ2UgKDIzNiBLQik\t\n",
+            "clip-2-1\t1700000001000\tin\tOnePlus 12\timage\t512000\tU2NyZWVuc2hvdA\t\n",
+            "clip-3-2\t1700000002000\tout\tLog\ttext\t11\taGVsbG8gd29ybGQ\taGVsbG8gd29ybGQ\n",
+            "clip-4-3\t1700000003000\tin\tLegacy\timage\t1024\tImage (1 KB)\t\n",
+        );
+        let items = parse_clipboard_history(tsv);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].preview, "Image (236 KB)");
+        assert_eq!(items[1].preview, "Screenshot");
+        assert_eq!(items[2].preview, "hello world");
+        assert_eq!(items[2].text, "hello world");
+        assert_eq!(items[3].preview, "Image (1 KB)");
     }
 }
 

@@ -1427,6 +1427,7 @@ async fn run() -> Result<()> {
         toast_action_tx.clone(),
         bridge.clone(),
         user_config.auto_copy_otp(),
+        user_config.image_preview_toasts(),
     ) {
         Ok(notifier) => Some(Arc::new(notifier)),
         Err(e) => {
@@ -1789,6 +1790,7 @@ async fn run() -> Result<()> {
                         }
                         if let Some(toasts) = &toasts {
                             toasts.set_auto_copy_otp(new_config.auto_copy_otp());
+                            toasts.set_image_preview_toasts(new_config.image_preview_toasts());
                         }
                         bridge.set_files_enabled(new_config.clipboard_files());
                         let want_localsend = new_config.localsend_enabled();
@@ -3240,7 +3242,20 @@ async fn serve(
                         info!(bytes = png.len(), hops, "clip image out");
                         if origin_peer_id.is_none() {
                             let peer_label = desktop_status.peer_name_for(&remote_id);
-                            let _ = clipboard_history.record_image("out", &peer_label, png.len(), None);
+                            let hist = clipboard_history.clone();
+                            let thumb_src = png.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let thumb =
+                                    image::clipboard_thumbnail_jpeg(&thumb_src, 240, 24 * 1024)
+                                        .ok();
+                                let _ = hist.record_image_with_thumb(
+                                    "out",
+                                    &peer_label,
+                                    thumb_src.len(),
+                                    None,
+                                    thumb.as_deref(),
+                                );
+                            });
                         }
                         // Keep the latest clipboard value behind an image already being sent.
                         match image::Outgoing::new_relayed(png, effective_origin_id, hops) {
@@ -3773,12 +3788,28 @@ async fn serve(
                             continue;
                         }
                         info!(bytes = raw_bytes.len(), photo, screenshot, hops = incoming_hops, "image complete");
-                        if relay_to_peers {
-                            let peer_label = desktop_status.peer_name_for(&remote_id);
-                            let _ = clipboard_history.record_image("in", &peer_label, raw_bytes.len(), None);
-                        } else if screenshot {
-                            let peer_label = desktop_status.peer_name_for(&remote_id);
-                            let _ = clipboard_history.record_image("in", &peer_label, raw_bytes.len(), Some("Screenshot"));
+                        let peer_label = desktop_status.peer_name_for(&remote_id);
+                        if screenshot {
+                            // Guard raw bytes against any cross-path echo before auto-copying.
+                            bridge.record_image_digest(&raw_bytes);
+                        }
+                        if relay_to_peers || screenshot {
+                            let hist = clipboard_history.clone();
+                            let hist_peer = peer_label.clone();
+                            let hist_bytes = raw_bytes.clone();
+                            let hist_label = screenshot.then_some("Screenshot");
+                            tokio::task::spawn_blocking(move || {
+                                let thumb =
+                                    image::clipboard_thumbnail_jpeg(&hist_bytes, 240, 24 * 1024)
+                                        .ok();
+                                let _ = hist.record_image_with_thumb(
+                                    "in",
+                                    &hist_peer,
+                                    hist_bytes.len(),
+                                    hist_label,
+                                    thumb.as_deref(),
+                                );
+                            });
                         }
                         let relay_source = if relay_to_peers && incoming_hops < MAX_CLIP_HOPS {
                             Some(raw_bytes.clone())
@@ -3789,6 +3820,8 @@ async fn serve(
                             bytes: raw_bytes,
                             photo,
                             screenshot,
+                            source: peer_label,
+                            from_desktop: !phone,
                         }) {
                             warn!(error = %e, "image processing queue closed");
                         }
@@ -4569,7 +4602,18 @@ fn now_ms() -> u64 {
 /// happily, the phone already downscaled it, and re-encoding a photograph as PNG would
 /// multiply its size for nothing — local toast images are capped at 3 MB.
 fn stage_capture(bytes: &[u8]) -> Result<PathBuf> {
-    let (name, stale) = if bytes.starts_with(b"\x89PNG") {
+    // Windows Action Center silently drops local toast Hero images larger than 3 MB.
+    // Downscale oversized desktop PNGs into a crisp JPEG under 2.4 MB so previews always render.
+    const TOAST_MAX_BYTES: usize = 2_500_000;
+    let payload: std::borrow::Cow<'_, [u8]> = if bytes.len() > TOAST_MAX_BYTES {
+        match image::toast_preview_jpeg(bytes, 1920, 2_400_000) {
+            Ok(jpeg) => std::borrow::Cow::Owned(jpeg),
+            Err(_) => std::borrow::Cow::Borrowed(bytes),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+    let (name, stale) = if payload.starts_with(b"\x89PNG") {
         ("capture.png", "capture.jpg")
     } else {
         ("capture.jpg", "capture.png")
@@ -4579,7 +4623,7 @@ fn stage_capture(bytes: &[u8]) -> Result<PathBuf> {
     // staged capture behind. Best effort: the old toast/token is replaced in the same slot.
     let _ = std::fs::remove_file(dir.join(stale));
     let path = dir.join(name);
-    std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    std::fs::write(&path, &*payload).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 

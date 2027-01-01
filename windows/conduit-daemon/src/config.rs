@@ -38,6 +38,8 @@ pub struct Config {
     pub battery_full_alert: Option<bool>,
     /// Semicolon-separated enabled out-of-process add-on slot IDs.
     pub enabled_plugins: Option<String>,
+    /// `None` defaults to `true`: show a Conduit Hero preview toast when another desktop syncs an image.
+    pub image_preview_toasts: Option<bool>,
 }
 
 impl Config {
@@ -119,6 +121,11 @@ impl Config {
         if let Some(value) = &self.enabled_plugins {
             body.push_str("enabled_plugins=");
             body.push_str(value);
+            body.push('\n');
+        }
+        if let Some(value) = self.image_preview_toasts {
+            body.push_str("image_preview_toasts=");
+            body.push_str(if value { "true" } else { "false" });
             body.push('\n');
         }
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -220,6 +227,10 @@ impl Config {
         self.localsend_enabled.unwrap_or(false)
     }
 
+    pub fn image_preview_toasts(&self) -> bool {
+        self.image_preview_toasts.unwrap_or(true)
+    }
+
     pub fn resolved_enabled_plugins(&self) -> Vec<String> {
         self.enabled_plugins
             .as_deref()
@@ -260,12 +271,13 @@ impl Config {
         std::fs::write(
             &temporary,
             format!(
-                "relays={relays}\nrelays_source={source}\nnotification_retention_days={}\nauto_copy_otp={}\niroh_enabled={}\nclipboard_files={}\nlocalsend_enabled={}\n",
+                "relays={relays}\nrelays_source={source}\nnotification_retention_days={}\nauto_copy_otp={}\niroh_enabled={}\nclipboard_files={}\nlocalsend_enabled={}\nimage_preview_toasts={}\n",
                 self.retention_days(),
                 self.auto_copy_otp(),
                 self.iroh_enabled(),
                 self.clipboard_files(),
-                self.localsend_enabled()
+                self.localsend_enabled(),
+                self.image_preview_toasts()
             ),
         )?;
         if let Err(err) = std::fs::rename(&temporary, dir.join("effective-settings.txt")) {
@@ -457,6 +469,16 @@ fn parse(text: &str) -> Result<Config> {
                 })
             }
             "enabled_plugins" => config.enabled_plugins = Some(value),
+            "image_preview_toasts" => {
+                config.image_preview_toasts = Some(match value.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => bail!(
+                        "invalid image_preview_toasts value {value:?} on line {}",
+                        index + 1
+                    ),
+                })
+            }
             other => bail!("unknown configuration key {other:?} on line {}", index + 1),
         }
     }
@@ -496,7 +518,11 @@ mod tests {
             Some("socks5://127.0.0.1:7891")
         );
         assert!(config.show_tray_icon());
+        assert!(config.image_preview_toasts());
         assert!(!parse("tray_icon=false\n").unwrap().show_tray_icon());
+        assert!(!parse("image_preview_toasts=false\n")
+            .unwrap()
+            .image_preview_toasts());
         assert_eq!(
             parse("receive_dir=D:\\Received\n")
                 .unwrap()

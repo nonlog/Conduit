@@ -249,7 +249,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
     );
     cur_y += 24.0;
 
-    let toggles: [(&icons::Icon, &str, &str, bool, Action); 6] = [
+    let toggles: [(&icons::Icon, &str, &str, bool, Action); 7] = [
         (
             &icons::POWER,
             "Launch on sign-in",
@@ -286,6 +286,13 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
             Action::ToggleClipboardFiles,
         ),
         (
+            &icons::IMAGE,
+            "Desktop image preview notifications",
+            "Show a Conduit preview toast when another computer syncs an image to your clipboard",
+            model.image_preview_toasts,
+            Action::ToggleImagePreviewToasts,
+        ),
+        (
             &icons::WIFI,
             "LocalSend discovery",
             "Discover and send files to nearby LocalSend devices on LAN",
@@ -294,10 +301,11 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         ),
     ];
     let tog_h = 56.0;
+    let tog_count = toggles.len() as f32;
     ui::draw_grouped_surface(
         ctx.r,
         &ctx.paint,
-        RectF::new(x, cur_y, w, tog_h * toggles.len() as f32),
+        RectF::new(x, cur_y, w, tog_h * tog_count),
     );
     for (idx, (icon, title, sub, val, act)) in toggles.into_iter().enumerate() {
         let ry = cur_y + idx as f32 * tog_h;
@@ -318,7 +326,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         );
         ctx.toggle(x + w - 54.0, ry + 18.0, val, false, act);
     }
-    cur_y += tog_h * 6.0 + 22.0;
+    cur_y += tog_h * tog_count + 22.0;
 
     // 3. Storage & History (single grouped surface)
     ui::draw_section_label(ctx.r, &ctx.paint, x, cur_y, w, &ui::t("Storage & history"));

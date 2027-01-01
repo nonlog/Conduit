@@ -638,6 +638,10 @@ fn exact_zh(s: &str) -> Option<&'static str> {
             "设备间同步复制的文本和图片会显示在这里。"
         }
         "Data directory" => "数据目录",
+        "Desktop image preview notifications" => "电脑同步图片预览通知",
+        "Show a Conduit preview toast when another computer syncs an image to your clipboard" => {
+            "当其他电脑同步图片到剪贴板时，弹出 Conduit 预览通知"
+        }
         "Dismiss all active notifications from phone?" => "确定清除手机上所有活跃通知吗？",
         "Drop files anywhere in this window or use Send file above." => {
             "可将文件拖放到窗口任意位置，或点击上方发送按钮。"

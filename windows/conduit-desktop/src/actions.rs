@@ -738,6 +738,10 @@ pub fn dispatch(
             model.clipboard_files = !model.clipboard_files;
             model.recompute_settings_dirty();
         }
+        Action::ToggleImagePreviewToasts => {
+            model.image_preview_toasts = !model.image_preview_toasts;
+            model.recompute_settings_dirty();
+        }
         Action::ToggleLocalSend => {
             model.localsend_enabled = !model.localsend_enabled;
             model.recompute_settings_dirty();

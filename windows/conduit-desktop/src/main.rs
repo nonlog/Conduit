@@ -213,6 +213,8 @@ mod app {
         peer_wallpaper_stamps: BTreeMap<String, IconStamp>,
         qr_cached_code: String,
         notif_icon_stamps: BTreeMap<String, IconStamp>,
+        clipboard_thumb_stamps: BTreeMap<String, IconStamp>,
+        last_thumb_page: Page,
     }
 
     thread_local! {
@@ -371,11 +373,72 @@ mod app {
                     }
                 }
             }
+            // 4. Clipboard history thumbnails (lazy: only resident while on Clipboard page).
+            self.sync_clipboard_thumbs();
+        }
+
+        fn sync_clipboard_thumbs(&mut self) {
+            self.last_thumb_page = self.model.page;
+            if self.model.page != Page::Clipboard {
+                if !self.clipboard_thumb_stamps.is_empty() {
+                    let old = std::mem::take(&mut self.clipboard_thumb_stamps);
+                    for id in old.into_keys() {
+                        self.renderer.remove_image(&format!("clip_thumb:{id}"));
+                    }
+                }
+                return;
+            }
+            let active_ids: std::collections::HashSet<&str> = self
+                .model
+                .snap
+                .clipboard
+                .iter()
+                .filter(|item| item.kind == "image")
+                .take(50)
+                .map(|item| item.id.as_str())
+                .collect();
+            let stale: Vec<String> = self
+                .clipboard_thumb_stamps
+                .keys()
+                .filter(|id| !active_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for id in stale {
+                self.clipboard_thumb_stamps.remove(&id);
+                self.renderer.remove_image(&format!("clip_thumb:{id}"));
+            }
+            for item in self
+                .model
+                .snap
+                .clipboard
+                .iter()
+                .filter(|item| item.kind == "image")
+                .take(50)
+            {
+                let Some(stamp) = bridge::clipboard_thumb_stamp(&item.id) else {
+                    if self.clipboard_thumb_stamps.remove(&item.id).is_some() {
+                        self.renderer
+                            .remove_image(&format!("clip_thumb:{}", item.id));
+                    }
+                    continue;
+                };
+                if self.clipboard_thumb_stamps.get(&item.id) != Some(&stamp) {
+                    if let Some(bytes) = bridge::clipboard_thumb_bytes(&item.id) {
+                        let key = format!("clip_thumb:{}", item.id);
+                        if self.renderer.cache_image_bytes(&key, &bytes) {
+                            self.clipboard_thumb_stamps.insert(item.id.clone(), stamp);
+                        }
+                    }
+                }
+            }
         }
 
         fn render_frame(&mut self) -> Result<(), String> {
             if self.width_px <= 0 || self.height_px <= 0 {
                 return Ok(());
+            }
+            if self.last_thumb_page != self.model.page {
+                self.sync_clipboard_thumbs();
             }
             let paint = self.current_paint();
             let scale = self.scale();
@@ -1411,6 +1474,7 @@ mod app {
             start_data_watcher(hwnd as isize)
         };
         let sys_accent = theme::read_system_accent();
+        let initial_page = model.page;
         let mut state = AppState {
             hwnd,
             dpi,
@@ -1447,6 +1511,8 @@ mod app {
             peer_wallpaper_stamps: BTreeMap::new(),
             qr_cached_code: String::new(),
             notif_icon_stamps: BTreeMap::new(),
+            clipboard_thumb_stamps: BTreeMap::new(),
+            last_thumb_page: initial_page,
         };
         state.sync_images();
 

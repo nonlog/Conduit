@@ -264,6 +264,7 @@ pub enum Action {
     ToggleTrayIcon,
     ToggleAutoCopyOtp,
     ToggleClipboardFiles,
+    ToggleImagePreviewToasts,
     ToggleLocalSend,
     BrowseReceiveDir,
     SetRelayMode(String),
@@ -330,6 +331,7 @@ pub struct Model {
     pub tray_icon: bool,
     pub auto_copy_otp: bool,
     pub clipboard_files: bool,
+    pub image_preview_toasts: bool,
     pub localsend_enabled: bool,
     pub autostart: bool,
     pub explorer: bool,
@@ -379,6 +381,7 @@ impl Model {
             tray_icon: snap.settings.tray_icon,
             auto_copy_otp: snap.settings.auto_copy_otp,
             clipboard_files: snap.settings.clipboard_files,
+            image_preview_toasts: snap.settings.image_preview_toasts,
             localsend_enabled: snap.settings.localsend_enabled,
             autostart: snap.settings.autostart,
             explorer: snap.settings.explorer,
@@ -454,6 +457,7 @@ impl Model {
         self.tray_icon = s.tray_icon;
         self.auto_copy_otp = s.auto_copy_otp;
         self.clipboard_files = s.clipboard_files;
+        self.image_preview_toasts = s.image_preview_toasts;
         self.localsend_enabled = s.localsend_enabled;
         self.autostart = s.autostart;
         self.explorer = s.explorer;
@@ -536,6 +540,7 @@ impl Model {
         draft.tray_icon = self.tray_icon;
         draft.auto_copy_otp = self.auto_copy_otp;
         draft.clipboard_files = self.clipboard_files;
+        draft.image_preview_toasts = self.image_preview_toasts;
         draft.localsend_enabled = self.localsend_enabled;
         draft.autostart = self.autostart;
         draft.explorer = self.explorer;
@@ -556,6 +561,7 @@ impl Model {
             || self.tray_icon != s.tray_icon
             || self.auto_copy_otp != s.auto_copy_otp
             || self.clipboard_files != s.clipboard_files
+            || self.image_preview_toasts != s.image_preview_toasts
             || self.localsend_enabled != s.localsend_enabled
             || self.autostart != s.autostart
             || self.explorer != s.explorer;
@@ -897,6 +903,7 @@ fn qa_snapshot(connected: bool) -> Snapshot {
         tray_icon: true,
         auto_copy_otp: true,
         clipboard_files: true,
+        image_preview_toasts: true,
         localsend_enabled: true,
         autostart: true,
         explorer: true,

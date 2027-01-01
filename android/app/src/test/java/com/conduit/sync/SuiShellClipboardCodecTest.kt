@@ -63,4 +63,48 @@ class SuiShellClipboardCodecTest {
         assertNull(ClipWireCodec.decode("v2\t0\t\t\t-\t-"))
         assertNull(ClipWireCodec.decode("v1\t0\t!!!not-b64!!!\ttext/plain\t-\t-"))
     }
+
+    @Test
+    fun normalizesColorOsPendingAndNormalScreenshotFilenames() {
+        assertEquals(
+            "Screenshot_2026-04-17-12-34-56-78.jpg",
+            ShellScreenshotPolicy.canonicalScreenshotName(".pending-1776479902-Screenshot_2026-04-17-12-34-56-78.jpg"),
+        )
+        assertEquals(
+            "Screenshot_2026-04-17-12-34-56-78.png",
+            ShellScreenshotPolicy.canonicalScreenshotName("Screenshot_2026-04-17-12-34-56-78.png"),
+        )
+        assertEquals(
+            Screenshots.canonicalNameKey(".pending-1776479902-Screenshot_2026-04-17.jpg"),
+            Screenshots.canonicalNameKey("Screenshot_2026-04-17.jpg"),
+        )
+        assertNull(ShellScreenshotPolicy.canonicalScreenshotName(".trashed-1776479902-Screenshot_1.jpg"))
+        assertNull(ShellScreenshotPolicy.canonicalScreenshotName(".nomedia"))
+        assertNull(ShellScreenshotPolicy.canonicalScreenshotName(".pending-abc-Screenshot_1.jpg"))
+        assertNull(ShellScreenshotPolicy.canonicalScreenshotName("notes.txt"))
+        assertNull(ShellScreenshotPolicy.canonicalScreenshotName("../Screenshot_1.jpg"))
+    }
+
+    @Test
+    fun validatesCompleteJpegAndPngBytesAndRoundTripsWireCodec() {
+        val validJpeg = ByteArray(48)
+        validJpeg[0] = 0xFF.toByte()
+        validJpeg[1] = 0xD8.toByte()
+        validJpeg[2] = 0xFF.toByte()
+        validJpeg[46] = 0xFF.toByte()
+        validJpeg[47] = 0xD9.toByte()
+        assertTrue(ShellScreenshotPolicy.isCompleteImageBytes(validJpeg, "image/jpeg"))
+
+        val truncatedJpeg = validJpeg.copyOf(46)
+        assertFalse(ShellScreenshotPolicy.isCompleteImageBytes(truncatedJpeg, "image/jpeg"))
+
+        val encoded = ShellScreenshotWireCodec.encode(
+            ShellScreenshotWirePayload("Screenshot_1.jpg", "image/jpeg", validJpeg),
+        )
+        val decoded = ShellScreenshotWireCodec.decode(encoded)
+        assertNotNull(decoded)
+        assertEquals("Screenshot_1.jpg", decoded!!.canonicalName)
+        assertEquals("image/jpeg", decoded.mime)
+        assertTrue(validJpeg.contentEquals(decoded.bytes))
+    }
 }

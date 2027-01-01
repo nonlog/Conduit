@@ -3440,13 +3440,17 @@ class SyncService : Service() {
         syncObserversActive = active
         if (active) {
             clipboard.addPrimaryClipChangedListener(clipListener)
-            reconcileSuiClipboardObserver()
             photos.start()
             screenshots.start()
+            SuiClipboardBridge.setScreenshotListener { name, mime, bytes ->
+                screenshots.onFastScreenshot(name, mime, bytes)
+            }
+            reconcileSuiClipboardObserver()
             wallpaperManager.addOnColorsChangedListener(wallpaperListener, main)
             Log.i(TAG, "linked: clipboard/capture/wallpaper observers enabled")
         } else {
             runCatching { clipboard.removePrimaryClipChangedListener(clipListener) }
+            runCatching { SuiClipboardBridge.setScreenshotListener(null) }
             runCatching { SuiClipboardBridge.stopListening() }
             runCatching { SuiOplusFreezeBridge.release() }
             runCatching { photos.stop() }

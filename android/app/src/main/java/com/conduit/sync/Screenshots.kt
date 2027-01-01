@@ -27,6 +27,8 @@ class Screenshots(
     private var lastId = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
     private var scanScheduled = false
+    private val dedupLock = Any()
+    private val sentCanonicalNames = LinkedHashSet<String>()
 
     private val dispatchScan = Runnable {
         scanScheduled = false
@@ -108,15 +110,64 @@ class Screenshots(
         active = false
     }
 
+    fun onFastScreenshot(canonicalName: String, mime: String, bytes: ByteArray) {
+        if (!active) return
+        if (bytes.isEmpty() || bytes.size > MAX_IMAGE) return
+        val desktops = links()
+        val phones = phoneLinks()
+        if (desktops.isEmpty() && phones.isEmpty()) return
+        if (!markCanonicalNameSent(canonicalName)) {
+            Log.d(TAG, "fast screenshot duplicate skipped: $canonicalName")
+            return
+        }
+        Log.i(TAG, "fast screenshot $canonicalName ($mime, ${bytes.size} B)")
+        onPayloadReady(bytes)
+        val payload = Images.Payload(bytes, mime)
+        val originId = localDeviceId()
+        desktops.forEach { link ->
+            link.sendImage("screenshot", photo = true, screenshot = true, emptyIsNoop = true, originId = originId, hops = 0) {
+                payload
+            }
+        }
+        phones.forEach { link ->
+            link.sendImage("screenshot", photo = false, screenshot = false, emptyIsNoop = true, originId = originId, hops = 0) {
+                payload
+            }
+        }
+    }
+
+    internal fun markCanonicalNameSent(name: String): Boolean {
+        val key = canonicalNameKey(name)
+        if (key.isEmpty()) return false
+        synchronized(dedupLock) {
+            if (sentCanonicalNames.contains(key)) return false
+            sentCanonicalNames.add(key)
+            while (sentCanonicalNames.size > SENT_NAME_CAP) {
+                val first = sentCanonicalNames.iterator().next()
+                sentCanonicalNames.remove(first)
+            }
+            return true
+        }
+    }
+
+    internal fun wasCanonicalNameSent(name: String): Boolean {
+        val key = canonicalNameKey(name)
+        if (key.isEmpty()) return false
+        synchronized(dedupLock) {
+            return sentCanonicalNames.contains(key)
+        }
+    }
+
     private fun next(): Images.Payload? {
-        val (id, uri) = nextRow() ?: return null
+        val (id, uri, displayName) = nextRow() ?: return null
         lastId = id
+        markCanonicalNameSent(displayName)
         val mime = context.contentResolver.getType(uri) ?: "image/png"
         Log.i(TAG, "new screenshot " + id + " (" + mime + ")")
         return Images.read(context, uri, mime)
     }
 
-    private fun nextRow(): Pair<Long, Uri>? = runCatching {
+    private fun nextRow(): Triple<Long, Uri, String>? = runCatching {
         val hasTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         val projection = if (hasTrashed) {
             arrayOf(
@@ -160,9 +211,18 @@ class Screenshots(
                 val isPending = cursor.getInt(5)
                 val isTrashed = if (hasTrashed) cursor.getInt(6) else 0
                 if (!isNewScreenshot(relPath, name, dateAdded, dateTaken, since, isTrashed, isPending)) continue
-                return@use id to ContentUris.withAppendedId(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                if (wasCanonicalNameSent(name)) {
+                    lastId = id
+                    Log.i(TAG, "skipping MediaStore screenshot $id ($name): already synced via fast path")
+                    continue
+                }
+                return@use Triple(
                     id,
+                    ContentUris.withAppendedId(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        id,
+                    ),
+                    name,
                 )
             }
             null
@@ -171,6 +231,12 @@ class Screenshots(
 
     internal companion object {
         private const val BURST_COALESCE_MS = 150L
+        private const val SENT_NAME_CAP = 64
+
+        fun canonicalNameKey(name: String): String {
+            val normalized = ShellScreenshotPolicy.canonicalScreenshotName(name) ?: name.trim()
+            return normalized.lowercase(java.util.Locale.ROOT)
+        }
 
         fun isNewScreenshot(
             relativePath: String,

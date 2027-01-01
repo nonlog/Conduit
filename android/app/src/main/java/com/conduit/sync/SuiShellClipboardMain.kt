@@ -7,17 +7,21 @@ import android.net.LocalSocketAddress
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
+import android.os.FileObserver
 import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
 import android.os.PersistableBundle
 import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.lang.reflect.Method
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.Locale
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.system.exitProcess
 
@@ -136,10 +140,127 @@ internal object ClipWireCodec {
         }.getOrNull()
 }
 
+internal data class ShellScreenshotWirePayload(
+    val canonicalName: String,
+    val mime: String,
+    val bytes: ByteArray,
+)
+
+internal object ShellScreenshotPolicy {
+    const val MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+    private const val PENDING_PREFIX = ".pending-"
+
+    fun canonicalScreenshotName(fileName: String?): String? {
+        val raw = fileName?.trim().orEmpty()
+        if (raw.isEmpty() || '/' in raw || '\\' in raw) return null
+        val candidate =
+            if (raw.startsWith(PENDING_PREFIX)) {
+                val rest = raw.substring(PENDING_PREFIX.length)
+                val dash = rest.indexOf('-')
+                if (dash !in 1..20) return null
+                val digits = rest.substring(0, dash)
+                if (!digits.all { it in '0'..'9' }) return null
+                rest.substring(dash + 1)
+            } else if (raw.startsWith(".")) {
+                return null
+            } else {
+                raw
+            }
+        if (candidate.isEmpty() || candidate.startsWith(".")) return null
+        val lower = candidate.lowercase(Locale.ROOT)
+        val supported =
+            lower.endsWith(".jpg") ||
+                lower.endsWith(".jpeg") ||
+                lower.endsWith(".png") ||
+                lower.endsWith(".webp")
+        return if (supported) candidate else null
+    }
+
+    fun mimeForFileName(name: String): String {
+        val lower = name.lowercase(Locale.ROOT)
+        return when {
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            else -> "image/jpeg"
+        }
+    }
+
+    fun isCompleteImageBytes(bytes: ByteArray, mime: String): Boolean {
+        if (bytes.size < 32 || bytes.size > MAX_SCREENSHOT_BYTES) return false
+        return when (mime) {
+            "image/jpeg" -> {
+                if (bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte() || bytes[2] != 0xFF.toByte()) {
+                    return false
+                }
+                var end = bytes.size - 1
+                var trimmed = 0
+                while (end > 3 && bytes[end] == 0.toByte() && trimmed < 8) {
+                    end--
+                    trimmed++
+                }
+                end >= 3 && bytes[end - 1] == 0xFF.toByte() && bytes[end] == 0xD9.toByte()
+            }
+            "image/png" -> {
+                val sig = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+                for (i in sig.indices) {
+                    if (bytes[i] != sig[i]) return false
+                }
+                val start = maxOf(8, bytes.size - 16)
+                for (i in start..(bytes.size - 4)) {
+                    if (bytes[i] == 0x49.toByte() &&
+                        bytes[i + 1] == 0x45.toByte() &&
+                        bytes[i + 2] == 0x4E.toByte() &&
+                        bytes[i + 3] == 0x44.toByte()
+                    ) {
+                        return true
+                    }
+                }
+                false
+            }
+            "image/webp" -> {
+                bytes[0] == 'R'.code.toByte() &&
+                    bytes[1] == 'I'.code.toByte() &&
+                    bytes[2] == 'F'.code.toByte() &&
+                    bytes[3] == 'F'.code.toByte() &&
+                    bytes[8] == 'W'.code.toByte() &&
+                    bytes[9] == 'E'.code.toByte() &&
+                    bytes[10] == 'B'.code.toByte() &&
+                    bytes[11] == 'P'.code.toByte()
+            }
+            else -> false
+        }
+    }
+}
+
+internal object ShellScreenshotWireCodec {
+    private const val PREFIX = "s1"
+    private const val MAX_LINE_CHARS = 16 * 1024 * 1024
+
+    fun encode(payload: ShellScreenshotWirePayload): String {
+        val nameB64 = Base64.getEncoder().encodeToString(payload.canonicalName.toByteArray(StandardCharsets.UTF_8))
+        val dataB64 = Base64.getEncoder().encodeToString(payload.bytes)
+        return listOf(PREFIX, nameB64, payload.mime, dataB64).joinToString("\t")
+    }
+
+    fun decode(line: String?): ShellScreenshotWirePayload? {
+        if (line.isNullOrBlank() || line.length > MAX_LINE_CHARS) return null
+        val parts = line.split('\t')
+        if (parts.size != 4 || parts[0] != PREFIX) return null
+        val name = runCatching { String(Base64.getDecoder().decode(parts[1]), StandardCharsets.UTF_8) }.getOrNull()
+            ?: return null
+        val mime = parts[2].trim()
+        if (name.isBlank() || !mime.startsWith("image/")) return null
+        val bytes = runCatching { Base64.getDecoder().decode(parts[3]) }.getOrNull() ?: return null
+        if (bytes.isEmpty() || bytes.size > ShellScreenshotPolicy.MAX_SCREENSHOT_BYTES) return null
+        return ShellScreenshotWirePayload(name, mime, bytes)
+    }
+}
+
 object SuiShellClipboardMain {
     private const val SHELL_PACKAGE = "com.android.shell"
     private const val LISTENER_DESCRIPTOR = "android.content.IOnPrimaryClipChangedListener"
     private const val DEFAULT_DEVICE_ID = 0
+    private const val RECENT_SCREENSHOT_CAP = 64
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -233,6 +354,11 @@ object SuiShellClipboardMain {
             exitProcess(0)
         }
 
+        val screenshotWorker = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "conduit-shell-shot").apply { isDaemon = true }
+        }
+        val screenshotObservers = startScreenshotObservers(userId, screenshotWorker, ::sendLine)
+
         val cmdThread = Thread({
             try {
                 while (true) {
@@ -248,6 +374,8 @@ object SuiShellClipboardMain {
                 }
             } catch (_: Throwable) {
             } finally {
+                screenshotObservers.forEach { runCatching { it.stopWatching() } }
+                runCatching { screenshotWorker.shutdownNow() }
                 runCatching { invokeListenerMethod(clipboardProxy, "removePrimaryClipChangedListener", listenerProxy, userId) }
                 runCatching { socket.close() }
                 exitProcess(0)
@@ -257,6 +385,131 @@ object SuiShellClipboardMain {
         cmdThread.start()
 
         Looper.loop()
+    }
+
+    private fun startScreenshotObservers(
+        userId: Int,
+        worker: ExecutorService,
+        sendLine: (String) -> Boolean,
+    ): List<FileObserver> {
+        val dirs =
+            listOf(
+                File("/storage/emulated/$userId/Pictures/Screenshots"),
+                File("/storage/emulated/$userId/DCIM/Screenshots"),
+            ).filter { it.isDirectory && it.canRead() }
+                .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        if (dirs.isEmpty()) return emptyList()
+
+        val seenLock = Any()
+        val sentCanonical = LinkedHashSet<String>()
+        val inFlight = HashSet<String>()
+        val mask = FileObserver.CREATE or FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO
+
+        fun handleEvent(dir: File, path: String?) {
+            val rawName = path?.trim().orEmpty()
+            val canonical = ShellScreenshotPolicy.canonicalScreenshotName(rawName) ?: return
+            val key = canonical.lowercase(Locale.ROOT)
+            val accepted =
+                synchronized(seenLock) {
+                    if (sentCanonical.contains(key) || inFlight.contains(key)) {
+                        false
+                    } else {
+                        inFlight.add(key)
+                        true
+                    }
+                }
+            if (!accepted) return
+
+            worker.execute {
+                try {
+                    val mime = ShellScreenshotPolicy.mimeForFileName(canonical)
+                    val bytes = readCompleteScreenshot(dir, rawName, canonical, mime) ?: return@execute
+                    val shouldSend =
+                        synchronized(seenLock) {
+                            if (sentCanonical.contains(key)) {
+                                false
+                            } else {
+                                sentCanonical.add(key)
+                                while (sentCanonical.size > RECENT_SCREENSHOT_CAP) {
+                                    val first = sentCanonical.iterator().next()
+                                    sentCanonical.remove(first)
+                                }
+                                true
+                            }
+                        }
+                    if (!shouldSend) return@execute
+                    val wire = ShellScreenshotWireCodec.encode(
+                        ShellScreenshotWirePayload(canonical, mime, bytes),
+                    )
+                    if (!sendLine("SCREENSHOT $wire")) {
+                        exitProcess(0)
+                    }
+                } finally {
+                    synchronized(seenLock) { inFlight.remove(key) }
+                }
+            }
+        }
+
+        val observers = mutableListOf<FileObserver>()
+        for (dir in dirs) {
+            val obs =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    object : FileObserver(dir, mask) {
+                        override fun onEvent(event: Int, path: String?) {
+                            handleEvent(dir, path)
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    object : FileObserver(dir.absolutePath, mask) {
+                        override fun onEvent(event: Int, path: String?) {
+                            handleEvent(dir, path)
+                        }
+                    }
+                }
+            runCatching {
+                obs.startWatching()
+                observers.add(obs)
+            }
+        }
+        return observers
+    }
+
+    private fun readCompleteScreenshot(
+        dir: File,
+        rawName: String,
+        canonicalName: String,
+        mime: String,
+    ): ByteArray? {
+        val backoffMs = longArrayOf(0L, 40L, 60L, 80L, 100L, 120L, 150L, 200L, 250L, 300L, 300L)
+        for (delay in backoffMs) {
+            if (delay > 0L) {
+                try {
+                    Thread.sleep(delay)
+                } catch (_: InterruptedException) {
+                    return null
+                }
+            }
+            val rawFile = File(dir, rawName)
+            val target =
+                when {
+                    rawFile.isFile && rawFile.length() > 32L -> rawFile
+                    else -> {
+                        val finalFile = File(dir, canonicalName)
+                        if (finalFile.isFile && finalFile.length() > 32L) finalFile else null
+                    }
+                }
+            if (target != null) {
+                val len = target.length()
+                if (len in 32L..ShellScreenshotPolicy.MAX_SCREENSHOT_BYTES.toLong()) {
+                    val bytes = runCatching { target.readBytes() }.getOrNull()
+                    if (bytes != null && ShellScreenshotPolicy.isCompleteImageBytes(bytes, mime)) {
+                        return bytes
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun runProbe(userId: Int) {

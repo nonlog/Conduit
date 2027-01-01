@@ -208,8 +208,13 @@ fn fit_within(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     )
 }
 
-/// Downscales any Windows-decodable wallpaper image to a bounded JPEG thumbnail.
-pub fn wallpaper_thumbnail_jpeg(bytes: &[u8], max_edge: u32, max_bytes: usize) -> Result<Vec<u8>> {
+fn encode_bounded_jpeg(
+    bytes: &[u8],
+    edges: &[u32],
+    max_edge: u32,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
     ensure_mta();
     let source = stream_of(bytes)?;
     let decoder = block_on(BitmapDecoder::CreateAsync(&source)?)?;
@@ -219,7 +224,7 @@ pub fn wallpaper_thumbnail_jpeg(bytes: &[u8], max_edge: u32, max_bytes: usize) -
     let encoder_id = BitmapEncoder::JpegEncoderId()?;
 
     let mut last_err = None;
-    for edge in [max_edge, 440, 360, 280, 220, 160] {
+    for &edge in edges {
         let (tw, th) = fit_within(orig_w, orig_h, edge.min(max_edge));
         let target = InMemoryRandomAccessStream::new()?;
         let sink = block_on(BitmapEncoder::CreateAsync(encoder_id, &target)?)?;
@@ -234,15 +239,45 @@ pub fn wallpaper_thumbnail_jpeg(bytes: &[u8], max_edge: u32, max_bytes: usize) -
         match drain(&target) {
             Ok(jpeg) if jpeg.len() <= max_bytes => return Ok(jpeg),
             Ok(jpeg) => {
-                last_err = Some(anyhow!(
-                    "wallpaper thumbnail at {tw}x{th} is {} B",
-                    jpeg.len()
-                ));
+                last_err = Some(anyhow!("{label} at {tw}x{th} is {} B", jpeg.len()));
             }
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("could not encode wallpaper thumbnail")))
+    Err(last_err.unwrap_or_else(|| anyhow!("could not encode {label}")))
+}
+
+/// Downscales any Windows-decodable wallpaper image to a bounded JPEG thumbnail.
+pub fn wallpaper_thumbnail_jpeg(bytes: &[u8], max_edge: u32, max_bytes: usize) -> Result<Vec<u8>> {
+    encode_bounded_jpeg(
+        bytes,
+        &[max_edge, 440, 360, 280, 220, 160],
+        max_edge,
+        max_bytes,
+        "wallpaper thumbnail",
+    )
+}
+
+/// Downscales any Windows-decodable clipboard image to a tiny JPEG thumbnail for the desktop UI.
+pub fn clipboard_thumbnail_jpeg(bytes: &[u8], max_edge: u32, max_bytes: usize) -> Result<Vec<u8>> {
+    encode_bounded_jpeg(
+        bytes,
+        &[max_edge, 192, 160, 128, 96],
+        max_edge,
+        max_bytes,
+        "clipboard thumbnail",
+    )
+}
+
+/// Ensures a toast Hero preview stays safely under Windows' 3 MB local toast image cap.
+pub fn toast_preview_jpeg(bytes: &[u8], max_edge: u32, max_bytes: usize) -> Result<Vec<u8>> {
+    encode_bounded_jpeg(
+        bytes,
+        &[max_edge, 1600, 1280, 960, 720],
+        max_edge,
+        max_bytes,
+        "toast preview",
+    )
 }
 
 /// 32 KiB. A 64 KiB chunk plus its protobuf framing overflows the 65519-byte Noise
@@ -256,6 +291,8 @@ pub enum IncomingWork {
         bytes: Vec<u8>,
         photo: bool,
         screenshot: bool,
+        source: String,
+        from_desktop: bool,
     },
 }
 
@@ -276,19 +313,65 @@ pub fn processor(
                         bytes,
                         photo,
                         screenshot,
+                        source,
+                        from_desktop,
                     } => {
-                        if photo || screenshot {
+                        if screenshot {
+                            // Auto-copy phone screenshots to the Windows clipboard (echo-guarded)
+                            // AND show the controllable Conduit capture toast.
+                            let copied = match to_png(&bytes) {
+                                Ok(png) => match bridge.apply_image(&png) {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "could not copy incoming screenshot to clipboard");
+                                        false
+                                    }
+                                },
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "could not transcode incoming screenshot to PNG");
+                                    false
+                                }
+                            };
                             if let Some(toasts) = toasts {
                                 let path = crate::stage_capture(&bytes)?;
-                                toasts.post(if screenshot {
-                                    crate::toast::Cmd::Screenshot { path }
-                                } else {
-                                    crate::toast::Cmd::Photo { path }
+                                toasts.post(crate::toast::Cmd::Screenshot {
+                                    path,
+                                    source,
+                                    copied,
                                 });
                             }
                             Ok(())
+                        } else if photo {
+                            if let Some(toasts) = toasts {
+                                let path = crate::stage_capture(&bytes)?;
+                                toasts.post(crate::toast::Cmd::Photo { path, source });
+                            }
+                            Ok(())
                         } else {
-                            bridge.apply_image(&to_png(&bytes)?)
+                            let png = to_png(&bytes)?;
+                            bridge.apply_image(&png)?;
+                            // Plan B: desktop-to-desktop synced images update the clipboard AND
+                            // pop a Conduit Hero preview toast (toggleable in Settings).
+                            if from_desktop
+                                && toasts
+                                    .as_ref()
+                                    .is_some_and(|t| t.image_preview_toasts())
+                            {
+                                if let Some(toasts) = toasts {
+                                    match crate::stage_capture(&png) {
+                                        Ok(path) => toasts.post(crate::toast::Cmd::DesktopImage {
+                                            path,
+                                            source,
+                                            copied: true,
+                                        }),
+                                        Err(e) => tracing::warn!(
+                                            error = %e,
+                                            "could not stage desktop image preview toast"
+                                        ),
+                                    }
+                                }
+                            }
+                            Ok(())
                         }
                     }
                 }
@@ -606,6 +689,15 @@ mod tests {
             b"\x89PNG\r\n\x1a\n",
             "not converted to PNG"
         );
+    }
+
+    #[test]
+    fn clipboard_thumbnail_encodes_bounded_jpeg() {
+        let png = dib_to_png(&dib_2x2()).expect("a DIB should encode as PNG");
+        let thumb =
+            clipboard_thumbnail_jpeg(&png, 240, 24 * 1024).expect("thumbnail should encode");
+        assert!(thumb.starts_with(&[0xff, 0xd8, 0xff]), "not a JPEG");
+        assert!(thumb.len() <= 24 * 1024, "thumbnail exceeded byte cap");
     }
 
     fn header(total: usize, chunk: usize, count: u32) -> crate::wire::pb::ClipImageHeader {

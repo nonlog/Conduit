@@ -83,7 +83,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         return (cur_y - start_y) + 172.0;
     }
 
-    let row_h = 58.0;
+    let row_h = 62.0;
     let total_h = items.len() as f32 * row_h;
     ui::draw_grouped_surface(ctx.r, &ctx.paint, RectF::new(x, cur_y, w, total_h));
 
@@ -94,27 +94,47 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         }
         let is_img = item.kind == "image";
         let ix = x + 16.0;
-        let iy = ry + (row_h - 30.0) * 0.5;
-        ctx.r
-            .fill_rounded_rect(ix, iy, 30.0, 30.0, 7.0, ctx.paint.card_secondary);
-        ctx.r.draw_icon(
-            if is_img {
-                &icons::IMAGE
+        let thumb_key = is_img.then(|| format!("clip_thumb:{}", item.id));
+        let drew_thumb = thumb_key.as_deref().is_some_and(|key| {
+            let thumb_w = 50.0;
+            let thumb_h = 38.0;
+            let thumb_y = ry + (row_h - thumb_h) * 0.5;
+            if ctx
+                .r
+                .draw_image_rounded(key, ix, thumb_y, thumb_w, thumb_h, 6.0, true, false)
+            {
+                ctx.r
+                    .stroke_rounded_rect(ix, thumb_y, thumb_w, thumb_h, 6.0, 1.0, ctx.paint.line);
+                true
             } else {
-                &icons::CLIPBOARD
-            },
-            ix + 7.5,
-            iy + 7.5,
-            15.0,
-            if is_img {
-                ctx.paint.accent
-            } else {
-                ctx.paint.subdued
-            },
-        );
+                false
+            }
+        });
+        if !drew_thumb {
+            let iy = ry + (row_h - 30.0) * 0.5;
+            ctx.r
+                .fill_rounded_rect(ix, iy, 30.0, 30.0, 7.0, ctx.paint.card_secondary);
+            ctx.r.draw_icon(
+                if is_img {
+                    &icons::IMAGE
+                } else {
+                    &icons::CLIPBOARD
+                },
+                ix + 7.5,
+                iy + 7.5,
+                15.0,
+                if is_img {
+                    ctx.paint.accent
+                } else {
+                    ctx.paint.subdued
+                },
+            );
+        }
 
-        let tx = ix + 42.0;
-        let tw = (w - 58.0 - 82.0).max(80.0);
+        let left_offset = if drew_thumb { 62.0 } else { 42.0 };
+        let tx = ix + left_offset;
+        let right_reserve = if !item.text.is_empty() { 82.0 } else { 48.0 };
+        let tw = (w - 16.0 - left_offset - right_reserve).max(80.0);
         let preview = if item.preview.is_empty() {
             &item.text
         } else {
@@ -123,7 +143,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         ctx.r.draw_text(
             preview,
             tx,
-            ry + 9.0,
+            ry + 11.0,
             tw,
             20.0,
             13.0,
@@ -150,7 +170,7 @@ pub fn draw(ctx: &mut DrawCtx<'_>, model: &Model, x: f32, y: f32, w: f32) -> f32
         ctx.r.draw_text(
             &parts.join(" · "),
             tx,
-            ry + 31.0,
+            ry + 33.0,
             tw,
             17.0,
             11.5,

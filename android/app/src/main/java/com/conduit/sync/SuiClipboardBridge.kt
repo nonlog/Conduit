@@ -51,6 +51,10 @@ internal object SuiClipboardBridge {
         Executors.newSingleThreadExecutor { r ->
             Thread(r, "conduit-sui-clip").apply { isDaemon = true }
         }
+    private val screenshotIo =
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "conduit-sui-shot").apply { isDaemon = true }
+        }
     private val rng = SecureRandom()
     private val generation = AtomicLong(0L)
 
@@ -72,9 +76,14 @@ internal object SuiClipboardBridge {
     @Volatile private var desiredListening: Boolean = false
     @Volatile private var desiredContext: Context? = null
     @Volatile private var desiredCallback: ((ClipData?) -> Unit)? = null
+    @Volatile private var screenshotCallback: ((String, String, ByteArray) -> Unit)? = null
     @Volatile private var consecutiveFailures: Int = 0
     private var binderListenersRegistered: Boolean = false
     private var pendingRestart: Runnable? = null
+
+    fun setScreenshotListener(listener: ((canonicalName: String, mime: String, bytes: ByteArray) -> Unit)?) {
+        screenshotCallback = listener
+    }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         Log.i(TAG, "Shizuku/Sui binder received; ensuring background clipboard listener is active")
@@ -450,6 +459,19 @@ internal object SuiClipboardBridge {
                             synchronized(pendingReadLock) {
                                 pendingReadResult.set(clip)
                                 pendingReadLatch?.countDown()
+                            }
+                        }
+                        line.startsWith("SCREENSHOT ") -> {
+                            val encoded = line.removePrefix("SCREENSHOT ")
+                            val parsed = ShellScreenshotWireCodec.decode(encoded)
+                            val cb = screenshotCallback
+                            if (parsed != null && cb != null) {
+                                screenshotIo.execute {
+                                    runCatching { cb(parsed.canonicalName, parsed.mime, parsed.bytes) }
+                                        .onFailure { err ->
+                                            Log.w(TAG, "fast screenshot callback failed: " + err.message)
+                                        }
+                                }
                             }
                         }
                     }

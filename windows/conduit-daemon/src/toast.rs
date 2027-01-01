@@ -203,11 +203,20 @@ pub enum Cmd {
     /// picture in it; clicking hands the file to Snipping Tool.
     Photo {
         path: PathBuf,
+        source: String,
     },
     /// A screenshot just taken on the phone. Same bounded capture slot as a camera photo,
-    /// but its user-facing semantics must say screenshot rather than photo.
+    /// but its user-facing semantics say screenshot and reflect clipboard copy status.
     Screenshot {
         path: PathBuf,
+        source: String,
+        copied: bool,
+    },
+    /// A clipboard image synced from another paired desktop (Plan B preview toast).
+    DesktopImage {
+        path: PathBuf,
+        source: String,
+        copied: bool,
     },
     /// A file the phone shared, already written to Downloads. Clicking opens the folder.
     File {
@@ -399,6 +408,7 @@ pub struct Notifier {
     tx: Option<mpsc::Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
     auto_copy_otp: Arc<AtomicBool>,
+    image_preview_toasts: Arc<AtomicBool>,
 }
 
 impl Notifier {
@@ -409,6 +419,7 @@ impl Notifier {
         action_tx: broadcast::Sender<pb::NotifAction>,
         clipboard: Arc<clip::Bridge>,
         auto_copy_otp: bool,
+        image_preview_toasts: bool,
     ) -> Result<Self> {
         let identity_icon = ensure_app_identity_icon(cache)?;
         register_aumid(&identity_icon).context("registering the toast AppUserModelID")?;
@@ -416,6 +427,7 @@ impl Notifier {
 
         let (tx, rx) = mpsc::channel();
         let auto_copy_flag = Arc::new(AtomicBool::new(auto_copy_otp));
+        let image_preview_flag = Arc::new(AtomicBool::new(image_preview_toasts));
         let thread_auto_copy = auto_copy_flag.clone();
         // The notifier is built on the thread that will use it, and only the outcome
         // comes back — a COM object cannot cross apartments.
@@ -463,11 +475,20 @@ impl Notifier {
             tx: Some(tx),
             thread: Some(thread),
             auto_copy_otp: auto_copy_flag,
+            image_preview_toasts: image_preview_flag,
         })
     }
 
     pub fn set_auto_copy_otp(&self, enabled: bool) {
         self.auto_copy_otp.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_image_preview_toasts(&self, enabled: bool) {
+        self.image_preview_toasts.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn image_preview_toasts(&self) -> bool {
+        self.image_preview_toasts.load(Ordering::Relaxed)
     }
 
     /// Never fails the caller: a toast that cannot be shown is not worth ending a
@@ -511,6 +532,9 @@ fn pump(
     // outstanding, because a new capture replaces the toast that named the old one — so
     // this is a slot, not a collection, and it cannot grow over a long run.
     let mut staged: Option<String> = None;
+    // Keeps the single active capture/image toast alive so its Copy button can trigger
+    // `ToastNotification::Activated` without leaking COM delegates across bursts.
+    let mut capture_toast: Option<ToastNotification> = None;
     // A ToastNotification owns its Activated delegate. Keep only currently mirrored toasts alive,
     // with the same hard ceiling Android already uses for remembered notification keys.
     let mut actionable: HashMap<String, ToastNotification> = HashMap::new();
@@ -726,8 +750,44 @@ fn pump(
                     Ok(())
                 }
             }
-            Cmd::Photo { path } => show_capture(notifier, &path, &mut staged, false),
-            Cmd::Screenshot { path } => show_capture(notifier, &path, &mut staged, true),
+            Cmd::Photo { path, source } => show_capture(
+                notifier,
+                &path,
+                &source,
+                CaptureKind::Photo,
+                false,
+                &mut staged,
+                &mut capture_toast,
+                &clipboard,
+            ),
+            Cmd::Screenshot {
+                path,
+                source,
+                copied,
+            } => show_capture(
+                notifier,
+                &path,
+                &source,
+                CaptureKind::Screenshot,
+                copied,
+                &mut staged,
+                &mut capture_toast,
+                &clipboard,
+            ),
+            Cmd::DesktopImage {
+                path,
+                source,
+                copied,
+            } => show_capture(
+                notifier,
+                &path,
+                &source,
+                CaptureKind::DesktopImage,
+                copied,
+                &mut staged,
+                &mut capture_toast,
+                &clipboard,
+            ),
             Cmd::File { path } => show_file(notifier, &path),
             Cmd::TransferStart { name, peer, total } => {
                 show_transfer(notifier, &name, &peer, total)
@@ -1019,60 +1079,124 @@ fn parse_copy_code(arguments: &str) -> Option<&str> {
     (code.len() >= 4 && code.len() <= 8 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
 }
 
-/// A phone-capture toast: the picture itself, and a click that opens it in Snipping Tool.
-///
-/// No bound data and no [`NotificationData`], because nothing ever updates a capture — a
-/// newer one replaces it wholesale. `activationType="protocol"` is what keeps this cheap:
-/// Windows resolves the URI itself, so there is no COM activator to register and no
-/// callback for the daemon to stay alive for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureKind {
+    Photo,
+    Screenshot,
+    DesktopImage,
+}
+
+const CAPTURE_COPY_ARG: &str = "capture_copy";
+
+/// A capture or synced-image toast: Hero preview, Snipping Tool handoff, and a Copy action.
 fn show_capture(
     notifier: &ToastNotifier,
     path: &Path,
+    source: &str,
+    kind: CaptureKind,
+    copied: bool,
     staged: &mut Option<String>,
-    screenshot: bool,
+    capture_toast: &mut Option<ToastNotification>,
+    clipboard: &Arc<clip::Bridge>,
 ) -> Result<()> {
     let token = share(path)?;
     let xml = XmlDocument::new()?;
-    let markup = if screenshot {
-        screenshot_xml(&token, path)
-    } else {
-        photo_xml(&token, path)
+    let markup = match kind {
+        CaptureKind::Photo => photo_xml(&token, path, source),
+        CaptureKind::Screenshot => screenshot_xml(&token, path, source, copied),
+        CaptureKind::DesktopImage => desktop_image_xml(&token, path, source, copied),
     };
     xml.LoadXml(&HSTRING::from(markup))?;
 
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     toast.SetTag(&HSTRING::from(CAPTURE_TAG))?;
     toast.SetGroup(&HSTRING::from(GROUP))?;
+    let copy_path = path.to_path_buf();
+    let copy_bridge = clipboard.clone();
+    let handler = TypedEventHandler::<ToastNotification, windows::core::IInspectable>::new(
+        move |_sender, args| {
+            let Some(args) = &*args else { return Ok(()) };
+            let args: ToastActivatedEventArgs = args.cast()?;
+            if args.Arguments()?.to_string() == CAPTURE_COPY_ARG {
+                let path = copy_path.clone();
+                let bridge = copy_bridge.clone();
+                std::thread::spawn(move || {
+                    match std::fs::read(&path)
+                        .with_context(|| format!("reading staged capture {}", path.display()))
+                        .and_then(|bytes| {
+                            let png = crate::image::to_png(&bytes)?;
+                            bridge.apply_image(&png)
+                        }) {
+                        Ok(()) => info!(path = %path.display(), "copied capture from toast action"),
+                        Err(e) => warn!(error = %e, "could not copy capture from toast action"),
+                    }
+                });
+            }
+            Ok(())
+        },
+    );
+    let _ = toast.Activated(&handler);
     notifier.Show(&toast)?;
+    *capture_toast = Some(toast);
     // Only now is the previous one certainly off screen, so only now is its token dead.
     if let Some(old) = staged.replace(token) {
         release(&old);
     }
-    info!(path = %path.display(), screenshot, "capture toast shown");
+    info!(path = %path.display(), ?kind, source, copied, "capture toast shown");
     Ok(())
+}
+
+fn capture_title(kind: CaptureKind, source: &str) -> String {
+    let clean = source.trim();
+    match (kind, clean.is_empty()) {
+        (CaptureKind::Photo, true) => "New photo".to_owned(),
+        (CaptureKind::Photo, false) => format!("Photo from {clean}"),
+        (CaptureKind::Screenshot, true) => "New screenshot".to_owned(),
+        (CaptureKind::Screenshot, false) => format!("Screenshot from {clean}"),
+        (CaptureKind::DesktopImage, true) => "New image".to_owned(),
+        (CaptureKind::DesktopImage, false) => format!("Image from {clean}"),
+    }
+}
+
+fn capture_body(copied: bool) -> &'static str {
+    if copied {
+        "Copied to clipboard · Select to edit in Snipping Tool."
+    } else {
+        "Select to open it in Snipping Tool."
+    }
 }
 
 /// Split out from [`show_capture`] so the markup can be checked without a notifier, a
 /// staged file or a broker token.
-fn photo_xml(token: &str, path: &Path) -> String {
+fn photo_xml(token: &str, path: &Path, source: &str) -> String {
     capture_xml(
         token,
         path,
-        "New photo",
-        "Select to open it in Snipping Tool.",
+        &capture_title(CaptureKind::Photo, source),
+        capture_body(false),
     )
 }
 
-fn screenshot_xml(token: &str, path: &Path) -> String {
+fn screenshot_xml(token: &str, path: &Path, source: &str, copied: bool) -> String {
     capture_xml(
         token,
         path,
-        "New screenshot",
-        "Select to open it in Snipping Tool.",
+        &capture_title(CaptureKind::Screenshot, source),
+        capture_body(copied),
+    )
+}
+
+fn desktop_image_xml(token: &str, path: &Path, source: &str, copied: bool) -> String {
+    capture_xml(
+        token,
+        path,
+        &capture_title(CaptureKind::DesktopImage, source),
+        capture_body(copied),
     )
 }
 
 fn capture_xml(token: &str, path: &Path, title: &str, body: &str) -> String {
+    let launch = escape(&snip_url(token));
     format!(
         r#"<toast activationType="protocol" launch="{launch}">
              <visual>
@@ -1083,13 +1207,15 @@ fn capture_xml(token: &str, path: &Path, title: &str, body: &str) -> String {
                  <text placement="attribution">Conduit</text>
                </binding>
              </visual>
+             <actions>
+               <action content="Edit in Snipping Tool" activationType="protocol" arguments="{launch}"/>
+               <action content="Copy" arguments="{copy_arg}" activationType="foreground"/>
+             </actions>
            </toast>"#,
-        // percent() already removed everything the parser could misread, so escape()
-        // here is only turning the two literal query separators into entities.
-        launch = escape(&snip_url(token)),
         hero = file_url(path),
         title = escape(title),
         body = escape(body),
+        copy_arg = CAPTURE_COPY_ARG,
     )
 }
 
@@ -1968,7 +2094,7 @@ mod tests {
         let path = Path::new(r"C:\Users\a b\Conduit\photo.jpg");
 
         let xml = XmlDocument::new()?;
-        xml.LoadXml(&HSTRING::from(photo_xml(token, path)))?;
+        xml.LoadXml(&HSTRING::from(photo_xml(token, path, "")))?;
         let root = xml.DocumentElement()?;
 
         assert_eq!(
@@ -1988,12 +2114,17 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_markup_keeps_capture_semantics_and_the_same_snipping_handoff() -> Result<()> {
+    fn screenshot_and_desktop_image_markup_include_source_and_actions() -> Result<()> {
         crate::image::ensure_mta();
         let token = "capture-token";
         let path = Path::new(r"C:\Users\a b\Conduit\capture.png");
         let xml = XmlDocument::new()?;
-        xml.LoadXml(&HSTRING::from(screenshot_xml(token, path)))?;
+        xml.LoadXml(&HSTRING::from(screenshot_xml(
+            token,
+            path,
+            "OnePlus 12",
+            true,
+        )))?;
         let root = xml.DocumentElement()?;
 
         assert_eq!(
@@ -2001,8 +2132,29 @@ mod tests {
             snip_url(token)
         );
         let texts = xml.GetElementsByTagName(&HSTRING::from("text"))?;
-        assert_eq!(texts.GetAt(0)?.InnerText()?.to_string(), "New screenshot");
+        assert_eq!(
+            texts.GetAt(0)?.InnerText()?.to_string(),
+            "Screenshot from OnePlus 12"
+        );
+        assert!(texts
+            .GetAt(1)?
+            .InnerText()?
+            .to_string()
+            .contains("Copied to clipboard"));
         assert_eq!(texts.GetAt(2)?.InnerText()?.to_string(), "Conduit");
+        assert_eq!(
+            xml.GetElementsByTagName(&HSTRING::from("action"))?
+                .Length()?,
+            2
+        );
+
+        let desk_xml = XmlDocument::new()?;
+        desk_xml.LoadXml(&HSTRING::from(desktop_image_xml(token, path, "Log", true)))?;
+        let desk_texts = desk_xml.GetElementsByTagName(&HSTRING::from("text"))?;
+        assert_eq!(
+            desk_texts.GetAt(0)?.InnerText()?.to_string(),
+            "Image from Log"
+        );
         Ok(())
     }
 
@@ -2049,8 +2201,11 @@ mod tests {
 
         let (action_tx, _) = broadcast::channel(4);
         let clipboard = Arc::new(clip::Bridge::start()?);
-        let notifier = Notifier::start(&scratch("photo"), action_tx, clipboard, true)?;
-        notifier.post(Cmd::Photo { path });
+        let notifier = Notifier::start(&scratch("photo"), action_tx, clipboard, true, true)?;
+        notifier.post(Cmd::Photo {
+            path,
+            source: "Phone".into(),
+        });
         std::thread::sleep(std::time::Duration::from_millis(2000));
         assert!(
             in_history(CAPTURE_TAG)?,
@@ -2076,7 +2231,7 @@ mod tests {
         let tag = tag_for(key);
         let (action_tx, _) = broadcast::channel(4);
         let clipboard = Arc::new(clip::Bridge::start()?);
-        let notifier = Notifier::start(&scratch("live"), action_tx, clipboard, true)?;
+        let notifier = Notifier::start(&scratch("live"), action_tx, clipboard, true, true)?;
         // A real 96 px square, the size the phone sends, so the logo slot is exercised by
         // something the shell will actually decode rather than a path to nothing.
         crate::image::ensure_mta();
