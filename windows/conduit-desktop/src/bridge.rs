@@ -407,12 +407,10 @@ pub fn clipboard_thumb_stamp(id: &str) -> Option<IconStamp> {
             .join(format!("{id}.jpg")),
     )
     .ok()?;
-    (metadata.is_file() && metadata.len() > 0 && metadata.len() <= 64 * 1024).then_some(
-        IconStamp {
-            size: metadata.len(),
-            modified: metadata.modified().ok(),
-        },
-    )
+    (metadata.is_file() && metadata.len() > 0 && metadata.len() <= 64 * 1024).then_some(IconStamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
 }
 
 pub fn clipboard_thumb_bytes(id: &str) -> Option<Vec<u8>> {

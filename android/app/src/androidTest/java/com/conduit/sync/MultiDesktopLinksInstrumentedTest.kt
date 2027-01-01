@@ -87,8 +87,8 @@ class MultiDesktopLinksInstrumentedTest {
             override fun onState(state: LinkState, peer: String?) {
                 if (state == LinkState.Connected) connected.countDown()
             }
-            override fun onText(text: String) = Unit
-            override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean) = Unit
+            override fun onText(text: String, originId: String, hops: Int) = Unit
+            override fun onImage(png: ByteArray, photo: Boolean, screenshot: Boolean, originId: String, hops: Int) = Unit
             override fun authorizePeer(deviceId: String, viaRelay: Boolean, remotePairing: Boolean) =
                 deviceId == desktop.id && !viaRelay
             override fun pairingRequested() = false
