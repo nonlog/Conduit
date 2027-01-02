@@ -578,6 +578,19 @@ unsafe fn activate_existing_window(existing: HWND) {
     let _ = SetForegroundWindow(existing);
 }
 
+/// Reveals or launches the native Conduit desktop window from outside the tray loop (for example,
+/// when the user clicks a wake-up notification summary toast).
+pub fn open_control_window() {
+    if CONTROL_PATH.get().is_none() {
+        if let Ok(path) = control_path() {
+            let _ = CONTROL_PATH.set(path);
+        }
+    }
+    unsafe {
+        open_control();
+    }
+}
+
 unsafe fn open_control() {
     // Reveal the warm resident desktop window instantaneously (`< 5 ms`).
     let existing = find_control_window();

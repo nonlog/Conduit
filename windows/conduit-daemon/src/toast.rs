@@ -19,11 +19,12 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use windows::core::{Interface, HSTRING};
@@ -60,6 +61,16 @@ const CAPTURE_TAG: &str = "photo";
 /// desirable: every progress event updates the same Action Center row instead of creating a stack.
 const TRANSFER_TAG: &str = "file-send";
 const TRANSFER_RESULT_TAG: &str = "file-send-result";
+/// One stable slot for the post-sleep summary toast so wake-up notices never stack.
+const SLEEP_SUMMARY_TAG: &str = "sleep-summary";
+const SLEEP_SUMMARY_OPEN_ARG: &str = "open_conduit";
+/// Five popup notifications from the same app within one minute automatically cool down that app
+/// for one minute so burst spam cannot flood Windows Action Center.
+const APP_BURST_LIMIT: usize = 5;
+const APP_BURST_WINDOW: Duration = Duration::from_secs(60);
+const APP_COOLDOWN_DURATION: Duration = Duration::from_secs(60);
+const MAX_TRACKED_APPS: usize = 256;
+const MAX_SLEEP_SUMMARY_APPS: usize = 3;
 
 /// How many contact avatars are kept on disk.
 ///
@@ -255,6 +266,8 @@ pub enum Cmd {
         title: String,
         body: String,
     },
+    /// Internal display/system sleep state transition emitted by [`crate::display_power`].
+    DisplaySleepChanged(bool),
 }
 
 /// The on-disk icon cache.
@@ -406,6 +419,7 @@ pub struct Notifier {
     /// `Option` so [`Drop`] can close the channel before joining; the closed channel is
     /// what makes the thread's `recv` return and the join finish.
     tx: Option<mpsc::Sender<Cmd>>,
+    power_watcher: Option<crate::display_power::PowerWatcher>,
     thread: Option<JoinHandle<()>>,
     auto_copy_otp: Arc<AtomicBool>,
     image_preview_toasts: Arc<AtomicBool>,
@@ -470,9 +484,20 @@ impl Notifier {
                 return Err(anyhow!("toast thread died before it was ready"));
             }
         }
+        let power_tx = tx.clone();
+        let power_watcher = match crate::display_power::PowerWatcher::start(move |sleeping| {
+            let _ = power_tx.send(Cmd::DisplaySleepChanged(sleeping));
+        }) {
+            Ok(watcher) => Some(watcher),
+            Err(e) => {
+                warn!(error = %e, "could not start display power watcher");
+                None
+            }
+        };
         info!(aumid = AUMID, "toast notifier up");
         Ok(Self {
             tx: Some(tx),
+            power_watcher,
             thread: Some(thread),
             auto_copy_otp: auto_copy_flag,
             image_preview_toasts: image_preview_flag,
@@ -502,6 +527,8 @@ impl Notifier {
 
 impl Drop for Notifier {
     fn drop(&mut self) {
+        // Stop the power watcher first because its callback owns a clone of `tx`.
+        drop(self.power_watcher.take());
         drop(self.tx.take());
         if let Some(thread) = self.thread.take() {
             crate::shutdown::join_native(thread, "toast");
@@ -520,6 +547,174 @@ struct ToastShape {
     has_progress_bar: bool,
 }
 
+#[derive(Default)]
+struct AppThrottleState {
+    recent_popups: VecDeque<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SleepSummary {
+    count: usize,
+    apps: Vec<String>,
+    extra_apps: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShowDecision {
+    Allow { entered_cooldown: bool },
+    SuppressCooldown { remaining: Duration },
+    SuppressSleep { count: usize },
+}
+
+/// Pure single-threaded notification gate owned by [`pump`].
+///
+/// Enforces two independent safeguards without locks or timers:
+/// 1. Display/system sleep coalescing: suppress individual notification toasts while the screen is
+///    asleep and emit one summary toast upon wake with the synced count.
+/// 2. Per-app burst cooldown: five popup notifications from the same app within one minute cool
+///    that app down for one minute.
+#[derive(Default)]
+struct NotificationGate {
+    display_sleeping: bool,
+    sleep_summary: SleepSummary,
+    sleep_seen_apps: HashSet<String>,
+    apps: HashMap<String, AppThrottleState>,
+}
+
+impl NotificationGate {
+    fn app_key(package: &str, app: &str) -> Option<String> {
+        let raw = if !package.trim().is_empty() {
+            package.trim()
+        } else {
+            app.trim()
+        };
+        (!raw.is_empty()).then(|| raw.to_lowercase())
+    }
+
+    fn display_app_name(app: &str, package: &str) -> String {
+        let trimmed = app.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        package.trim().to_owned()
+    }
+
+    fn is_sleeping(&self) -> bool {
+        self.display_sleeping
+    }
+
+    fn record_sleep_item(&mut self, app_name: &str) -> usize {
+        self.sleep_summary.count += 1;
+        let trimmed = app_name.trim();
+        if !trimmed.is_empty() {
+            let key = trimmed.to_lowercase();
+            if self.sleep_seen_apps.len() < MAX_TRACKED_APPS && self.sleep_seen_apps.insert(key) {
+                if self.sleep_summary.apps.len() < MAX_SLEEP_SUMMARY_APPS {
+                    self.sleep_summary.apps.push(trimmed.to_owned());
+                } else {
+                    self.sleep_summary.extra_apps += 1;
+                }
+            }
+        }
+        self.sleep_summary.count
+    }
+
+    fn prune_apps(&mut self, now: Instant) {
+        self.apps.retain(|_, state| {
+            let active_cooldown = state.cooldown_until.is_some_and(|until| now < until);
+            let active_burst = state
+                .recent_popups
+                .back()
+                .is_some_and(|&latest| now.saturating_duration_since(latest) < APP_BURST_WINDOW);
+            active_cooldown || active_burst
+        });
+    }
+
+    fn on_show(&mut self, package: &str, app: &str, in_place: bool, now: Instant) -> ShowDecision {
+        if self.display_sleeping {
+            if in_place {
+                return ShowDecision::SuppressSleep {
+                    count: self.sleep_summary.count,
+                };
+            }
+            let label = Self::display_app_name(app, package);
+            let count = self.record_sleep_item(&label);
+            return ShowDecision::SuppressSleep { count };
+        }
+        if in_place {
+            return ShowDecision::Allow {
+                entered_cooldown: false,
+            };
+        }
+        let Some(key) = Self::app_key(package, app) else {
+            return ShowDecision::Allow {
+                entered_cooldown: false,
+            };
+        };
+        if !self.apps.contains_key(&key) && self.apps.len() >= MAX_TRACKED_APPS {
+            self.prune_apps(now);
+            if self.apps.len() >= MAX_TRACKED_APPS {
+                if let Some(evict) = self.apps.keys().next().cloned() {
+                    self.apps.remove(&evict);
+                }
+            }
+        }
+        let entry = self.apps.entry(key).or_default();
+        if let Some(until) = entry.cooldown_until {
+            if now < until {
+                return ShowDecision::SuppressCooldown {
+                    remaining: until.saturating_duration_since(now),
+                };
+            }
+            entry.cooldown_until = None;
+            entry.recent_popups.clear();
+        }
+        while let Some(&oldest) = entry.recent_popups.front() {
+            if now.saturating_duration_since(oldest) >= APP_BURST_WINDOW {
+                entry.recent_popups.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.recent_popups.push_back(now);
+        if entry.recent_popups.len() >= APP_BURST_LIMIT {
+            entry.recent_popups.clear();
+            entry.cooldown_until = Some(now + APP_COOLDOWN_DURATION);
+            return ShowDecision::Allow {
+                entered_cooldown: true,
+            };
+        }
+        ShowDecision::Allow {
+            entered_cooldown: false,
+        }
+    }
+
+    fn on_notice(&mut self, tag: &str) -> bool {
+        if self.display_sleeping && tag != "conduit-ring" {
+            self.record_sleep_item("");
+            return false;
+        }
+        true
+    }
+
+    fn set_display_sleeping(&mut self, sleeping: bool) -> Option<SleepSummary> {
+        if self.display_sleeping == sleeping {
+            return None;
+        }
+        self.display_sleeping = sleeping;
+        if sleeping {
+            self.sleep_summary = SleepSummary::default();
+            self.sleep_seen_apps.clear();
+            None
+        } else {
+            self.sleep_seen_apps.clear();
+            let summary = std::mem::take(&mut self.sleep_summary);
+            (summary.count > 0).then_some(summary)
+        }
+    }
+}
+
 fn pump(
     notifier: &ToastNotifier,
     cache: &Cache,
@@ -535,6 +730,9 @@ fn pump(
     // Keeps the single active capture/image toast alive so its Copy button can trigger
     // `ToastNotification::Activated` without leaking COM delegates across bursts.
     let mut capture_toast: Option<ToastNotification> = None;
+    // Keeps the single active post-sleep summary toast alive so clicking it opens Conduit.
+    let mut sleep_summary_toast: Option<ToastNotification> = None;
+    let mut gate = NotificationGate::default();
     // A ToastNotification owns its Activated delegate. Keep only currently mirrored toasts alive,
     // with the same hard ceiling Android already uses for remembered notification keys.
     let mut actionable: HashMap<String, ToastNotification> = HashMap::new();
@@ -563,16 +761,8 @@ fn pump(
                 let in_place =
                     suppress_popup || progress.as_ref().is_some_and(Progress::is_in_place);
                 let has_progress_bar = progress.as_ref().is_some_and(Progress::has_bar);
-                let toast_key = if in_place {
-                    // Progress/Live Update notifications keep one stable Windows toast tag so
-                    // downloaders like Obtainium refresh in place instead of stacking 10+ toasts.
-                    key.clone()
-                } else {
-                    next_instance = next_instance.wrapping_add(1);
-                    format!("{key}@conduit-event-{next_instance}")
-                };
                 // A cache write that fails costs the toast its picture, nothing more, so
-                // the logo is resolved leniently and the toast still shows.
+                // the logo is resolved leniently and still cached even if the popup is gated.
                 let logo = cache
                     .logo(&package, &app_icon, &avatar)
                     .unwrap_or_else(|e| {
@@ -592,62 +782,102 @@ fn pump(
                         }
                     }
                 }
-                match show(
-                    notifier,
-                    &toast_key,
-                    &key,
-                    &app,
-                    &title,
-                    &body,
-                    &messages,
-                    logo.as_deref(),
-                    &actions,
-                    code.as_deref(),
-                    suppress_popup,
-                    progress.as_ref(),
-                    &action_tx,
-                    &clipboard,
-                ) {
-                    Ok(toast) => {
-                        if shapes.len() >= 256 && !shapes.contains_key(&toast_key) {
-                            if let Some(evict) = shapes.keys().next().cloned() {
-                                if let Some(old) = shapes.remove(&evict) {
-                                    let mut remove_bucket = false;
-                                    if let Some(ids) = instances.get_mut(&old.source_key) {
-                                        ids.retain(|id| id != &evict);
-                                        remove_bucket = ids.is_empty();
-                                    }
-                                    if remove_bucket {
-                                        instances.remove(&old.source_key);
-                                    }
-                                }
-                                actionable.remove(&evict);
-                                let _ = hide(&evict);
-                            }
-                        }
-                        let bucket = instances.entry(key.clone()).or_default();
-                        if !bucket.contains(&toast_key) {
-                            bucket.push(toast_key.clone());
-                        }
-                        shapes.insert(
-                            toast_key.clone(),
-                            ToastShape {
-                                source_key: key.clone(),
-                                app,
-                                logo,
-                                actions,
-                                code,
-                                has_progress_bar,
-                            },
+                match gate.on_show(&package, &app, in_place, Instant::now()) {
+                    ShowDecision::SuppressCooldown { remaining } => {
+                        info!(
+                            %package,
+                            %app,
+                            remaining_secs = remaining.as_secs(),
+                            "suppressed notification popup during per-app cooldown"
                         );
-                        if let Some(toast) = toast {
-                            actionable.insert(toast_key, toast);
-                        } else {
-                            actionable.remove(&toast_key);
-                        }
                         Ok(())
                     }
-                    Err(e) => Err(e),
+                    ShowDecision::SuppressSleep { count } => {
+                        debug!(
+                            %package,
+                            %app,
+                            count,
+                            in_place,
+                            "suppressed notification popup while display is asleep"
+                        );
+                        Ok(())
+                    }
+                    ShowDecision::Allow { entered_cooldown } => {
+                        if entered_cooldown {
+                            info!(
+                                %package,
+                                %app,
+                                burst_limit = APP_BURST_LIMIT,
+                                cooldown_secs = APP_COOLDOWN_DURATION.as_secs(),
+                                "per-app notification burst reached limit; cooling down app"
+                            );
+                        }
+                        let toast_key = if in_place {
+                            // Progress/Live Update notifications keep one stable Windows toast tag
+                            // so downloaders like Obtainium refresh in place instead of stacking.
+                            key.clone()
+                        } else {
+                            next_instance = next_instance.wrapping_add(1);
+                            format!("{key}@conduit-event-{next_instance}")
+                        };
+                        match show(
+                            notifier,
+                            &toast_key,
+                            &key,
+                            &app,
+                            &title,
+                            &body,
+                            &messages,
+                            logo.as_deref(),
+                            &actions,
+                            code.as_deref(),
+                            suppress_popup,
+                            progress.as_ref(),
+                            &action_tx,
+                            &clipboard,
+                        ) {
+                            Ok(toast) => {
+                                if shapes.len() >= 256 && !shapes.contains_key(&toast_key) {
+                                    if let Some(evict) = shapes.keys().next().cloned() {
+                                        if let Some(old) = shapes.remove(&evict) {
+                                            let mut remove_bucket = false;
+                                            if let Some(ids) = instances.get_mut(&old.source_key) {
+                                                ids.retain(|id| id != &evict);
+                                                remove_bucket = ids.is_empty();
+                                            }
+                                            if remove_bucket {
+                                                instances.remove(&old.source_key);
+                                            }
+                                        }
+                                        actionable.remove(&evict);
+                                        let _ = hide(&evict);
+                                    }
+                                }
+                                let bucket = instances.entry(key.clone()).or_default();
+                                if !bucket.contains(&toast_key) {
+                                    bucket.push(toast_key.clone());
+                                }
+                                shapes.insert(
+                                    toast_key.clone(),
+                                    ToastShape {
+                                        source_key: key.clone(),
+                                        app,
+                                        logo,
+                                        actions,
+                                        code,
+                                        has_progress_bar,
+                                    },
+                                );
+                                if let Some(toast) = toast {
+                                    actionable.insert(toast_key, toast);
+                                } else {
+                                    actionable.remove(&toast_key);
+                                }
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                 }
             }
             Cmd::Update {
@@ -672,7 +902,18 @@ fn pump(
                             .find_map(|action| extract_code_from_action_label(&action.label))
                     })
                 });
-                if let Some(shape) = shape {
+                if gate.is_sleeping() {
+                    if shape.as_ref().is_none_or(|s| s.code != code)
+                        && auto_copy_otp.load(Ordering::Relaxed)
+                    {
+                        if let Some(ref value) = code {
+                            if let Err(e) = clipboard.apply_private(value) {
+                                warn!(error = %e, "could not auto-copy updated verification code");
+                            }
+                        }
+                    }
+                    Ok(())
+                } else if let Some(shape) = shape {
                     if shape.code != code || shape.has_progress_bar != next_has_bar {
                         if shape.code != code && auto_copy_otp.load(Ordering::Relaxed) {
                             if let Some(ref value) = code {
@@ -815,7 +1056,22 @@ fn pump(
             Cmd::SharedUrl { url, title, source } => {
                 show_shared_url(notifier, &url, &title, &source)
             }
-            Cmd::Notice { tag, title, body } => show_notice(notifier, &tag, &title, &body),
+            Cmd::Notice { tag, title, body } => {
+                if gate.on_notice(&tag) {
+                    show_notice(notifier, &tag, &title, &body)
+                } else {
+                    debug!(%tag, %title, "coalesced notice while display is asleep");
+                    Ok(())
+                }
+            }
+            Cmd::DisplaySleepChanged(sleeping) => {
+                info!(sleeping, "display sleep state changed");
+                if let Some(summary) = gate.set_display_sleeping(sleeping) {
+                    show_sleep_summary(notifier, &summary, &mut sleep_summary_toast)
+                } else {
+                    Ok(())
+                }
+            }
         };
         if let Err(e) = result {
             warn!(error = %e, "toast failed");
@@ -1319,6 +1575,80 @@ fn show_notice(notifier: &ToastNotifier, tag: &str, title: &str, body: &str) -> 
     toast.SetGroup(&HSTRING::from(GROUP))?;
     notifier.Show(&toast)?;
     info!(%title, "notice toast shown");
+    Ok(())
+}
+
+fn sleep_summary_title(count: usize) -> String {
+    if count == 1 {
+        "1 synced notification while away".to_owned()
+    } else {
+        format!("{count} synced notifications while away")
+    }
+}
+
+fn sleep_summary_body(summary: &SleepSummary) -> String {
+    if summary.apps.is_empty() {
+        "Open Conduit to view your synced notifications.".to_owned()
+    } else if summary.extra_apps > 0 {
+        format!(
+            "From {} and {} more · Open Conduit to view history.",
+            summary.apps.join(", "),
+            summary.extra_apps
+        )
+    } else {
+        format!(
+            "From {} · Open Conduit to view history.",
+            summary.apps.join(", ")
+        )
+    }
+}
+
+fn sleep_summary_xml(summary: &SleepSummary) -> String {
+    let title = escape(&sleep_summary_title(summary.count));
+    let body = escape(&sleep_summary_body(summary));
+    format!(
+        r#"<toast launch="{arg}" activationType="foreground">
+             <visual>
+               <binding template="ToastGeneric">
+                 <text>{title}</text>
+                 <text>{body}</text>
+                 <text placement="attribution">Conduit</text>
+               </binding>
+             </visual>
+             <actions>
+               <action content="Open Conduit" arguments="{arg}" activationType="foreground"/>
+             </actions>
+           </toast>"#,
+        arg = SLEEP_SUMMARY_OPEN_ARG,
+    )
+}
+
+fn show_sleep_summary(
+    notifier: &ToastNotifier,
+    summary: &SleepSummary,
+    sleep_summary_toast: &mut Option<ToastNotification>,
+) -> Result<()> {
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(sleep_summary_xml(summary)))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    toast.SetTag(&HSTRING::from(SLEEP_SUMMARY_TAG))?;
+    toast.SetGroup(&HSTRING::from(GROUP))?;
+    toast.SetSuppressPopup(false)?;
+    let handler = TypedEventHandler::<ToastNotification, windows::core::IInspectable>::new(
+        move |_sender, _args| {
+            std::thread::spawn(crate::tray::open_control_window);
+            Ok(())
+        },
+    );
+    let _ = toast.Activated(&handler);
+    notifier.Show(&toast)?;
+    *sleep_summary_toast = Some(toast);
+    info!(
+        count = summary.count,
+        apps = ?summary.apps,
+        extra_apps = summary.extra_apps,
+        "sleep summary toast shown"
+    );
     Ok(())
 }
 
@@ -2476,6 +2806,148 @@ mod tests {
             ivals.Lookup(&HSTRING::from("progressStatus"))?.to_string(),
             "Live update"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn app_cooldown_triggers_after_five_popups_and_expires_after_one_minute() {
+        let mut gate = NotificationGate::default();
+        let t0 = Instant::now();
+        for i in 0..4 {
+            assert_eq!(
+                gate.on_show("com.example.chat", "Chat", false, t0 + Duration::from_secs(i)),
+                ShowDecision::Allow {
+                    entered_cooldown: false
+                }
+            );
+        }
+        assert_eq!(
+            gate.on_show("com.example.chat", "Chat", false, t0 + Duration::from_secs(4)),
+            ShowDecision::Allow {
+                entered_cooldown: true
+            }
+        );
+        // Sixth popup during the 60-second cooldown is suppressed; another app stays unaffected.
+        assert!(matches!(
+            gate.on_show("com.example.chat", "Chat", false, t0 + Duration::from_secs(10)),
+            ShowDecision::SuppressCooldown { remaining } if remaining == Duration::from_secs(54)
+        ));
+        assert_eq!(
+            gate.on_show("com.other.mail", "Mail", false, t0 + Duration::from_secs(10)),
+            ShowDecision::Allow {
+                entered_cooldown: false
+            }
+        );
+        // After 60 seconds elapse from the fifth popup, notifications resume normally.
+        assert_eq!(
+            gate.on_show("com.example.chat", "Chat", false, t0 + Duration::from_secs(64)),
+            ShowDecision::Allow {
+                entered_cooldown: false
+            }
+        );
+    }
+
+    #[test]
+    fn in_place_updates_and_spaced_notifications_do_not_trigger_cooldown() {
+        let mut gate = NotificationGate::default();
+        let t0 = Instant::now();
+        for i in 0..10 {
+            assert_eq!(
+                gate.on_show("com.example.dl", "Downloader", true, t0 + Duration::from_secs(i)),
+                ShowDecision::Allow {
+                    entered_cooldown: false
+                }
+            );
+        }
+        for i in 0..10 {
+            assert_eq!(
+                gate.on_show("com.example.slow", "Slow", false, t0 + Duration::from_secs(i * 20)),
+                ShowDecision::Allow {
+                    entered_cooldown: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn display_sleep_suppresses_and_emits_single_summary_on_wake() {
+        let mut gate = NotificationGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.set_display_sleeping(true), None);
+        // Sleeping with zero notifications emits nothing on wake.
+        assert_eq!(gate.set_display_sleeping(false), None);
+
+        assert_eq!(gate.set_display_sleeping(true), None);
+        assert_eq!(
+            gate.on_show("com.wechat", "WeChat", false, t0),
+            ShowDecision::SuppressSleep { count: 1 }
+        );
+        assert_eq!(
+            gate.on_show("com.wechat", "WeChat", false, t0 + Duration::from_secs(1)),
+            ShowDecision::SuppressSleep { count: 2 }
+        );
+        // Silent in-place updates must not inflate the wake summary count.
+        assert_eq!(
+            gate.on_show("com.dl", "Obtainium", true, t0 + Duration::from_secs(2)),
+            ShowDecision::SuppressSleep { count: 2 }
+        );
+        assert_eq!(
+            gate.on_show("com.slack", "Slack", false, t0 + Duration::from_secs(3)),
+            ShowDecision::SuppressSleep { count: 3 }
+        );
+        assert_eq!(
+            gate.on_show("com.mail", "Gmail", false, t0 + Duration::from_secs(4)),
+            ShowDecision::SuppressSleep { count: 4 }
+        );
+        assert_eq!(
+            gate.on_show("com.tg", "Telegram", false, t0 + Duration::from_secs(5)),
+            ShowDecision::SuppressSleep { count: 5 }
+        );
+        // Regular notices coalesce while asleep, while Find My PC ring stays immediate.
+        assert!(!gate.on_notice("battery-low"));
+        assert!(gate.on_notice("conduit-ring"));
+
+        let summary = gate
+            .set_display_sleeping(false)
+            .expect("wake should emit one summary");
+        assert_eq!(summary.count, 6);
+        assert_eq!(summary.apps, vec!["WeChat", "Slack", "Gmail"]);
+        assert_eq!(summary.extra_apps, 1);
+        // A second wake signal or subsequent notification after wake works normally.
+        assert_eq!(gate.set_display_sleeping(false), None);
+        assert_eq!(
+            gate.on_show("com.wechat", "WeChat", false, t0 + Duration::from_secs(6)),
+            ShowDecision::Allow {
+                entered_cooldown: false
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_summary_markup_is_valid_escaped_and_activates_conduit() -> Result<()> {
+        crate::image::ensure_mta();
+        let single = SleepSummary {
+            count: 1,
+            apps: vec!["Chat & <Mail>".into()],
+            extra_apps: 0,
+        };
+        let single_markup = sleep_summary_xml(&single);
+        let xml = XmlDocument::new()?;
+        xml.LoadXml(&HSTRING::from(&single_markup))?;
+        assert!(single_markup.contains("1 synced notification while away"));
+        assert!(single_markup.contains("From Chat &amp; &lt;Mail&gt;"));
+        assert!(single_markup.contains(r#"content="Open Conduit""#));
+
+        let multi = SleepSummary {
+            count: 7,
+            apps: vec!["WeChat".into(), "Slack".into(), "Gmail".into()],
+            extra_apps: 2,
+        };
+        let multi_markup = sleep_summary_xml(&multi);
+        let xml2 = XmlDocument::new()?;
+        xml2.LoadXml(&HSTRING::from(&multi_markup))?;
+        assert!(multi_markup.contains("7 synced notifications while away"));
+        assert!(multi_markup.contains("From WeChat, Slack, Gmail and 2 more"));
         Ok(())
     }
 }

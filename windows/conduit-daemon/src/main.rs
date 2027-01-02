@@ -16,6 +16,7 @@ mod clipboard_history;
 mod config;
 mod control;
 mod data_dir;
+mod display_power;
 mod doctor;
 mod elevated;
 mod explorer;
