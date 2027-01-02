@@ -2815,14 +2815,24 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..4 {
             assert_eq!(
-                gate.on_show("com.example.chat", "Chat", false, t0 + Duration::from_secs(i)),
+                gate.on_show(
+                    "com.example.chat",
+                    "Chat",
+                    false,
+                    t0 + Duration::from_secs(i)
+                ),
                 ShowDecision::Allow {
                     entered_cooldown: false
                 }
             );
         }
         assert_eq!(
-            gate.on_show("com.example.chat", "Chat", false, t0 + Duration::from_secs(4)),
+            gate.on_show(
+                "com.example.chat",
+                "Chat",
+                false,
+                t0 + Duration::from_secs(4)
+            ),
             ShowDecision::Allow {
                 entered_cooldown: true
             }
@@ -2833,14 +2843,24 @@ mod tests {
             ShowDecision::SuppressCooldown { remaining } if remaining == Duration::from_secs(54)
         ));
         assert_eq!(
-            gate.on_show("com.other.mail", "Mail", false, t0 + Duration::from_secs(10)),
+            gate.on_show(
+                "com.other.mail",
+                "Mail",
+                false,
+                t0 + Duration::from_secs(10)
+            ),
             ShowDecision::Allow {
                 entered_cooldown: false
             }
         );
         // After 60 seconds elapse from the fifth popup, notifications resume normally.
         assert_eq!(
-            gate.on_show("com.example.chat", "Chat", false, t0 + Duration::from_secs(64)),
+            gate.on_show(
+                "com.example.chat",
+                "Chat",
+                false,
+                t0 + Duration::from_secs(64)
+            ),
             ShowDecision::Allow {
                 entered_cooldown: false
             }
@@ -2853,7 +2873,12 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..10 {
             assert_eq!(
-                gate.on_show("com.example.dl", "Downloader", true, t0 + Duration::from_secs(i)),
+                gate.on_show(
+                    "com.example.dl",
+                    "Downloader",
+                    true,
+                    t0 + Duration::from_secs(i)
+                ),
                 ShowDecision::Allow {
                     entered_cooldown: false
                 }
@@ -2861,7 +2886,12 @@ mod tests {
         }
         for i in 0..10 {
             assert_eq!(
-                gate.on_show("com.example.slow", "Slow", false, t0 + Duration::from_secs(i * 20)),
+                gate.on_show(
+                    "com.example.slow",
+                    "Slow",
+                    false,
+                    t0 + Duration::from_secs(i * 20)
+                ),
                 ShowDecision::Allow {
                     entered_cooldown: false
                 }
